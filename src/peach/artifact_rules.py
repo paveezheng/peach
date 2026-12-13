@@ -1,9 +1,40 @@
 """派生文件的规则与来源签名；原图、媒体和人工选择不参与清退。"""
+from collections import OrderedDict
 import json
+import threading
 from pathlib import Path
 
 from .fsutil import atomic_write_text
 from .upgrade_rules import PREVIEWS
+
+_RULE_CACHE_LOCK = threading.Lock()
+_RULE_CACHE: OrderedDict[tuple[str, int, int, int], tuple[str, dict | None]] = OrderedDict()
+_RULE_CACHE_MAX = 4096
+
+
+def read_rule(path: Path) -> tuple[str, dict | None]:
+    """按 `(路径, mtime_ns, size, ino)` 缓存 `.rule` 文件读取与 JSON 解析。"""
+    rule_path = Path(str(path) + '.rule')
+    st = rule_path.stat()
+    key = (str(rule_path), st.st_mtime_ns, st.st_size, st.st_ino)
+    with _RULE_CACHE_LOCK:
+        hit = _RULE_CACHE.get(key)
+        if hit is not None:
+            _RULE_CACHE.move_to_end(key)
+            return hit
+    saved = rule_path.read_text(encoding='utf-8')
+    try:
+        parsed = json.loads(saved)
+    except ValueError:
+        parsed = None
+    record = parsed if isinstance(parsed, dict) else None
+    entry = (saved, record)
+    with _RULE_CACHE_LOCK:
+        _RULE_CACHE[key] = entry
+        _RULE_CACHE.move_to_end(key)
+        while len(_RULE_CACHE) > _RULE_CACHE_MAX:
+            _RULE_CACHE.popitem(last=False)
+    return entry
 
 
 def fingerprint(source) -> dict:
@@ -22,11 +53,10 @@ def current(path: Path, rule: str = PREVIEWS, *, source=None, source_required: b
     try:
         if not path.is_file():
             return False
-        saved = Path(str(path) + '.rule').read_text(encoding='utf-8')
+        saved, record = read_rule(path)
         if source is None and saved == rule:
             return not source_required
-        record = json.loads(saved)
-        if not isinstance(record, dict) or record.get('rule') != rule:
+        if record is None or record.get('rule') != rule:
             return False
         expected = record.get('source')
         if not isinstance(expected, dict):
@@ -41,8 +71,10 @@ def current(path: Path, rule: str = PREVIEWS, *, source=None, source_required: b
             source = Path(expected['path'])
         try:
             if allow_unavailable_source:
-                # 允许来源不在的是请求路径（图片墙核对原图）：网盘答不上按期限当作不在，不挂住请求。
+                # 允许来源不在的是请求路径（图片墙核对原图）：本机生成目录直接 stat，网盘按期限回退。
                 from . import media_io
+                if media_io.is_local_generated_path(source):
+                    return expected == fingerprint(source)
                 return expected == media_io.bounded(media_io.mount_key(source), fingerprint, source)
             return expected == fingerprint(source)
         except OSError:

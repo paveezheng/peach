@@ -122,22 +122,44 @@ _FANBOX_IDENTITY_RE = re.compile(r"[A-Za-z0-9_-]{1,80}")
 LOGGER = logging.getLogger(__name__)
 
 
+_STATIC_VALIDATOR = StaticFiles()
+
+
+def _conditional_file_response(
+    request: Request | None,
+    path: Path,
+    media_type: str | None = None,
+    *,
+    public: bool = False,
+    security_headers: bool = True,
+    background: BackgroundTask | None = None,
+) -> Response:
+    stat = path.stat()
+    cache_control = "public, no-cache" if public else "private, no-cache"
+    response = FileResponse(path, media_type=media_type, stat_result=stat, background=background)
+    if security_headers:
+        response.headers.update(MEDIA_SECURITY_HEADERS)
+    response.headers["Cache-Control"] = cache_control
+    if request is not None and _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
+        headers = {
+            "ETag": response.headers["etag"],
+            "Cache-Control": cache_control,
+        }
+        if security_headers:
+            headers.update(MEDIA_SECURITY_HEADERS)
+        return Response(status_code=304, headers=headers, background=background)
+    return response
+
+
 def _image_response(request: Request, path: Path, media_type: str | None = None):
     """固定图片 URL 使用私有缓存，并按文件 ETag 复验。"""
     from .smb_media import SmbResource
     if isinstance(path, SmbResource):
         from .smb_response import SmbResponse
         return SmbResponse(path, media_type=media_type)
-    response = FileResponse(path, media_type=media_type, stat_result=path.stat())
-    response.headers.update(MEDIA_SECURITY_HEADERS)
-    response.headers["Cache-Control"] = "private, no-cache"
-    if StaticFiles().is_not_modified(response.headers, request.headers):
-        return Response(status_code=304, headers={
-            **MEDIA_SECURITY_HEADERS,
-            "ETag": response.headers["etag"],
-            "Cache-Control": response.headers["cache-control"],
-        })
-    return response
+    return _conditional_file_response(
+        request, path, media_type=media_type, public=False, security_headers=True,
+    )
 
 
 def _attachment_disposition(title: str, url: str) -> str:
@@ -845,7 +867,7 @@ def timeline(request: Request, id: int, s: int = 0, source: str = '', args: dict
         etag = '"' + hashlib.sha256(data).hexdigest() + '"'
         headers = {'Cache-Control': 'private, no-cache', 'ETag': etag}
         response = Response(data, media_type='image/jpeg', headers=headers)
-        if StaticFiles().is_not_modified(response.headers, request.headers):
+        if _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
             return Response(status_code=304, headers=headers)
         return response
     path = timeline_sheets.sheet_path(contract.timeline_root, id, s)
@@ -1519,14 +1541,15 @@ def logo(request: Request, studio: str = "", variant: str = "",
         path, content_type = request.app.state.preview_service.logo(studio, variant)
     except PreviewUnavailable:
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    response = FileResponse(path, media_type=content_type)
     # Logo 可以缓存，但文件会在人工批准或重新归一后原地替换。固定 URL 若缓存
     # 一整天，浏览器会继续显示旧图；no-cache 会复用本地副本并用 ETag 重验。
-    response.headers["Cache-Control"] = "public, no-cache"
-    return response
+    return _conditional_file_response(
+        request, path, media_type=content_type, public=True, security_headers=False,
+    )
 
 
-def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True):
+def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True,
+                        request: Request | None = None):
     """站点圆标的取图、挑图、合成与缓存；调用方负责先把地址查出来。
 
     已有圆标先返回，过期刷新在响应发送后执行。
@@ -1601,9 +1624,9 @@ def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True
     if not cached.exists():
         # 取不到就让前端露出下面的地球图标，不要留一个空白圆。
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    result = FileResponse(cached, media_type="image/png", background=background)
-    result.headers["Cache-Control"] = "public, no-cache"
-    return result
+    return _conditional_file_response(
+        request, cached, media_type="image/png", public=True, security_headers=False, background=background,
+    )
 
 
 @router.api_route("/link-mark", methods=["GET", "HEAD"])
@@ -1623,7 +1646,8 @@ def link_mark(request: Request, id: int = 0, args: dict[str, str] = Depends(requ
     if row is None:
         return JSONResponse({"error": "no such link"}, status_code=404)
     return _site_mark_response(state, row["url"], GENERATED_DIR / "link-marks",
-                               allow_fetch=link_status.gone_mark(row["metadata_json"]) is None)
+                               allow_fetch=link_status.gone_mark(row["metadata_json"]) is None,
+                               request=request)
 
 
 @router.api_route("/site-mark", methods=["GET", "HEAD"])
@@ -1650,16 +1674,16 @@ def site_mark(request: Request, source: str = "", domain: str = "",
         # 来源身份使用已核对的原图，保留站点 favicon 的颜色和画布。
         icon = PROJECT_ROOT / "resources" / "site-marks" / f"{source}.png"
         if icon.is_file():
-            result = FileResponse(icon, media_type="image/png")
-            result.headers["Cache-Control"] = "public, no-cache"
-            return result
+            return _conditional_file_response(
+                request, icon, media_type="image/png", public=True, security_headers=False,
+            )
         target = spec["login"]
     else:
         host = domain.casefold().strip().removeprefix("www.").rstrip(".")
         if host not in taste_history.TASTE_DOMAIN_SUFFIXES:
             return JSONResponse({"error": "no such site"}, status_code=404)
         target = f"https://{host}/"
-    return _site_mark_response(request.app.state, target, GENERATED_DIR / "site-marks")
+    return _site_mark_response(request.app.state, target, GENERATED_DIR / "site-marks", request=request)
 
 
 @router.api_route("/entity-image", methods=["GET", "HEAD"])

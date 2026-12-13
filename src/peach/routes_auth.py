@@ -86,7 +86,7 @@ def _client(request: Request) -> dict:
 
 def valid_session(request: Request, policy: dict, *, require_password: bool = False) -> bool:
     return access.valid_session(policy, request.cookies.get(access.COOKIE, ""), sessions(request),
-                                require_password=require_password, **_client(request))
+                                require_password=require_password, client_info=lambda: _client(request))
 
 
 def _first_query_values(request: Request) -> dict[str, str]:

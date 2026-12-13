@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.staticfiles import StaticFiles
 
 from . import subtitle_memory, subtitle_search, subtitles
 from .routes_auth import require_auth
 from .user_messages import error_fields, message_fields
 
 router = APIRouter(dependencies=[Depends(require_auth)])
+_STATIC_VALIDATOR = StaticFiles()
 
 
 def _error(error: Exception):
@@ -98,7 +100,7 @@ def recent_playback(request: Request):
     attach_studio_refs(contract, library)
     for row in library:
         row["has_thumb"] = contract.has_snapshot(row.pop("snapshot_path"))
-        row["has_local_poster"] = (contract.poster_root / f"{row['id']}_4.jpg").is_file()
+        row["has_local_poster"] = contract.has_local_poster(row["id"])
         attach_cover_fields(contract, row)
         attach_jav_display_fields(row, row["tags"], row.pop("_entity_kinds"))
     rows = []
@@ -145,7 +147,14 @@ def remembered_subtitle_track(request: Request, filename: str, video: str):
     path = _memory(request, video).track_path(filename)
     if path is None:
         raise HTTPException(404, message_fields("api.subtitles.trackMissing"))
-    return FileResponse(path, media_type="text/vtt", headers={"Cache-Control": "private, no-cache"})
+    response = FileResponse(path, media_type="text/vtt", stat_result=path.stat(),
+                            headers={"Cache-Control": "private, no-cache"})
+    if _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
+        return Response(status_code=304, headers={
+            "ETag": response.headers["etag"],
+            "Cache-Control": response.headers["cache-control"],
+        })
+    return response
 
 
 @router.get("/api/subtitles/search")

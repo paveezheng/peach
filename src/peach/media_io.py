@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import errno
 import json
 import os
 import pickle
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -43,6 +45,115 @@ _bounded_active: dict = {}
 _bounded_stuck: dict = {}
 #: 超了期还没回的读取，按挂载记。挂载放行后仍留着计数，线程真正返回才去掉。
 _bounded_late: dict = {}
+_bounded_pool: ThreadPoolExecutor | None = None
+
+_MOUNTINFO_LOCK = threading.Lock()
+_MOUNTINFO_CACHE: tuple[float, tuple[tuple[str, str, str], ...]] | None = None
+_MOUNTINFO_TTL = 2.0
+_MOUNTINFO_UNESCAPE = re.compile(r'\\([0-7]{3})')
+_LOCAL_FS_TYPES = frozenset({
+    'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'tmpfs', 'ramfs',
+    'overlay', 'vfat', 'exfat', 'ntfs3', 'f2fs', 'jfs', 'reiserfs',
+})
+_LOCAL_GENERATED_SUBDIRS = ('snapshots', 'posters', 'avatars', 'covers')
+
+
+def _read_mountinfo() -> tuple[tuple[str, str, str], ...]:
+    """读取 Linux `/proc/self/mountinfo`，返回 `(mountpoint, major:minor, fstype)` 元组。"""
+    if os.name != 'posix':
+        return ()
+    now = time.monotonic()
+    with _MOUNTINFO_LOCK:
+        cached = _MOUNTINFO_CACHE
+        if cached is not None and now - cached[0] < _MOUNTINFO_TTL:
+            return cached[1]
+    try:
+        text = Path('/proc/self/mountinfo').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return ()
+    entries: list[tuple[str, str, str]] = []
+    for line in text.splitlines():
+        before, sep, after = line.partition(' - ')
+        if not sep:
+            continue
+        left = before.split(' ')
+        right = after.split(' ')
+        if len(left) < 5 or not right:
+            continue
+        dev_id = left[2]
+        mountpoint = _MOUNTINFO_UNESCAPE.sub(lambda m: chr(int(m.group(1), 8)), left[4])
+        fstype = right[0]
+        entries.append((mountpoint, dev_id, fstype))
+    result = tuple(entries)
+    with _MOUNTINFO_LOCK:
+        globals()['_MOUNTINFO_CACHE'] = (now, result)
+    return result
+
+
+def mount_info(path) -> tuple[str, str, str] | None:
+    """按最长前缀匹配返回路径所在的 `(mountpoint, dev_id, fstype)`；不触碰挂载点磁盘。"""
+    if os.name != 'posix' or getattr(path, 'root_id', None) is not None:
+        return None
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return None
+    if not raw.startswith('/'):
+        return None
+    normalized = os.path.abspath(raw)
+    entries = _read_mountinfo()
+    if not entries:
+        return None
+    best: tuple[str, str, str] | None = None
+    best_len = -1
+    for mountpoint, dev_id, fstype in entries:
+        if mountpoint == '/':
+            matched = True
+        else:
+            prefix = mountpoint.rstrip('/')
+            matched = normalized == prefix or normalized.startswith(prefix + '/')
+        if matched and len(mountpoint) >= best_len:
+            best = (mountpoint, dev_id, fstype)
+            best_len = len(mountpoint)
+    return best
+
+
+def is_local_non_fuse(path) -> bool:
+    """确认路径落在 Linux 本机非 FUSE 文件系统上（如 ext4/xfs/btrfs/tmpfs/overlay）。"""
+    info = mount_info(path)
+    return info is not None and info[2] in _LOCAL_FS_TYPES
+
+
+def is_local_generated_path(path, extra_roots: tuple[Path, ...] = ()) -> bool:
+    """路径位于本机 `generated/` 生成子目录（且非 FUSE/网络挂载）时可短路跳过线程包裹。"""
+    if getattr(path, 'root_id', None) is not None:
+        return False
+    try:
+        target = Path(os.path.abspath(os.fspath(path)))
+    except TypeError:
+        return False
+    from .config import GENERATED_DIR
+    roots = [Path(os.path.abspath(os.fspath(GENERATED_DIR / name))) for name in _LOCAL_GENERATED_SUBDIRS]
+    for root in extra_roots:
+        if isinstance(root, Path):
+            roots.append(Path(os.path.abspath(os.fspath(root))))
+    if not any(target == root or root in target.parents for root in roots):
+        return False
+    info = mount_info(target)
+    return info is None or info[2] in _LOCAL_FS_TYPES
+
+
+def _bounded_executor() -> ThreadPoolExecutor:
+    """按需创建的复用线程池，避免每次 `bounded()` 新建并销毁 OS 线程。"""
+    global _bounded_pool
+    pool = _bounded_pool
+    if pool is None:
+        pool = ThreadPoolExecutor(
+            max_workers=MAX_STUCK_READS + REQUEST_SLOTS_PER_MOUNT,
+            thread_name_prefix='PeachMediaDeadline',
+        )
+        _bounded_pool = pool
+    return pool
 
 
 def mount_key(path):
@@ -94,19 +205,18 @@ def bounded(key, call, *args, timeout=None, **kwargs):
     """在请求路径上带期限地做一次挂载读取，到期抛超时（`OSError` 的子类）。
 
     子进程（`file_stat` 等）每次要起一个解释器，约 150 毫秒，放不进每个 Range 请求和一屏几十张
-    缩略图；这里改在后台线程里读，调用方只等到期限。卡住的那次读取收不回来，线程照旧挂着；
-    为免越挂越多，同一挂载（`key`）上有读取超了期还没返回时，后来的请求不再开线程，直接按超时回。
+    缩略图；请求路径的挂载读取在有界复用线程池里执行，调用方只等到期限。卡住的那次读取收不回来，线程照旧挂着；
+    为免越挂越多，同一挂载（`key`）上有读取超了期还没返回时，后来的请求不再占用线程，直接按超时回。
     那次读取自己返回，或隔 `REQUEST_RETRY_SECONDS` 放过去试的一个请求在期限内答上了，挂载就放行：
     一次丢在挂载层里永远不回的读取，不能让整个盘到重启前都打不开。线程不占 anyio 的线程池，
     `/healthz` 不受连累。
     """
-    import time
-    from concurrent.futures import Future, wait
     with _bounded_lock:
         if not _admit(key):
             raise CodedTimeoutError(errno.ETIMEDOUT, 'errors.mediaIo.readTimedOut', filename=str(key))
         _bounded_active[key] = _bounded_active.get(key, 0) + 1
-    box = Future()
+        pool = _bounded_executor()
+    box: Future = Future()
 
     def run():
         try:
@@ -116,7 +226,7 @@ def bounded(key, call, *args, timeout=None, **kwargs):
         finally:
             _release(key, box)
     try:
-        threading.Thread(target=run, name='PeachMediaDeadline', daemon=True).start()
+        pool.submit(run)
     except RuntimeError:
         _release(key, box)
         raise CodedOSError(errno.EIO, 'errors.mediaIo.readerFailed', filename=str(key)) from None
@@ -524,10 +634,30 @@ def root_online(path):
     return _request('online', path)
 
 
+def _local_statvfs_volume(path: Path, *, system: bool) -> dict:
+    """本机非 FUSE 卷直接走 `os.stat` + `os.statvfs`，免起 Python 子进程。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return dict(online=False)
+    if not system and not stat.S_ISDIR(st.st_mode):
+        return dict(online=False)
+    try:
+        vfs = os.statvfs(path)
+    except OSError:
+        return dict(online=True)
+    block = vfs.f_frsize or vfs.f_bsize
+    return dict(online=True, free=int(vfs.f_bavail * block),
+                total=int(vfs.f_blocks * block), device=int(st.st_dev))
+
+
 def volume_usage(path, *, system=False, timeout=None):
     """根目录在不在线、所在卷的容量与卷号：`{'online', 'free', 'total', 'device'}`，后三项可能缺。
 
-    `system` 的根不判在线，直接读容量。卷号读不到时是 0。"""
+    `system` 的根不判在线，直接读容量。卷号读不到时是 0。本机非 FUSE 卷直接进程内
+    `os.statvfs`，FUSE/网络挂载通过可终止子进程探测以防止卡死。"""
+    if isinstance(path, Path) and hasattr(os, 'statvfs') and is_local_non_fuse(path):
+        return _local_statvfs_volume(path, system=system)
     return _request('volume', path, value='system' if system else '', timeout=timeout)
 
 

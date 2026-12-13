@@ -200,10 +200,27 @@ class FilesystemBackend:
                 raise MediaOffline(asset.id, remote.root_id) from None
             raise MediaUnavailable(asset.id)
         from . import media_io
-        path = self._normalized(asset.id, raw, thumbnail)
+        fast_local = thumbnail and media_io.is_local_generated_path(
+            absolute_path(raw), extra_roots=(self._declared_snapshot,),
+        )
+        if fast_local:
+            path = normalized_path(raw)
+        else:
+            path = self._normalized(asset.id, raw, thumbnail)
         roots = (self.snapshot_root,) if thumbnail else self.allowed_roots
         root = next((root for root in roots if within_root(path, root)), None)
         if root is None:
+            self._raise_unavailable(asset.id, raw, thumbnail)
+        if fast_local:
+            try:
+                found = os.stat(path)
+            except (OSError, ValueError):
+                found = None
+            if found is not None and S_ISREG(found.st_mode):
+                return path, found
+            matched = _case_insensitive_match(str(path.parent), path.name)
+            if matched is not None:
+                return path.parent / matched, None
             self._raise_unavailable(asset.id, raw, thumbnail)
         key = media_io.mount_key(root)
         try:

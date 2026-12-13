@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import uuid
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,6 +22,9 @@ PROMOTIONAL_ASPECTS = (4 / 3, 2 ** .5)
 #: 正封框找不到书脊时的两种结果：标准封套比例按先验切（`ratio`），其余比例整幅显示（`none`）。
 NO_SPINE = (jav_poster_crop.RATIO, jav_poster_crop.NONE)
 _INSTALL_LOCK = threading.RLock()
+_JAVDB_SOURCE_LOCK = threading.Lock()
+_JAVDB_SOURCE_CACHE: OrderedDict[tuple[str, int, int, int], bool] = OrderedDict()
+_JAVDB_SOURCE_MAX = 4096
 
 
 def has_javdb_source(path: Path) -> bool:
@@ -28,12 +32,29 @@ def has_javdb_source(path: Path) -> bool:
 
     按设置「没有别的封面时用 JavDB 带水印的图」（#531）装上的那张记着 `watermarked`，它就是封面，不算在内。
     """
+    sidecar = Path(path).with_suffix('.scraping.json')
     try:
-        evidence = json.loads(Path(path).with_suffix('.scraping.json').read_text(encoding='utf-8'))
+        st = sidecar.stat()
+    except OSError:
+        return False
+    key = (str(sidecar), st.st_mtime_ns, st.st_size, st.st_ino)
+    with _JAVDB_SOURCE_LOCK:
+        hit = _JAVDB_SOURCE_CACHE.get(key)
+        if hit is not None:
+            _JAVDB_SOURCE_CACHE.move_to_end(key)
+            return hit
+    try:
+        evidence = json.loads(sidecar.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return False
-    return (isinstance(evidence, dict) and evidence.get('watermarked') is not True
-            and is_javdb_image(evidence.get('source_url'), evidence.get('source')))
+    result = (isinstance(evidence, dict) and evidence.get('watermarked') is not True
+              and is_javdb_image(evidence.get('source_url'), evidence.get('source')))
+    with _JAVDB_SOURCE_LOCK:
+        _JAVDB_SOURCE_CACHE[key] = result
+        _JAVDB_SOURCE_CACHE.move_to_end(key)
+        while len(_JAVDB_SOURCE_CACHE) > _JAVDB_SOURCE_MAX:
+            _JAVDB_SOURCE_CACHE.popitem(last=False)
+    return result
 
 
 @lru_cache(maxsize=1)

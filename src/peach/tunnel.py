@@ -392,6 +392,8 @@ def running(manager) -> bool:
     """只有 manager 自己报告 running 才算公网入口在服务中。"""
     if manager is None:
         return False
+    if isinstance(manager, TunnelManager):
+        return manager.is_running()
     try:
         return manager.snapshot().state == "running"
     except (AttributeError, OSError, ValueError):
@@ -405,24 +407,50 @@ def from_edge(manager, headers) -> bool:
     return any(headers.get(name) for name in EDGE_HEADERS)
 
 
+_STATE_CACHE_LOCK = threading.Lock()
+_STATE_CACHE: dict[Path, tuple[tuple[int, int, int], TunnelSnapshot]] = {}
+
+
 def _read_state(path: Path) -> TunnelSnapshot:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        with _STATE_CACHE_LOCK:
+            _STATE_CACHE.pop(path, None)
+        return TunnelSnapshot()
+    except OSError:
+        return TunnelSnapshot(**_error_fields("labels.tunnel.stateUnreadable"))
+    signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    with _STATE_CACHE_LOCK:
+        cached = _STATE_CACHE.get(path)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        with _STATE_CACHE_LOCK:
+            _STATE_CACHE.pop(path, None)
         return TunnelSnapshot()
     except (OSError, ValueError, TypeError):
-        return TunnelSnapshot(**_error_fields("labels.tunnel.stateUnreadable"))
-    if not isinstance(data, dict):
-        return TunnelSnapshot(**_error_fields("labels.tunnel.stateInvalid"))
-    return TunnelSnapshot(
-        state=str(data.get("state") or "stopped"),
-        url=str(data.get("url") or ""),
-        error=str(data.get("error") or ""),
-        pid=int(data["pid"]) if isinstance(data.get("pid"), int) else None,
-        started_at=str(data.get("started_at") or ""),
-        error_code=str(data.get("error_code") or ""),
-        error_params=data["error_params"] if isinstance(data.get("error_params"), dict) else {},
-    )
+        snapshot = TunnelSnapshot(**_error_fields("labels.tunnel.stateUnreadable"))
+    else:
+        if not isinstance(data, dict):
+            snapshot = TunnelSnapshot(**_error_fields("labels.tunnel.stateInvalid"))
+        else:
+            snapshot = TunnelSnapshot(
+                state=str(data.get("state") or "stopped"),
+                url=str(data.get("url") or ""),
+                error=str(data.get("error") or ""),
+                pid=int(data["pid"]) if isinstance(data.get("pid"), int) else None,
+                started_at=str(data.get("started_at") or ""),
+                error_code=str(data.get("error_code") or ""),
+                error_params=data["error_params"] if isinstance(data.get("error_params"), dict) else {},
+            )
+    with _STATE_CACHE_LOCK:
+        if len(_STATE_CACHE) >= 32:
+            _STATE_CACHE.clear()
+        _STATE_CACHE[path] = (signature, snapshot)
+    return snapshot
 
 
 def saved_snapshot(state_dir: Path) -> TunnelSnapshot:
@@ -456,6 +484,8 @@ def _write_state(path: Path, snapshot: TunnelSnapshot) -> None:
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE.pop(path, None)
 
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -594,6 +624,7 @@ class TunnelManager:
         # A stopped child may still be draining its pipe while a new one starts.
         # The generation prevents that old reader from publishing a stale URL.
         self._generation = 0
+        self._pidfile_verified: tuple[int, int | None] | None = None
 
     @property
     def state_file(self) -> Path:
@@ -625,15 +656,30 @@ class TunnelManager:
         """Accept only the pidfile written by the current cloudflared child.
 
         cloudflared 首次连上 Cloudflare 边缘才写 pidfile，就绪以它为准；
-        只凭地址宣称可用，隧道可能还没连上。
+        只凭地址宣称可用，隧道可能还没连上。确认匹配后按 (代次, pid) 留在内存，
+        避免每个请求重复读盘。
         """
+        process_pid = self._process_pid(process)
+        key = (self._generation, process_pid)
+        if self._pidfile_verified == key:
+            return True
         try:
             value = self.pid_file.read_text(encoding="ascii").strip()
             pid = int(value)
         except (OSError, ValueError):
             return False
-        process_pid = self._process_pid(process)
-        return pid > 0 and (process_pid is None or pid == process_pid)
+        matched = pid > 0 and (process_pid is None or pid == process_pid)
+        if matched:
+            self._pidfile_verified = key
+        return matched
+
+    def is_running(self) -> bool:
+        """纯内存快路径：仅子进程存活且已就绪时为真，未启动时不碰磁盘状态文件。"""
+        with self._lock:
+            process = self._process
+            if not self._process_alive(process):
+                return False
+            return bool(self._url and self._pidfile_matches(process))
 
     @staticmethod
     def _terminate_process(process: subprocess.Popen | None) -> None:
@@ -760,6 +806,7 @@ class TunnelManager:
             if self._process_alive(self._process):
                 return self.snapshot()
             self._generation += 1
+            self._pidfile_verified = None
             generation = self._generation
             # 命名隧道开工前地址就是已知的，等的只是 cloudflared 把 pidfile 写出来。
             self._url = plan.url
@@ -895,6 +942,7 @@ class TunnelManager:
             self._reader = None
             self._job = None
             self._generation += 1
+            self._pidfile_verified = None
             cleanup_generation = self._generation
             self._url = ""
             self._fixed_url = False
