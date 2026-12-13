@@ -1045,6 +1045,57 @@ class AILibraryTests(unittest.TestCase):
             self.assertTrue(result["providers"])
             self.assertFalse(result["settings_editable"])
 
+    def test_authenticated_headless_lan_http_can_submit_api_keys(self):
+        from ipaddress import IPv4Address
+        from fastapi import HTTPException, Request, Response
+        from peach import routes_api
+
+        private_host = str(IPv4Address(bytes((192, 168, 0, 2))))
+        private_peer = str(IPv4Address(bytes((192, 168, 0, 3))))
+
+        def post_request(host, peer, scheme="http", extra=()):
+            headers = [("host", host), ("sec-fetch-site", "same-origin"), *extra]
+            return Request({"type": "http", "method": "POST", "scheme": scheme, "path": "/api/ai-library/connections",
+                            "headers": [(key.encode(), value.encode()) for key, value in headers],
+                            "client": (peer, 12345), "server": (private_host, 8900),
+                            "app": SimpleNamespace(state=self.state)})
+
+        payload = {"provider": "openai", "model": "gpt-6-luna", "api_key": "test-key"}
+        lan_http = post_request(private_host, private_peer, scheme="http")
+
+        with (patch.dict(os.environ, {"PEACH_HEADLESS_MANAGED": "1"}),
+              patch.object(routes_api, "authenticated_client", return_value=True),
+              patch.object(routes_api.web_ai_library, "configure", return_value={"providers": []}) as configure,
+              patch.object(routes_api.web_ai_library, "verify_connection", return_value={"model": "gpt-6-luna"}) as verify,
+              patch.object(routes_api.web_ai_library, "connection_models", return_value={"models": []}) as models):
+            saved = routes_api.ai_configure(lan_http, Response(), payload)
+            self.assertTrue(saved["settings_editable"])
+            self.assertEqual(routes_api.ai_verify_connection(lan_http, payload), {"model": "gpt-6-luna"})
+            self.assertEqual(routes_api.ai_connection_models(lan_http, payload), {"models": []})
+            configure.assert_called_once()
+            verify.assert_called_once()
+            models.assert_called_once()
+
+        with (patch.dict(os.environ, {"PEACH_HEADLESS_MANAGED": "1"}),
+              patch.object(routes_api, "authenticated_client", return_value=False)):
+            with self.assertRaises(HTTPException) as denied:
+                routes_api.ai_configure(lan_http, Response(), payload)
+            self.assertEqual(denied.exception.status_code, 403)
+            self.assertEqual(denied.exception.detail["message_code"], "api.aiLibrary.lanSignIn")
+
+        with (patch.dict(os.environ, {"PEACH_HEADLESS_MANAGED": "0"}),
+              patch.object(routes_api, "authenticated_client", return_value=True)):
+            with self.assertRaises(HTTPException) as denied:
+                routes_api.ai_configure(lan_http, Response(), payload)
+            self.assertEqual(denied.exception.status_code, 403)
+            self.assertEqual(denied.exception.detail["message_code"], "api.configuration.openOnHost")
+
+        proxied = post_request(private_host, private_peer, scheme="http", extra=[("x-forwarded-proto", "http")])
+        with self.assertRaises(HTTPException) as denied:
+            routes_api._ai_key_payload(proxied, payload)
+        self.assertEqual(denied.exception.status_code, 403)
+        self.assertEqual(denied.exception.detail["message_code"], "api.aiLibrary.credentialTransport")
+
     def test_unified_assistant_uses_public_help_and_keeps_local_keyword_search(self):
         payload = {"assistant": True, "use_model": False, "scope": "library"}
         with (patch.object(help_repository, "sources", return_value=[]),

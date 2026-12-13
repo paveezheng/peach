@@ -1,4 +1,4 @@
-<!-- translated-from: docs/zh-CN/guide/AI.md sha256:c748d067b47a -->
+<!-- translated-from: docs/zh-CN/guide/AI.md sha256:129c2ebbbd67 -->
 
 # AI features: connect a service and use the AI Assistant
 
@@ -20,7 +20,7 @@ Peach lets you use saved AI services only when you open it directly on its own c
 
 Subscription guests without sign-in see only the subscription card. A NAS administrator can separately approve one browser to manage the subscription temporarily. That approval applies only to the subscription.
 
-To submit an API key in the web app, you also need to open Peach over HTTPS or a local loopback address (such as `http://127.0.0.1`). For a NAS you manage over HTTP on your LAN, enter the key with the [terminal command](#hosts-without-a-desktop) instead.
+To submit an API key in the web app, open Peach over HTTPS, through a local loopback address (such as `http://127.0.0.1`), or after signing in on a headless deployment directly over a private LAN address. You can also enter the key with the [terminal command](#hosts-without-a-desktop).
 
 ## Connect an AI service
 
