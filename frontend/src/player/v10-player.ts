@@ -8,6 +8,7 @@ import { mountVolumeMemory } from './volume-memory';
 import { mountPlaybackLoudness } from './playback-loudness';
 import { mountAutoFullscreen } from './auto-fullscreen';
 import { wirePlayerInteractions } from './touch-controls';
+import { ensureDashVideo, ensureHlsVideo } from './videojs-engines';
 
 interface HlsEngine {
   bandwidthEstimate: number;
@@ -19,10 +20,14 @@ interface MediaElement extends HTMLElement {
   source: PlayerSource | null;
   engine?: HlsEngine | null;
   error?: unknown;
-  adapter: { destroy(): void };
+  adapter?: { destroy(): void };
 }
 
 const tags = (events: PlayerEvents): string[] => typeof events === 'string' ? [events] : events;
+const isDashSource = (next: PlayerSource): boolean =>
+  next.type.toLowerCase().includes('dash') || /\.mpd(?:[?#]|$)/i.test(next.src);
+const isHlsSource = (next: PlayerSource): boolean =>
+  next.type.toLowerCase().includes('mpegurl') || /\.m3u8(?:[?#]|$)/i.test(next.src);
 
 /** 控件由 Video.js 10 自定义元素处理；Peach 管片源、时长口径和会话释放。 */
 export const createV10Player: VideojsFactory = (video, options) => {
@@ -32,13 +37,16 @@ export const createV10Player: VideojsFactory = (video, options) => {
   root.id = video.id || `peach-player-${randomId()}`;
   root.setAttribute('lang', interfaceLanguage);
   const container = document.createElement('media-container');
-  let media = document.createElement('hlsjs-video') as MediaElement;
+  const hasHlsElement = typeof customElements !== 'undefined' && Boolean(customElements.get('hlsjs-video'));
+  let media: MediaElement | null = hasHlsElement ? document.createElement('hlsjs-video') as MediaElement : null;
   const parent = video.parentNode;
   parent?.replaceChild(root, video);
   video.removeAttribute('id'); video.className = 'vjs-tech'; video.slot = 'media';
   video.controls = false; video.preload = options.preload === 'auto' ? 'auto' : options.preload === 'none' ? 'none' : 'metadata';
   if (options.poster) video.poster = String(options.poster);
-  media.append(video); container.append(media); provider.append(container); root.append(provider);
+  if (media) { media.append(video); container.append(media); }
+  else container.append(video);
+  provider.append(container); root.append(provider);
   if (options.controls !== false) {
     container.insertAdjacentHTML('beforeend', `<div class="vjs-loading-spinner" aria-label="${t('catalog:playerShell.buffering')}"></div>
       <div class="vjs-error-display"><div class="vjs-modal-dialog-content" role="alert"></div></div>
@@ -65,6 +73,7 @@ export const createV10Player: VideojsFactory = (video, options) => {
   const cleanup = new AbortController();
   const signal = cleanup.signal;
   let disposed = false, sourceGeneration = 0, playGeneration = 0, expectedDuration = 0, source: PlayerSource = { src: '', type: '' }, failure: unknown = null;
+  let pendingSource: Promise<void> | null = null;
   const resetPlaybackWait = observePlaybackWait(video, () => source.src, signal);
   const { active, cancel } = wirePlayerInteractions(root, video, signal, () => expectedDuration || video.duration, options.controls !== false);
   const update = () => {
@@ -94,7 +103,11 @@ export const createV10Player: VideojsFactory = (video, options) => {
     if (message) message.textContent = (value as { message?: string })?.message || t('catalog:playerShell.cannotPlay');
     if (notify) emit('error');
   };
-  media.addEventListener('error', () => showError(media.error || video.error), { signal });
+  const bindMediaError = (target: MediaElement) => {
+    target.addEventListener('error', () => showError(target.error || video.error), { signal });
+  };
+  if (media) bindMediaError(media);
+  video.addEventListener('error', () => { if (!media) showError(video.error) }, { signal });
   const isFullscreen = mountPlayerFullscreen(root, video, () => emit('fullscreenchange'), signal);
   mountVolumeMemory(video, signal);
   const setLoudnessSource = mountPlaybackLoudness(video, signal);
@@ -103,7 +116,7 @@ export const createV10Player: VideojsFactory = (video, options) => {
   const boundEngines = new WeakSet<HlsEngine>();
   let enabledLevels: boolean[] = [], selectionQueued = false;
   const syncLevels = () => {
-    const engine = media.engine;
+    const engine = media?.engine;
     if (!engine || !Array.isArray(engine.levels)) return;
     if (enabledLevels.length !== engine.levels.length) enabledLevels = engine.levels.map(() => true);
     for (let index = 0; index < engine.levels.length; index++) {
@@ -115,7 +128,7 @@ export const createV10Player: VideojsFactory = (video, options) => {
           selectionQueued = true;
           const generation = sourceGeneration;
           queueMicrotask(() => {
-            if (disposed || media.engine !== engine || generation !== sourceGeneration) return;
+            if (disposed || media?.engine !== engine || generation !== sourceGeneration) return;
             selectionQueued = false;
             const selected = enabledLevels.flatMap((enabled, at) => enabled ? [at] : []);
             engine.currentLevel = selected.length === 1 ? selected[0]! : -1;
@@ -128,12 +141,33 @@ export const createV10Player: VideojsFactory = (video, options) => {
   };
   levels.on = (_names, callback) => events.addEventListener('qualitychange', callback, { signal });
   const attachEngine = () => {
-    const engine = media.engine;
+    const engine = media?.engine;
     if (engine && Array.isArray(engine.levels) && !boundEngines.has(engine)) {
       boundEngines.add(engine);
       engine.on('hlsManifestParsed', syncLevels); engine.on('hlsLevelSwitched', syncLevels);
     }
     syncLevels();
+  };
+  const mountMediaElement = (tag: 'hlsjs-video' | 'dash-video', next: PlayerSource) => {
+    const resolved = new URL(next.src, location.href).href;
+    if (media?.localName !== tag) {
+      const previous = media;
+      const nextMedia = document.createElement(tag) as MediaElement;
+      if (previous) {
+        previous.replaceWith(nextMedia);
+        nextMedia.append(video);
+        previous.adapter?.destroy();
+      } else {
+        video.removeAttribute('src');
+        video.replaceWith(nextMedia);
+        nextMedia.append(video);
+      }
+      media = nextMedia;
+      bindMediaError(media);
+      enabledLevels = []; levels.length = 0;
+    }
+    media.source = { src: resolved, type: next.type };
+    attachEngine();
   };
   video.addEventListener('loadedmetadata', attachEngine, { signal });
   const player = {
@@ -145,14 +179,16 @@ export const createV10Player: VideojsFactory = (video, options) => {
     isDisposed: () => disposed,
     dispose: () => {
       if (disposed) return;
-      emit('dispose'); disposed = true; cleanup.abort();
-      media.adapter.destroy(); video.pause(); video.removeAttribute('src'); video.load(); root.remove();
+      emit('dispose'); disposed = true; pendingSource = null; cleanup.abort();
+      media?.adapter?.destroy(); video.pause(); video.removeAttribute('src'); video.load(); root.remove();
     },
     trigger: emit,
     paused: () => video.paused, ended: () => video.ended,
     error: (value?: { code: number; message: string }) => value ? showError(value, false) : failure || video.error,
     play: async () => {
       const generation = ++playGeneration;
+      if (pendingSource) await pendingSource;
+      if (disposed || generation !== playGeneration) throw new DOMException(t('catalog:playerShell.requestCanceled'), 'AbortError');
       // 官方 HLS adapter 在微任务里挂载片源；原生 play 必须使用已经挂载的片源。
       await Promise.resolve();
       if (disposed || generation !== playGeneration) throw new DOMException(t('catalog:playerShell.requestCanceled'), 'AbortError');
@@ -171,21 +207,42 @@ export const createV10Player: VideojsFactory = (video, options) => {
       resetPlaybackWait();
       source = next; failure = null; root.classList.remove('vjs-error');
       setLoudnessSource(next.src);
-      sourceGeneration++; playGeneration++; selectionQueued = false; enabledLevels = []; levels.length = 0;
-      const tag = next.type.toLowerCase().includes('dash') ? 'dash-video' : 'hlsjs-video';
-      if (media.localName !== tag) {
-        const previous = media;
-        media = document.createElement(tag) as MediaElement;
-        previous.replaceWith(media); media.append(video); previous.adapter.destroy();
-        media.addEventListener('error', () => showError(media.error || video.error), { signal });
-        enabledLevels = []; levels.length = 0;
+      sourceGeneration++; playGeneration++; pendingSource = null; selectionQueued = false; enabledLevels = []; levels.length = 0;
+      const dash = isDashSource(next);
+      const hls = !dash && isHlsSource(next);
+      if (dash || hls) {
+        const tag = dash ? 'dash-video' : 'hlsjs-video';
+        if (typeof customElements !== 'undefined' && customElements.get(tag)) {
+          mountMediaElement(tag, next);
+          return;
+        }
+        const generation = sourceGeneration;
+        const loadEngine = dash ? ensureDashVideo : ensureHlsVideo;
+        const loading = loadEngine().then(() => {
+          if (disposed || generation !== sourceGeneration) return;
+          mountMediaElement(tag, next);
+        }, (error: unknown) => {
+          if (!disposed && generation === sourceGeneration) showError(error);
+        }).finally(() => { if (pendingSource === loading) pendingSource = null });
+        pendingSource = loading;
+        return;
       }
-      media.source = { src: new URL(next.src, location.href).href, type: next.type };
-      attachEngine();
+      if (media?.localName === 'hlsjs-video') {
+        media.source = { src: new URL(next.src, location.href).href, type: next.type };
+        attachEngine();
+        return;
+      }
+      if (media) {
+        const previous = media;
+        media = null;
+        previous.replaceWith(video);
+        previous.adapter?.destroy();
+      }
+      video.src = new URL(next.src, location.href).href;
     },
     currentSrc: () => source.src, currentSource: () => source,
     qualityLevels: () => levels,
-    bandwidth: () => media.engine?.bandwidthEstimate || 0,
+    bandwidth: () => media?.engine?.bandwidthEstimate || 0,
     addRemoteTextTrack: (track: Record<string, unknown>) => {
       const node = document.createElement('track');
       node.id = String(track.id || '');

@@ -53,6 +53,11 @@ describe('右方向键临时二倍速', () => {
           return route.fulfill({ status: 206, body: body.subarray(start, end + 1), contentType: 'video/mp4',
             headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${body.length}` } });
         });
+        if (protocol === 'hls') {
+          await page.route('**/api/stream-plan?**', route => route.fulfill({ json: {
+            protocol: 'hls', mime_type: 'application/vnd.apple.mpegurl', src: '/hold-speed-fixture/video.m3u8',
+          } }));
+        }
         await page.route('**/hold-speed-fixture/**', route => {
           const name = basename(new URL(route.request().url()).pathname);
           assert.match(name, /^(video\.m3u8|part-\d+\.ts)$/);
@@ -63,11 +68,7 @@ describe('右方向键临时二倍速', () => {
       const { page, problems } = opened;
       try {
         if (protocol === 'hls') {
-          await page.locator('#stage hlsjs-video').evaluate(node => {
-            (node as unknown as { source: { src: string; type: string } }).source = {
-              src: '/hold-speed-fixture/video.m3u8', type: 'application/vnd.apple.mpegurl',
-            };
-          });
+          await page.locator('#stage hlsjs-video').waitFor();
         }
         await page.waitForFunction(() => {
           const video = document.querySelector<HTMLVideoElement>('#stage video.vjs-tech');

@@ -3,12 +3,17 @@
  * 低频页面由路由的 `routeChunk` 动态导入，拆成带内容哈希的 `peach-app.<名字>-<哈希>.js`，服务端按长期不变缓存
  * （ADR-0118）。首屏用得到的模块留在入口，chunk 从入口导入它们，同一模块只有一份实例。
  * 模块别名直接指向唯一源码，浏览器仅在启用开发取证时请求独立的 agentation 模块。 */
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 import { browserArtifacts, browserSymbols } from './scripts/sentry-build.ts';
 
 const source = (name: string) => fileURLToPath(new URL(`./src/${name}`, import.meta.url));
+const rootManifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+  devDependencies: Record<string, string>;
+};
+const videojsVendor = fileURLToPath(new URL(`../web/vendor/videojs/${rootManifest.devDependencies['@videojs/cdn']}`, import.meta.url));
 
 export default defineConfig({
   plugins: [tailwindcss(), ...browserSymbols('peach-app')],
@@ -19,6 +24,7 @@ export default defineConfig({
     '@peach/legacy/ui-sounds': source('ui-kit/sounds.ts'), '@peach/legacy/middle-truncate': source('ui-kit/middle-truncate.ts'),
     '@peach/card-art': source('card-art/index.ts'), '@peach/appearance': source('appearance/index.ts'),
     '@peach/query': source('query/index.ts'), '@peach/history': source('history/index.ts'), '@peach/shell': source('shell/index.ts'),
+    '@peach/vendor-videojs': videojsVendor,
     '@/registry': source('react/evilcharts/registry'), '@/lib/utils': source('react/charts/cn.ts'), '@': source('react/boardui'),
   } },
   // 库模式不替换 `process.env.NODE_ENV`。`QueryClient`（`@tanstack/query-core`）随这份产物发出，它的开发期

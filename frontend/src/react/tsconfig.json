@@ -26,6 +26,6 @@
       "@peach/shell": ["../shell/index.ts"]
     }
   },
-  "include": ["./", "../../test/react"],
+  "include": ["./", "../../test/react", "../player/videojs-vendor.d.ts"],
   "exclude": []
 }
