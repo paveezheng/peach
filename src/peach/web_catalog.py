@@ -814,6 +814,13 @@ def q_items(contract: WebContract, args, *, playback_queue=False, assignment=Fal
     attach_edition_groups(contract, rows, shown)
     return {"total": cnt, "work_total": work_total, "bytes": total_bytes, "items": rows, "has_more": has_more}
 
+def _has_local_poster(contract: WebContract, asset_id) -> bool:
+    check = getattr(contract, "has_local_poster", None)
+    if check is not None:
+        return bool(check(asset_id))
+    return (contract.poster_root / f"{asset_id}_4.jpg").is_file()
+
+
 def attach_catalog_list_fields(contract: WebContract, rows: list[dict], *, assignment=False) -> None:
     """首页、统计等清单共用逐文件的封面、归属和人员投影。"""
     if not rows:
@@ -823,7 +830,7 @@ def attach_catalog_list_fields(contract: WebContract, rows: list[dict], *, assig
     for r in rows:
         r["cost"] = cost_for(r['location'], r.get('path'))
         r["has_thumb"] = contract.has_snapshot(r["snapshot_path"])
-        r['has_local_poster'] = (contract.poster_root / f"{r['id']}_4.jpg").is_file()
+        r['has_local_poster'] = _has_local_poster(contract, r['id'])
         attach_artwork_fields(contract, r)
         # 卡片上的出镜者称谓、规范番号、版本徽章与详情页使用同一份投影。
         attach_jav_display_fields(r, r.get("tags", ()), r.pop("_entity_kinds", ()),
@@ -1594,7 +1601,7 @@ def q_item(contract: WebContract, aid):
         d["studio"] = d["entities"]["studio"][0]
     d["cost"] = cost_for(d['location'], d.get('path'))
     d["has_thumb"] = contract.has_snapshot(d["snapshot_path"])
-    d['has_local_poster'] = (contract.poster_root / f"{d['id']}_4.jpg").is_file()
+    d['has_local_poster'] = _has_local_poster(contract, d['id'])
     attach_artwork_fields(contract, d)
     d['network_playback_only'] = _network_playback_only(d['path'])
     # 编辑资料的封面区要知道现在这张是不是用户换上的（ADR-0165）。
@@ -1766,7 +1773,7 @@ def q_related(contract: WebContract, aid, limit=24):
     for d in picked:
         d["cost"] = cost_for(d['location'], d.get('path'))
         d["has_thumb"] = contract.has_snapshot(d["snapshot_path"])
-        d['has_local_poster'] = (contract.poster_root / f"{d['id']}_4.jpg").is_file()
+        d['has_local_poster'] = _has_local_poster(contract, d['id'])
         attach_artwork_fields(contract, d)
         attach_jav_display_fields(
             d, related_tags.get(d["id"], ()), d.pop("_entity_kinds", ()),
