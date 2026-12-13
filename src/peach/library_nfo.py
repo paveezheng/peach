@@ -97,6 +97,8 @@ class SidecarIndex:
         if not numbered:
             names.append(video.stem)
         if self._single_release(code):
+            if code and code.casefold() != video.stem.casefold():
+                names.append(code + '-poster')
             names.extend(['poster', 'folder', 'cover'])
         posters = self._match_images(names)
         return nfo, posters
@@ -149,6 +151,21 @@ def _nfo_root(raw: bytes):
         return ET.fromstring(sanitized)
 
 
+def _art_text(root: ET.Element, *keys: str) -> str:
+    """从 NFO 节点按顺序读取图片引用，优先返回本地相对路径而非远端 URL。"""
+    first = ''
+    for key in keys:
+        for node in root.findall(key):
+            value = (node.text or '').strip()
+            if not value:
+                continue
+            if '://' not in value:
+                return value
+            if not first:
+                first = value
+    return first
+
+
 def read_nfo(path: Path):
     """保留完整原文；拒绝 DTD，并限制 XML 的输入体积。"""
     with path.open('rb') as handle:
@@ -165,18 +182,6 @@ def read_nfo(path: Path):
     def text(*keys):
         return next(((root.findtext(key) or '').strip() for key in keys
                      if (root.findtext(key) or '').strip()), '')
-    def art_text(*keys):
-        first = ''
-        for key in keys:
-            for node in root.findall(key):
-                value = (node.text or '').strip()
-                if not value:
-                    continue
-                if '://' not in value:
-                    return value
-                if not first:
-                    first = value
-        return first
     identifiers = [node.text for node in root.findall('uniqueid')
                    if node.get('type', '').lower() in {'javboss', 'jav', 'javid', 'dvdid', 'num'}]
     identifiers.extend([text('num'), text('sorttitle')])
@@ -197,9 +202,9 @@ def read_nfo(path: Path):
         actresses=[{'japanese_name': (node.findtext('name') or '').strip()}
                    for node in root.findall('actor')], genres=genres, local_tags=genres,
         nfo_kind=root.tag, source_generator=text('generator'),
-        local_art=art_text('art/poster', 'thumb[@aspect="poster"]', 'poster', 'thumb'),
-        local_fanart=art_text('art/fanart', 'art/landscape', 'fanart/thumb',
-                              'thumb[@aspect="landscape"]', 'thumb[@aspect="fanart"]', 'fanart'))
+        local_art=_art_text(root, 'art/poster', 'thumb[@aspect="poster"]', 'poster', 'thumb'),
+        local_fanart=_art_text(root, 'art/fanart', 'art/landscape', 'fanart/thumb',
+                               'thumb[@aspect="landscape"]', 'thumb[@aspect="fanart"]', 'fanart'))
     return payload, raw
 
 

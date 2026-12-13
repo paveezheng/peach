@@ -5197,21 +5197,31 @@ class LocalLandscapeCoverTests(unittest.TestCase):
 
         multipart = self.root / 'multipart'
         multipart.mkdir()
-        for name in ('ABW-102-CD1.mp4', 'ABW-102-CD2.mp4', 'ABW-102-fanart.jpg', 'fanart.jpg', 'poster.jpg'):
+        for name in ('ABW-102-CD1.mp4', 'ABW-102-CD2.mp4', 'ABW-102-fanart.jpg', 'ABW-102-poster.jpg',
+                     'fanart.jpg', 'poster.jpg'):
             (multipart / name).touch()
         mp_index = SidecarIndex(directory_files(multipart))
         for part in ('ABW-102-CD1.mp4', 'ABW-102-CD2.mp4'):
-            self.assertEqual(mp_index.for_video(multipart / part)[1], [multipart / 'poster.jpg'])
+            self.assertEqual(mp_index.for_video(multipart / part)[1],
+                             [multipart / 'ABW-102-poster.jpg', multipart / 'poster.jpg'])
             self.assertEqual(mp_index.fanarts_for_video(multipart / part),
                              [multipart / 'ABW-102-fanart.jpg', multipart / 'fanart.jpg'])
 
+        suffixed = self.root / 'suffixed'
+        suffixed.mkdir()
+        for name in ('ABW-103-C.mp4', 'ABW-103-fanart.jpg', 'ABW-103-poster.jpg'):
+            (suffixed / name).touch()
+        self.assertEqual(sidecars(suffixed / 'ABW-103-C.mp4')[1], [suffixed / 'ABW-103-poster.jpg'])
+        self.assertEqual(fanarts(suffixed / 'ABW-103-C.mp4'), [suffixed / 'ABW-103-fanart.jpg'])
+
         mixed = self.root / 'mixed'
         mixed.mkdir()
-        for name in ('ABC-123.mp4', 'ABC-124.mp4', 'ABC-123-fanart.jpg', 'fanart.jpg', 'landscape.jpg',
-                     'thumb.jpg', 'poster.jpg'):
+        for name in ('ABC-123.mp4', 'ABC-124.mp4', 'ABC-123-fanart.jpg', 'ABC-123-poster.jpg',
+                     'fanart.jpg', 'landscape.jpg', 'thumb.jpg', 'poster.jpg'):
             (mixed / name).touch()
         mixed_index = SidecarIndex(directory_files(mixed))
         self.assertEqual(mixed_index.fanarts_for_video(mixed / 'ABC-123.mp4'), [mixed / 'ABC-123-fanart.jpg'])
+        self.assertEqual(mixed_index.for_video(mixed / 'ABC-123.mp4')[1], [mixed / 'ABC-123-poster.jpg'])
         self.assertEqual(mixed_index.fanarts_for_video(mixed / 'ABC-124.mp4'), [])
         self.assertEqual(mixed_index.for_video(mixed / 'ABC-124.mp4')[1], [])
 
@@ -5396,6 +5406,42 @@ class LocalLandscapeCoverTests(unittest.TestCase):
             self.assertEqual(p_img.size, (800, 538))
             self.assertEqual(f_img.size, (600, 900))
         self.assertTrue(cover_settled(covers / 'ABW-303.jpg'))
+
+        # Blurry local vertical poster below FRONT_MIN_HEIGHT_RATIO is not installed as covers/front/.
+        blurry = self.root / 'blurry_front'
+        blurry.mkdir()
+        vb = blurry / 'SSIS-102.mp4'
+        vb.write_bytes(b'video')
+        self._save_image(blurry / 'fanart.jpg', (1920, 1080), 'navy')
+        self._save_image(blurry / 'poster.jpg', (200, 300), 'crimson')
+
+        # Multi-part folder with <CODE>-fanart.jpg and <CODE>-poster.jpg installs both slots.
+        mp = self.root / 'ssis103'
+        mp.mkdir()
+        vmp1 = mp / 'SSIS-103-CD1.mp4'
+        vmp2 = mp / 'SSIS-103-CD2.mp4'
+        vmp1.write_bytes(b'video1')
+        vmp2.write_bytes(b'video2')
+        self._save_image(mp / 'SSIS-103-fanart.jpg', (800, 538), 'navy')
+        self._save_image(mp / 'SSIS-103-poster.jpg', (600, 900), 'crimson')
+
+        extra_jobs = []
+        for idx, (vid, code) in enumerate(((vb, 'SSIS-102'), (vmp1, 'SSIS-103')), 10):
+            _queue_local_poster(
+                vid, code, covers,
+                enqueue=lambda source, key, target, i=idx, v=vid: extra_jobs.append((dict(id=i, name=v.name), source, key, target)),
+            )
+        self.assertEqual(_read_local_posters(extra_jobs, state, update=lambda **_: None,
+                                             issue=lambda *_a, **_kw: self.fail('应成功读取')), set())
+        with Image.open(covers / 'SSIS-102.jpg') as p_img:
+            self.assertEqual(p_img.size, (1920, 1080))
+        self.assertFalse(jav_poster_crop.front_path(covers / 'SSIS-102.jpg').exists())
+        self.assertIsNone(jav_poster_crop.front_size(jav_poster_crop.read_sidecar(covers / 'SSIS-102.jpg')))
+
+        with Image.open(covers / 'SSIS-103.jpg') as p_img, \
+                Image.open(jav_poster_crop.front_path(covers / 'SSIS-103.jpg')) as f_img:
+            self.assertEqual(p_img.size, (800, 538))
+            self.assertEqual(f_img.size, (600, 900))
 
     def test_non_jav_movie_keeps_vertical_poster_and_is_settled(self):
         from peach.library_processing import _queue_local_poster, _read_local_posters, cover_settled

@@ -500,6 +500,48 @@ def cover_settled(path):
     return max(size) >= 1600
 
 
+def _cover_upgrade_decision(target, code, kept, size, *, is_official, candidate, data, verified_by):
+    """判断在线候选是否应替换本机封面，返回 `(should_replace, local_vertical_upgrade, prior_evidence)`。"""
+    from .community_catalog import origin_of
+    try:
+        prior = json.loads(target.with_suffix('.scraping.json').read_text(encoding='utf-8'))
+        prior = prior if isinstance(prior, dict) else {}
+    except (OSError, ValueError):
+        prior = {}
+    official_replacement = is_official and origin_of(str(prior.get('source_url') or '')) in ('javdb', 'javbus')
+    local_vertical_upgrade = (_is_local_jav_vertical_fallback(target, kept, prior)
+                              and size[0] > size[1] and size[0] >= MIN_WIDTH)
+    improves = kept is None or local_vertical_upgrade or (
+        size[0] > kept[0] if code.upper().startswith('FC2')
+        else size[0] * size[1] > kept[0] * kept[1] * 1.01)
+    should_replace = improves or official_replacement or _corrects_kept_cover(target, candidate, data, verified_by)
+    return should_replace, local_vertical_upgrade, prior
+
+
+def _preserved_local_front(target, kept, new_size, prior, *, local_vertical_upgrade):
+    """在线横封替换本地封面时，保留清晰度不低于新横封（`FRONT_MIN_HEIGHT_RATIO`）的本地竖版正封。"""
+    from . import jav_poster_crop
+    from .cover_artwork import FRONT_MIN_HEIGHT_RATIO
+    min_height = new_size[1] * FRONT_MIN_HEIGHT_RATIO
+    if local_vertical_upgrade:
+        if kept[1] < min_height:
+            return None
+        try:
+            return target.read_bytes()
+        except OSError:
+            return None
+    if kept is None or prior.get('source_url'):
+        return None
+    front_file = jav_poster_crop.front_path(target)
+    front_dim = measure_image_file(front_file)
+    if not (front_dim and front_dim[0] < front_dim[1] and front_dim[1] >= min_height):
+        return None
+    try:
+        return front_file.read_bytes()
+    except OSError:
+        return None
+
+
 def _corrects_kept_cover(target, candidate, data, verified_by):
     """本机那张更宽，却是没经印证的另一张图，而问来的这张经过了印证：照样换。
 
@@ -1059,43 +1101,18 @@ class LibraryMetadataProvider:
                 raise CoverKept('errors.libraryProcessing.coverNotImproved', {'width': kept[0], 'height': kept[1]})
             raise _unreached(problems) if problems else NotFound('errors.libraryProcessing.noCover')
         candidate, size, data = chosen
-        # 官方图可替换社区转存图；在线横版封套可替换本机竖图占位；同类来源按像素面积升级。
-        from .community_catalog import origin_of
-        try:
-            prior = json.loads(target.with_suffix('.scraping.json').read_text(encoding='utf-8'))
-            prior = prior if isinstance(prior, dict) else {}
-        except (OSError, ValueError):
-            prior = {}
-        official_replacement = (official is not None and chosen is official
-                                and origin_of(str(prior.get('source_url') or '')) in ('javdb', 'javbus'))
-        local_vertical_upgrade = (_is_local_jav_vertical_fallback(target, kept, prior)
-                                  and size[0] > size[1] and size[0] >= MIN_WIDTH)
-        improves = kept is None or local_vertical_upgrade or (
-            size[0] > kept[0] if code.upper().startswith('FC2')
-            else size[0] * size[1] > kept[0] * kept[1] * 1.01)
-        if (not improves and not official_replacement
-                and not _corrects_kept_cover(target, candidate, data, verified_by)):
+        should_replace, local_vertical_upgrade, prior = _cover_upgrade_decision(
+            target, code, kept, size, is_official=(official is not None and chosen is official),
+            candidate=candidate, data=data, verified_by=verified_by)
+        if not should_replace:
             if problems and not kept_usable:
                 # 有来源这一趟没问成（冷却、配额、超时），它那里可能有原图：本机还没有能用的封面时不能记成一周不问。
                 raise _unreached(problems)
             raise CoverKept('errors.libraryProcessing.coverNotImproved', {'width': size[0], 'height': size[1]})
-        from .cover_artwork import FRONT_MIN_HEIGHT_RATIO, install_cover
-        from . import jav_poster_crop
+        from .cover_artwork import install_cover
         from .jav_cover_fetch import dmm_portrait, is_javdb_image
-        separate_front = None
-        if local_vertical_upgrade and kept[1] >= size[1] * FRONT_MIN_HEIGHT_RATIO:
-            try:
-                separate_front = target.read_bytes()
-            except OSError:
-                separate_front = None
-        elif kept is not None and not prior.get('source_url'):
-            front_file = jav_poster_crop.front_path(target)
-            front_dim = measure_image_file(front_file)
-            if front_dim and front_dim[0] < front_dim[1] and front_dim[1] >= size[1] * FRONT_MIN_HEIGHT_RATIO:
-                try:
-                    separate_front = front_file.read_bytes()
-                except OSError:
-                    separate_front = None
+        separate_front = _preserved_local_front(target, kept, size, prior,
+                                                local_vertical_upgrade=local_vertical_upgrade)
         title = artwork_title(snapshots)
         portrait = dmm_portrait(self.transport, candidate.url, deadline=_extended(deadline, self.excused - mark))
         install_cover(target, code, data, size, evidence=dict(source=candidate.source, title=title,
@@ -1491,7 +1508,10 @@ def _read_local_artwork(source, derived, reader):
             break
         probe(path)
     if landscape is not None:
-        return landscape[0], landscape[1], (portrait[0] if portrait is not None else None), None
+        from .cover_artwork import FRONT_MIN_HEIGHT_RATIO
+        front_data = (portrait[0] if portrait is not None
+                      and portrait[1][1] >= landscape[1][1] * FRONT_MIN_HEIGHT_RATIO else None)
+        return landscape[0], landscape[1], front_data, None
     if square is not None:
         return square[0], square[1], None, None
     if portrait is not None:
