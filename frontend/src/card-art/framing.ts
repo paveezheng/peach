@@ -11,21 +11,24 @@ import { faceFrame } from './face-frame';
 import { faceSourceScale, markClamp, nativeImageFit } from './native-image';
 
 const devicePixels = () => window.devicePixelRatio || 1;
+const AVATAR_STYLE_PROPS = ['position', 'right', 'bottom', 'left', 'top', 'width', 'height', 'max-width', 'max-height'] as const;
 
-/* 圆框里那张图按人脸取景。放大靠改 img 自己的尺寸和偏移，不用 transform：
-   `object-position` 只能在 cover 裁掉的那部分里挪，方图根本没得挪，而 transform
-   缩放会连圆框的描边一起放大。元素撑到「图按 cover 缩放再乘倍数」那么大，再用负偏移
-   把脸心拉到框心，圆框的 `overflow:hidden` 负责裁——和不放大时是同一套几何。 */
-export function avatarFrame(img: HTMLImageElement): void {
-  // 量的是直接父框：图要直接挂在有尺寸的圆框里，中间夹一层 `display:contents` 包装就永远量不到尺寸、不放大。
+/** 触发封面派生档升级的缩放门槛：高于此倍率（设备像素 / 源像素）才往上换一档，避免轻微放大反复重下。 */
+export const COVER_UPGRADE_SCALE = 1.35;
+
+const isGridCardImage = (img: HTMLImageElement): boolean =>
+  Boolean(img.closest('[data-media-card],[data-mix-card],.card'));
+
+interface SizeReading { width: number; height: number }
+interface CoverUpgradeReading { img: HTMLImageElement; tier: '1' | '2'; width: number; height: number; objectFit: string }
+
+function applyAvatarFrame(img: HTMLImageElement, rect: SizeReading): void {
   const ring = img.parentElement;
   if (!ring) return;
-  ['position', 'right', 'bottom', 'left', 'top', 'width', 'height', 'max-width', 'max-height']
-    .forEach(name => img.style.removeProperty(name));
+  for (const name of AVATAR_STYLE_PROPS) img.style.removeProperty(name);
   // 取景完才露面（`09-skeleton.css`）：本函数同步写完样式，先标上；只有等框布局那条路撤掉。
   img.dataset.faceFramed = '';
   if (ring.dataset.nativeSmall === 'true') return;
-  const rect = ring.getBoundingClientRect();
   /* 图加载完时框还没布局，是真会发生的一整类情况：面板隐藏、`display:none` 的页签、
      缓存直出。那一刻框是 0×0，算出来的倍数只能是 1，而 `load` 不会再来第二次——
      放大于是静默地永不生效，页面上看不出和「这张图不需要放大」有任何区别。
@@ -39,7 +42,7 @@ export function avatarFrame(img: HTMLImageElement): void {
       const now = ring.getBoundingClientRect();
       if (!(now.width > 0 && now.height > 0)) return;
       watch.disconnect();
-      avatarFrame(img);
+      applyAvatarFrame(img, now);
     });
     watch.observe(ring);
     return;
@@ -65,6 +68,18 @@ export function avatarFrame(img: HTMLImageElement): void {
   /* 宽常常超过框宽。React 岛的 Tailwind 预检给每张 img `max-width:100%`，会把宽夹回框宽、
      高照样放大，脸偏到左边、右侧露出底色；内联撤掉，图落在哪个容器里都不用再各补一条。 */
   s.maxWidth = 'none'; s.maxHeight = 'none';
+}
+
+/* 圆框里那张图按人脸取景。放大靠改 img 自己的尺寸和偏移，不用 transform：
+   `object-position` 只能在 cover 裁掉的那部分里挪，方图根本没得挪，而 transform
+   缩放会连圆框的描边一起放大。元素撑到「图按 cover 缩放再乘倍数」那么大，再用负偏移
+   把脸心拉到框心，圆框的 `overflow:hidden` 负责裁——和不放大时是同一套几何。 */
+export function avatarFrame(img: HTMLImageElement): void {
+  // 量的是直接父框：先读尺寸再写样式，避免同步先写后读触发强制回流。
+  const ring = img.parentElement;
+  if (!ring) return;
+  const rect = ring.dataset.nativeSmall === 'true' ? { width: 0, height: 0 } : ring.getBoundingClientRect();
+  applyAvatarFrame(img, rect);
 }
 
 /* 官方封面有三种形态，实测过：整张封套约 1.48（左侧是剧照拼贴，右侧才是正封），
@@ -167,23 +182,36 @@ function wideSleeve(img: HTMLImageElement): boolean {
     && ratio >= WIDE_SLEEVE_RATIO_MIN && ratio < WIDE_SLEEVE_RATIO_MAX;
 }
 
-/* 卡片先取封面的派生档（`/cover?thumb=2` 或 `thumb=1`，见 `cardCoverUrl`）：高清原件一张
-   解码 38 MB，一页几十张挤爆解码缓存，来回滚动时滚走的被清掉、滚回来现解，那一段是空白。
-   取景落定之后量这张图在屏幕上铺开多大：一个源像素要占不止一个设备像素，就是这一档不够
-   清楚，往上换一档——800 那档换 1600 那档，1600 那档换原件。换上的那张加载完会再量一次。
-   单列、大图这些真用得上像素的地方最后落到原件，多列时屏幕本来就放不下那么多像素。
-   `thumbSrc` 只记第一张派生档：模糊补底复用已经到手的那张小图。 */
-export function upgradeCover(img: HTMLImageElement): void {
-  const tier = /[?&]thumb=([12])(?=&|$)/.exec(img.src)?.[1];
-  if (!tier || !img.naturalWidth) return;
+function readUpgradeCandidate(img: HTMLImageElement): CoverUpgradeReading | null {
+  const tier = /[?&]thumb=([12])(?=&|$)/.exec(img.src)?.[1] as '1' | '2' | undefined;
+  if (!tier || !img.naturalWidth) return null;
+  // 普通卡片网格最高只升级到 1600px（thumb=1），避免列表里成批拉取多 MB 原件 `/cover`。
+  if (tier === '1' && isGridCardImage(img)) return null;
   const { width, height } = img.getBoundingClientRect();
-  const pick = getComputedStyle(img).objectFit === 'contain' ? Math.min : Math.max;
+  const objectFit = getComputedStyle(img).objectFit;
+  return { img, tier, width, height, objectFit };
+}
+
+function applyUpgradeCover(reading: CoverUpgradeReading): void {
+  const { img, tier, width, height, objectFit } = reading;
+  if (!img.naturalWidth) return;
+  const pick = objectFit === 'contain' ? Math.min : Math.max;
   const scale = pick(width / img.naturalWidth, height / img.naturalHeight) * devicePixels();
-  if (!(scale > 1.01)) return;
+  if (!(scale > COVER_UPGRADE_SCALE)) return;
   img.dataset.thumbSrc ||= img.src;
   img.src = tier === '2'
     ? img.src.replace(/([?&])thumb=2(?=&|$)/, '$1thumb=1')
     : img.src.replace(/[?&]thumb=1(?=&|$)/, '');
+}
+
+/* 卡片先取封面的派生档（`/cover?thumb=2` 或 `thumb=1`，见 `cardCoverUrl`）：高清原件一张
+   解码 38 MB，一页几十张挤爆解码缓存，来回滚动时滚走的被清掉、滚回来现解，那一段是空白。
+   取景落定之后量这张图在屏幕上铺开多大：只有明显超出阈值（`COVER_UPGRADE_SCALE`）才往上换一档——
+   800 那档换 1600 那档；普通卡片网格止步于 1600 那档，独立大位才按需换回原件。
+   `thumbSrc` 只记第一张派生档：模糊补底复用已经到手的那张小图。 */
+export function upgradeCover(img: HTMLImageElement): void {
+  const reading = readUpgradeCandidate(img);
+  if (reading) applyUpgradeCover(reading);
 }
 
 /* 容器比例只有 `.pic` 的 `--card-ratio` 知道：竖屏开关、JAV 大图和普通卡片各写一个
@@ -245,18 +273,49 @@ export function settleImage(img: HTMLImageElement): void {
   timer = setTimeout(drop, 1000);
 }
 
+interface FitReading { box: HTMLElement; width: number; height: number }
+
+function readFitNative(img: HTMLImageElement): FitReading | null {
+  const box = img.closest<HTMLElement>('[data-fit-native]');
+  if (!box || !img.naturalWidth) return null;
+  return { box, width: box.clientWidth, height: box.clientHeight };
+}
+
+function applyFitNative(img: HTMLImageElement, { box, width: boxW, height: boxH }: FitReading): void {
+  /* 超扁、超高的标识另走一条：短边撑到下限、长边两头裁掉（`[data-native-clamp]` 换成 cover），
+     不补底——那一圈模糊放大的是一道线，只会糊成一大块。 */
+  const clamp = box.dataset.fitNative === 'mark'
+    ? markClamp(img.naturalWidth, img.naturalHeight, boxW, boxH) : null;
+  box.dataset.nativeClamp = String(!!clamp);
+  if (clamp) {
+    box.dataset.nativeSmall = 'false';
+    box.style.setProperty('--markw', clamp.width + 'px');
+    box.style.setProperty('--markh', clamp.height + 'px');
+    box.style.setProperty('--markbg', 'none');
+    return;
+  }
+  // 版式切换会改变框的大小，每次按屏幕像素密度重新判断。
+  const { small, width, height } = nativeImageFit(img.naturalWidth, img.naturalHeight, boxW, boxH, devicePixels());
+  box.dataset.nativeSmall = String(small);
+  box.style.setProperty('--markw', small ? width + 'px' : '100%');
+  box.style.setProperty('--markh', small ? height + 'px' : '100%');
+  const src = (img.currentSrc || img.src).replace(/"/g, '%22');
+  box.style.setProperty('--markbg', small ? `url("${src}")` : 'none');
+}
+
 /* 缓存图插进页面的第一帧就画出来了，`load` 却排在下一个任务里：不在这里先取景，那一帧
    要么藏着（`09-skeleton.css`），要么是几何居中。观察回调是微任务，赶在绘制之前。
    不限于 `PENDING_IMAGES` 那几种框：带脸框的头像散在各页，哪里的都一样要先取景。 */
 export function frameCachedImages(node: Element): void {
   const framed = 'img.cover,img[data-facebox]';
   const found = node.matches(framed) ? [node] : node.querySelectorAll(framed);
+  const ready: HTMLImageElement[] = [];
   for (const el of found) {
     const img = el as HTMLImageElement;
-    if (!(img.complete && img.naturalWidth)) continue;
-    if (img.classList.contains('cover')) coverAnchor(img);
-    else { fitNativeImage(img); avatarFrame(img); }
+    if (img.complete && img.naturalWidth) ready.push(img);
   }
+  if (!ready.length) return;
+  processFramedBatch(ready, { settle: false, upgrade: false });
 }
 
 /* 图比框还小时不再拉伸：原尺寸居中摆，空出来的一圈拿同一张图放大模糊补底。
@@ -269,41 +328,99 @@ export function frameCachedImages(node: Element): void {
    `load` 会再来一次，这里读的 `currentSrc` 也就跟着是当前真正显示的那张。
    允许适度放大；明显过小的图片才按源尺寸补底。 */
 export function fitNativeImage(img: HTMLImageElement): void {
-  const box = img.closest<HTMLElement>('[data-fit-native]');
-  if (!box || !img.naturalWidth) return;
-  /* 超扁、超高的标识另走一条：短边撑到下限、长边两头裁掉（`[data-native-clamp]` 换成 cover），
-     不补底——那一圈模糊放大的是一道线，只会糊成一大块。 */
-  const clamp = box.dataset.fitNative === 'mark'
-    ? markClamp(img.naturalWidth, img.naturalHeight, box.clientWidth, box.clientHeight) : null;
-  box.dataset.nativeClamp = String(!!clamp);
-  if (clamp) {
-    box.dataset.nativeSmall = 'false';
-    box.style.setProperty('--markw', clamp.width + 'px');
-    box.style.setProperty('--markh', clamp.height + 'px');
-    box.style.setProperty('--markbg', 'none');
-    return;
-  }
-  // 版式切换会改变框的大小，每次按屏幕像素密度重新判断。
-  const { small, width, height } = nativeImageFit(img.naturalWidth, img.naturalHeight, box.clientWidth, box.clientHeight, devicePixels());
-  box.dataset.nativeSmall = String(small);
-  box.style.setProperty('--markw', small ? width + 'px' : '100%');
-  box.style.setProperty('--markh', small ? height + 'px' : '100%');
-  const src = (img.currentSrc || img.src).replace(/"/g, '%22');
-  box.style.setProperty('--markbg', small ? `url("${src}")` : 'none');
+  const reading = readFitNative(img);
+  if (reading) applyFitNative(img, reading);
 }
 
 /** 已经加载完的图不会再发 `load`，容器换了尺寸就得自己重量一遍。 */
 export function refitNativeImages(root?: ParentNode | null): void {
-  (root || document).querySelectorAll<HTMLImageElement>('[data-fit-native] img').forEach(img => {
-    fitNativeImage(img);
-    if (img.dataset.facebox) avatarFrame(img);
-  });
+  const images = [...(root || document).querySelectorAll<HTMLImageElement>('[data-fit-native] img')];
+  if (!images.length) return;
+  // 先统一读尺寸，再统一写样式，消除整批刷新时的交替读写回流。
+  const plan = images.map(img => ({
+    img,
+    fit: readFitNative(img),
+    faceRect: img.dataset.facebox && img.parentElement ? img.parentElement.getBoundingClientRect() : null,
+  }));
+  for (const entry of plan) {
+    if (entry.fit) applyFitNative(entry.img, entry.fit);
+    if (entry.faceRect) applyAvatarFrame(entry.img, entry.faceRect);
+  }
 }
 
 /** 封面格换版式：格里的番号封面原地换取景类名，已经到手的按新卡片比例重新取景，派生档
  *  不够清楚的换回原件。 */
 export function relayoutCovers(root: ParentNode, layout: JavLayout): void {
-  for (const img of relayoutJavImages(root, layout)) { coverAnchor(img); upgradeCover(img); }
+  const images = relayoutJavImages(root, layout);
+  if (!images.length) return;
+  // 先批量读比例 -> 批量写取景 -> 再批量读升级尺寸 -> 批量写 src，最多触发一次排版。
+  const ratios = images.map(img => ({ img, ratio: img.naturalWidth && img.naturalHeight ? coverRatio(img) : 0 }));
+  for (const { img, ratio } of ratios) coverAnchor(img, ratio);
+  const upgrades = images.map(readUpgradeCandidate).filter((item): item is CoverUpgradeReading => item !== null);
+  for (const reading of upgrades) applyUpgradeCover(reading);
+}
+
+/** 两阶段批处理：先完成整批 DOM 几何读取，再统一执行所有样式/属性写入，避免每张图触发一次同步回流。 */
+function processFramedBatch(images: HTMLImageElement[], options: { settle: boolean; upgrade: boolean }): void {
+  interface BatchEntry {
+    img: HTMLImageElement;
+    isCover: boolean;
+    isFace: boolean;
+    fit: FitReading | null;
+    coverRatioValue: number;
+    faceRect: SizeReading | null;
+  }
+  // 阶段 1（纯读）：不写任何样式/类名，集中采集全部容器尺寸与比例。
+  const entries: BatchEntry[] = [];
+  for (const img of images) {
+    if (!img.isConnected) continue;
+    const isCover = img.classList.contains('cover');
+    const isFace = !isCover && Boolean(img.dataset.facebox);
+    const fit = readFitNative(img);
+    const coverRatioValue = isCover && img.naturalWidth && img.naturalHeight ? coverRatio(img) : 0;
+    const faceRect = isFace && img.parentElement ? img.parentElement.getBoundingClientRect() : null;
+    entries.push({ img, isCover, isFace, fit, coverRatioValue, faceRect });
+  }
+  // 阶段 2（纯写）：集中落盘微光收尾、原尺寸判定、封面取景与人脸放大。
+  const coverTargets: HTMLImageElement[] = [];
+  for (const entry of entries) {
+    if (options.settle) settleImage(entry.img);
+    if (entry.fit) applyFitNative(entry.img, entry.fit);
+    if (entry.isCover) {
+      coverAnchor(entry.img, entry.coverRatioValue);
+      if (options.upgrade) coverTargets.push(entry.img);
+    } else if (entry.isFace && entry.faceRect) {
+      applyAvatarFrame(entry.img, entry.faceRect);
+    }
+  }
+  if (!coverTargets.length) return;
+  // 阶段 3（纯读 -> 纯写）：所有封面取景完成后集中量一次显示尺寸，再统一决定是否升级派生档。
+  const upgrades = coverTargets.map(readUpgradeCandidate).filter((item): item is CoverUpgradeReading => item !== null);
+  for (const reading of upgrades) applyUpgradeCover(reading);
+}
+
+const pendingLoads = new Set<HTMLImageElement>();
+let loadFrame = 0;
+
+/** 立即冲刷当前帧排队的图片 `load` 批处理队列（主要用于测试或切页前收口）。 */
+export function flushCardArtFrame(): void {
+  if (loadFrame) {
+    cancelAnimationFrame(loadFrame);
+    loadFrame = 0;
+  }
+  if (!pendingLoads.size) return;
+  const batch = [...pendingLoads];
+  pendingLoads.clear();
+  processFramedBatch(batch, { settle: true, upgrade: true });
+}
+
+function scheduleLoadFrame(img: HTMLImageElement): void {
+  pendingLoads.add(img);
+  if (loadFrame) return;
+  loadFrame = requestAnimationFrame(() => {
+    loadFrame = 0;
+    flushCardArtFrame();
+  });
 }
 
 let installed = false;
@@ -314,15 +431,11 @@ export function installCardArt(): void {
   installed = true;
   /* 封面是模板字符串拼出来的，没法逐张挂监听；内联 `onload` 属性只能调全局函数，而
      模块里的取景函数在那里取不到——页面会每张图报一次 ReferenceError，封面全部按回落
-     取景。`load` 不冒泡，但捕获阶段照样收得到。 */
+     取景。`load` 不冒泡，但捕获阶段照样收得到。同帧到达的多张图并进单次 rAF 两阶段批处理。 */
   document.addEventListener('load', event => {
     const img = event.target;
     if (!(img instanceof HTMLImageElement)) return;
-    settleImage(img);
-    fitNativeImage(img);
-    if (img.classList.contains('cover')) { coverAnchor(img); upgradeCover(img); }
-    // 头像走同一条路，理由也同一个：倍数要等图和框都落地才算得出来。
-    else if (img.dataset.facebox) avatarFrame(img);
+    scheduleLoadFrame(img);
   }, true);
   new MutationObserver(records => {
     for (const record of records) for (const node of record.addedNodes)

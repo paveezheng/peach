@@ -8,7 +8,7 @@ import { Textarea } from '@/components/base/textarea/textarea';
 import { apiGet, apiSend, ApiError, errorMessage } from '../../api';
 import { interfaceLanguage, t } from '../../i18n';
 import { seekVideoBy } from '../../player/playback';
-import { aiConnectionLabel, AI_CONNECTIONS_KEY, AI_CONNECTIONS_URL, type AIConnections } from '../settings/ai-library-settings';
+import { aiConnectionLabel, AI_CONNECTIONS_KEY, AI_CONNECTIONS_URL, type AIConnections } from '../settings/ai-connections';
 import { aiModelLabel, AI_ASSET_TASKS, preferredAIConnection } from '../settings/use-ai-models';
 import { ErrorText, Help } from '../settings/section';
 import { Note } from '../components/note';

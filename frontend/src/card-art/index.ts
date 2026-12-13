@@ -14,8 +14,9 @@ export {
 } from './markup';
 export type { Artwork, ArtworkKind, CoverItem, FaceFocus, FaceRef, IdentityItem } from './markup';
 export {
-  avatarFrame, coverAnchor, coverFace, coverRatio, fitNativeImage, frameCachedImages, installCardArt,
-  posterPanel, refitNativeImages, relayoutCovers, settleImage, upgradeCover, watchPendingImages,
+  avatarFrame, COVER_UPGRADE_SCALE, coverAnchor, coverFace, coverRatio, fitNativeImage, flushCardArtFrame,
+  frameCachedImages, installCardArt, posterPanel, refitNativeImages, relayoutCovers, settleImage, upgradeCover,
+  watchPendingImages,
 } from './framing';
 export { COVER_STATE_TITLE, coverFetchingHtml, coverQueuedMarkHtml, coverReason, coverStateAction, coverStateHtml } from './cover-state';
 export type { CoverState, CoverStateItem } from './cover-state';

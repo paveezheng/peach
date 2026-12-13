@@ -47,10 +47,13 @@ export function createResultRefresher() {
           pending.clear();
           const filters = { predicate: (query: { queryKey: readonly unknown[] }) => heads.has(String(query.queryKey[0]))
             && (query.queryKey[0] !== 'follow-manage' || query.queryKey.length === 1 || query.queryKey[1] === 'feeds') };
-          const inFlight = queryClient.getQueryCache().findAll(filters)
-            .some(query => query.isActive() && query.state.fetchStatus === 'fetching');
+          const inFlightHeads = new Set(
+            queryClient.getQueryCache().findAll(filters)
+              .filter(query => query.isActive() && query.state.fetchStatus === 'fetching')
+              .map(query => String(query.queryKey[0])),
+          );
           await queryClient.invalidateQueries(filters, { cancelRefetch: false });
-          if (inFlight) for (const head of heads) pending.add(head);
+          for (const head of inFlightHeads) pending.add(head);
         }
       })().finally(() => { running = null });
     }

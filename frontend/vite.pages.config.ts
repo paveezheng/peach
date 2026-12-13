@@ -39,6 +39,9 @@ export default defineConfig({
     rollupOptions: {
       output: {
         codeSplitting: false,
+        // Vite 8 的 ES 库模式默认关掉空白压缩并保留注解注释；显式开启全量压缩以缩小免登录页体积。
+        minify: true,
+        comments: false,
         assetFileNames: 'peach-pages.[ext]',
       },
     },

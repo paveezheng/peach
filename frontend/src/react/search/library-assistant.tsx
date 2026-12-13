@@ -14,7 +14,7 @@ import { appSettingsStore } from '../../appearance/settings';
 import { t } from '../../i18n';
 import { onLibraries, publishedLibraries } from '../../library-catalog';
 import { CATALOG_ANY_FIELDS } from '../catalog-grid/catalog-state';
-import { AI_CONNECTIONS_KEY, AI_CONNECTIONS_URL, type AIConnections, type TaskProfile } from '../settings/ai-library-settings';
+import { AI_CONNECTIONS_KEY, AI_CONNECTIONS_URL, type AIConnections, type TaskProfile } from '../settings/ai-connections';
 import { CUSTOM_TASKS_URL, useCustomTasks } from '../settings/ai-custom-tasks';
 import { Note } from '../components/note';
 import { Disclosure, ErrorText, Help } from '../settings/section';

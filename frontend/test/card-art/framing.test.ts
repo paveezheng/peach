@@ -4,8 +4,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  avatarFrame, coverAnchor, fitNativeImage, installCardArt, refitNativeImages, settleImage, upgradeCover,
-  watchPendingImages,
+  avatarFrame, COVER_UPGRADE_SCALE, coverAnchor, fitNativeImage, flushCardArtFrame, installCardArt,
+  refitNativeImages, settleImage, upgradeCover, watchPendingImages,
 } from '../../src/card-art/framing';
 import { coverImage } from '../../src/card-art/markup';
 
@@ -218,30 +218,36 @@ describe('宽正封框', () => {
   });
 });
 
-describe('upgradeCover：派生档不够清楚就换回原件', () => {
-  it('一个源像素要占不止一个设备像素才换，模糊底仍取派生档', () => {
+describe('upgradeCover：派生档明显不够清楚才往上换', () => {
+  it('独立大位超过缩放阈值才升级，轻微放大不触发重下，模糊底仍取派生档', () => {
     const host = mount('<div class="pic"><img class="poster cover" src="/cover?code=A&thumb=1"></div>');
     const img = sized(host.querySelector('img')!, 300, 200);
     boxOf(img, 600, 400);
     upgradeCover(img);
     expect(new URL(img.src).search).toBe('?code=A');
     expect(img.dataset.thumbSrc).toContain('/cover?code=A&thumb=1');
+    const slight = sized(mount('<img class="poster cover" src="/cover?code=S&thumb=2">').querySelector('img')!, 800, 538);
+    boxOf(slight, 1000, 672); // scale = 1.25 <= COVER_UPGRADE_SCALE (1.35)
+    upgradeCover(slight);
+    expect(slight.getAttribute('src')).toBe('/cover?code=S&thumb=2');
     const sharp = sized(mount('<img class="poster cover" src="/cover?code=B&thumb=1">').querySelector('img')!, 1200, 800);
     boxOf(sharp, 600, 400);
     upgradeCover(sharp);
     expect(sharp.getAttribute('src')).toBe('/cover?code=B&thumb=1');
   });
 
-  it('800 那一档不够清楚先换 1600 那一档，版本号留着；模糊底记第一张派生档', () => {
-    const host = mount('<div class="pic"><img class="poster cover" src="/cover?code=A&thumb=2&v=9"></div>');
+  it('800 那一档超过阈值先换 1600 那一档，版本号留着；普通网格卡片止步于 thumb=1 不自动升级原图', () => {
+    expect(COVER_UPGRADE_SCALE).toBe(1.35);
+    const host = mount('<article data-media-card=""><div class="pic"><img class="poster cover" src="/cover?code=A&thumb=2&v=9"></div></article>');
     const img = sized(host.querySelector('img')!, 800, 538);
-    boxOf(img, 1000, 672);
-    upgradeCover(img);
-    expect(new URL(img.src).search).toBe('?code=A&thumb=1&v=9');
-    sized(img, 1600, 1076);
+    boxOf(img, 1200, 807); // scale = 1.5 > 1.35
     upgradeCover(img);
     expect(new URL(img.src).search).toBe('?code=A&thumb=1&v=9');
     expect(img.dataset.thumbSrc).toContain('/cover?code=A&thumb=2&v=9');
+    // 即便放大倍率超过阈值，普通网格卡片也不再升级到多 MB 原图 `/cover`
+    sized(img, 800, 538);
+    upgradeCover(img);
+    expect(new URL(img.src).search).toBe('?code=A&thumb=1&v=9');
     const fits = sized(mount('<img class="poster cover" src="/cover?code=B&thumb=2">').querySelector('img')!, 800, 538);
     boxOf(fits, 333, 224);
     upgradeCover(fits);
@@ -311,7 +317,7 @@ describe('加载微光', () => {
   });
 });
 
-describe('installCardArt：全站一组捕获监听', () => {
+describe('installCardArt：全站一组捕获监听与单帧 rAF 两阶段批处理', () => {
   it('头像加载完按脸框取景；封面加载完取景；取不到图收掉微光', () => {
     installCardArt();
     installCardArt();
@@ -319,13 +325,52 @@ describe('installCardArt：全站一组捕获监听', () => {
     const face = sized(host.querySelector<HTMLImageElement>('.ring img')!, 640, 960);
     boxOf(face.parentElement!, 160, 160);
     face.dispatchEvent(new Event('load'));
-    expect(face.dataset.faceFramed).toBe('');
-    expect(face.style.width).not.toBe('');
     const cover = sized(host.querySelector<HTMLImageElement>('img.cover')!, 1600, 900);
     cover.dispatchEvent(new Event('load'));
+    // 同一帧内两张图合入单次 rAF 批处理，不阻塞同步 load 回调
+    flushCardArtFrame();
+    expect(face.dataset.faceFramed).toBe('');
+    expect(face.style.width).not.toBe('');
     expect(cover.dataset.frame).toBe('still');
     const gone = host.querySelector<HTMLImageElement>('img[src="/gone"]')!;
     gone.dispatchEvent(new Event('error'));
     expect(gone.parentElement!.classList.contains('imgwait')).toBe(false);
+  });
+
+  it('同帧多张图 load 合并为一次 rAF：先集中读取全部容器尺寸，再统一写入样式', () => {
+    installCardArt();
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    const host = mount(
+      '<span class="ring"><img data-facebox="0.439 0.224 67 640 960"></span>'
+      + '<span class="ring"><img data-facebox="0.439 0.224 67 640 960"></span>',
+    );
+    const images = [...host.querySelectorAll<HTMLImageElement>('.ring img')];
+    const events: string[] = [];
+    images.forEach((img, index) => {
+      sized(img, 640, 960);
+      const ring = img.parentElement!;
+      ring.getBoundingClientRect = () => {
+        events.push(`read-${index}`);
+        return { width: 160, height: 160, x: 0, y: 0, top: 0, left: 0, right: 160, bottom: 160, toJSON: () => ({}) };
+      };
+      const origSet = img.style.setProperty.bind(img.style);
+      const origRemove = img.style.removeProperty.bind(img.style);
+      vi.spyOn(img.style, 'removeProperty').mockImplementation((prop) => {
+        if (prop === 'position') events.push(`write-${index}`);
+        return origRemove(prop);
+      });
+      vi.spyOn(img.style, 'setProperty').mockImplementation((prop, val) => origSet(prop, val));
+    });
+    images[0]!.dispatchEvent(new Event('load'));
+    images[1]!.dispatchEvent(new Event('load'));
+    expect(raf).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([]);
+    frames[0]!(16);
+    expect(events).toEqual(['read-0', 'read-1', 'write-0', 'write-1']);
+    raf.mockRestore();
   });
 });

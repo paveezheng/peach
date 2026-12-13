@@ -54,12 +54,11 @@ export const coverUrl = (item: { code?: string | null; cover_key?: string; cover
     item.cover_version);
 };
 
-/** 卡片网格起步取 800 那一档的屏幕像素密度上限。 */
-export const CARD_COVER_SMALL_DPR = 1.5;
+/** 卡片网格起步取 800 那一档的屏幕像素密度上限：1x 与 2x 屏多列小卡均从 `thumb=2` 起步，避免直拉 1600px。 */
+export const CARD_COVER_SMALL_DPR = 2;
 
-/* 卡片网格的封面先取哪一档。卡片在 1440 宽桌面上铺开 168–360 CSS px，一倍屏要不到 400
-   设备像素，800 那一档就够；更密的屏起步取 1600 那一档，大位封面不必先糊后清、多下一张。
-   起步档不够清楚的，由 `upgradeCover` 量过显示尺寸再往上换。 */
+/* 卡片网格的封面先取哪一档。多列卡片在桌面上铺开 168–360 CSS px，在 2x 屏下 800 那一档已足够清晰；
+   仅 3x 超高密屏起步取 1600 那一档。单列大卡等确实像素不够的场景，由 `upgradeCover` 按显示尺寸再升级。 */
 export const cardCoverUrl = (item: { code?: string | null; cover_key?: string; cover_version?: string }): string =>
   coverUrl(item, (window.devicePixelRatio || 1) <= CARD_COVER_SMALL_DPR ? 2 : 1);
 
