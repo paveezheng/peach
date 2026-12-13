@@ -118,6 +118,34 @@ def vaapi_devices(configured: str = "") -> list[str]:
     return [configured] if configured else sorted(p.as_posix() for p in Path("/dev/dri").glob("renderD*"))
 
 
+#: WSL2 与 WSL2 Docker 透传的 NVENC 运行库常见目录。
+_WSL_NVENC_LIB_DIRS = (
+    Path("/usr/lib/wsl/lib"),
+    Path("/usr/lib/x86_64-linux-gnu"),
+    Path("/usr/lib/aarch64-linux-gnu"),
+)
+_NVENC_LIB_NAME = "libnvidia-encode.so.1"
+
+
+def _has_wsl_nvidia() -> bool:
+    """WSL2 本机或容器同时存在 `/dev/dxg` 与 NVIDIA NVENC 运行库。"""
+    if not sys.platform.startswith("linux") or not Path("/dev/dxg").exists():
+        return False
+    extra = (Path(entry) for raw in os.environ.get("LD_LIBRARY_PATH", "").split(":") if (entry := raw.strip()))
+    return any((directory / _NVENC_LIB_NAME).exists() for directory in (*_WSL_NVENC_LIB_DIRS, *extra))
+
+
+def _has_linux_nvidia() -> bool:
+    """Linux 本机或容器存在原生 NVIDIA 设备节点，或 WSL2 已透传 NVENC 运行库。"""
+    if not sys.platform.startswith("linux"):
+        return False
+    if Path("/dev/nvidiactl").exists() or Path("/dev/nvidia0").exists():
+        return True
+    if any(p.name.startswith("nvidia") and p.name[6:].isdigit() for p in Path("/dev").glob("nvidia[0-9]*")):
+        return True
+    return _has_wsl_nvidia()
+
+
 def vaapi_decode_options(codec: str, device: str) -> tuple[str, ...]:
     """Linux 显卡解码。同 D3D11VA，不指定输出格式，解出的帧回到内存交给缩放与 JPEG 编码。"""
     if codec not in VAAPI_DECODE_CODECS:
@@ -303,8 +331,7 @@ class HardwareTranscoder:
         if self.backend == "videotoolbox" or (self.backend == "auto" and sys.platform == "darwin"):
             candidates.append(HardwareEncoder("videotoolbox"))
         if self.backend == "nvenc" or (self.backend == "auto" and (
-            sys.platform == "win32" or Path("/dev/nvidia0").exists()
-            or Path("/proc/driver/nvidia/version").exists()
+            sys.platform == "win32" or _has_linux_nvidia()
         )):
             candidates.append(HardwareEncoder("nvenc"))
         candidates.extend(HardwareEncoder(backend) for backend in _WINDOWS_ENCODER_OUTPUT
@@ -355,8 +382,13 @@ class HardwareTranscoder:
                         elif encoder.backend == "qsv" and self._qsv_gpu_frames(ffmpeg):
                             encoder = HardwareEncoder("qsv", gpu_frames=True)
                         available.append(encoder)
-                        # 一个可用 VAAPI 节点足以服务这条链，避免重复尝试同类设备。
-                        if encoder.backend == "vaapi":
+                        # 一个可用 VAAPI 节点足以服务这条链；WSL2 自动模式下 NVENC 可用时跳过虚拟 DRM 节点。
+                        if encoder.backend == "vaapi" or (
+                            encoder.backend == "nvenc"
+                            and self.backend == "auto"
+                            and not self.device
+                            and _has_wsl_nvidia()
+                        ):
                             break
                 self._encoders[ffmpeg] = tuple(available)
                 logger.info("Transcode hardware backend: %s", ", ".join(

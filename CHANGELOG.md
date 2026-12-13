@@ -19,6 +19,7 @@ Entries are written for users to scan: one sentence each, saying where something
 ### Fixed / 修复
 
 - **Settings**: Error notices for AI model loading and certificate QR refresh keep full width instead of collapsing into a narrow vertical strip. / **配置**：AI 模型读取与证书二维码刷新的错误提示保持正常宽度，不再被挤成竖条。
+- **Playback**: Automatic transcoding detects NVIDIA NVENC on WSL2 and multi-GPU Linux setups, skipping the virtual VAAPI probe when NVENC works. / **播放**：自动硬件转码可识别 WSL2 与多卡 Linux 上的 NVIDIA NVENC，并在 WSL2 下跳过虚拟 VAAPI 节点探测。
 
 ## [0.65.0] - 2026-12-06
 

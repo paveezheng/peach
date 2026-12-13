@@ -16,9 +16,28 @@ from peach.transcodes import TranscodeService, _MediaProfile
 
 class HardwareDetectionTests(unittest.TestCase):
     def setUp(self):
-        environment = patch.dict(os.environ, {"PEACH_TRANSCODE_BACKEND": "auto", "PEACH_VAAPI_DEVICE": ""})
+        environment = patch.dict(os.environ, {
+            "PEACH_TRANSCODE_BACKEND": "auto",
+            "PEACH_VAAPI_DEVICE": "",
+            "LD_LIBRARY_PATH": "",
+        })
         environment.start()
         self.addCleanup(environment.stop)
+
+    @staticmethod
+    def _linux_paths(existing: set[str], *, dev_nodes: tuple[str, ...] = (), dri_nodes: tuple[str, ...] = ()):
+        def fake_exists(path: Path) -> bool:
+            return path.as_posix() in existing
+
+        def fake_glob(path: Path, pattern: str):
+            folder = path.as_posix()
+            if folder == "/dev" and pattern == "nvidia[0-9]*":
+                return [Path(item) for item in dev_nodes]
+            if folder == "/dev/dri" and pattern == "renderD*":
+                return [Path(item) for item in dri_nodes]
+            return []
+
+        return fake_exists, fake_glob
 
     def test_linux_render_nodes_are_tried_until_one_encodes(self):
         commands = []
@@ -116,6 +135,108 @@ class HardwareDetectionTests(unittest.TestCase):
                 patch("peach.hardware_transcode.subprocess.run", return_value=Mock(returncode=0)) as run:
             self.assertEqual(HardwareTranscoder().encoders(Path("ffmpeg")), (HardwareEncoder("nvenc"),))
         self.assertIn("h264_nvenc", run.call_args.args[0])
+
+    def test_linux_nvidia_detects_native_multi_gpu_and_wsl_encode_libraries(self):
+        cases = (
+            ("nvidiactl", {"/dev/nvidiactl"}, (), ""),
+            ("nvidia1", set(), ("/dev/nvidia1",), ""),
+            ("wsl-host", {"/dev/dxg", "/usr/lib/wsl/lib/libnvidia-encode.so.1"}, (), ""),
+            ("wsl-docker-x86_64", {"/dev/dxg", "/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1"}, (), ""),
+            ("wsl-docker-arm64", {"/dev/dxg", "/usr/lib/aarch64-linux-gnu/libnvidia-encode.so.1"}, (), ""),
+            ("wsl-ld-library-path", {"/dev/dxg", "/opt/nvidia/lib/libnvidia-encode.so.1"}, (), ":/opt/nvidia/lib:"),
+        )
+        for label, existing, dev_nodes, ld_library_path in cases:
+            fake_exists, fake_glob = self._linux_paths(existing, dev_nodes=dev_nodes)
+            with self.subTest(case=label), \
+                    patch.dict(os.environ, {"LD_LIBRARY_PATH": ld_library_path}), \
+                    patch("peach.hardware_transcode.sys.platform", "linux"), \
+                    patch.object(Path, "exists", fake_exists), \
+                    patch.object(Path, "glob", fake_glob):
+                self.assertEqual(HardwareTranscoder()._candidates(), (HardwareEncoder("nvenc"),))
+
+    def test_linux_nvidia_skips_incomplete_wsl_non_gpu_containers_and_macos(self):
+        negative_cases = (
+            ("dxg-only", {"/dev/dxg"}),
+            ("wsl-compute-only", {"/dev/dxg", "/usr/lib/wsl/lib/libcuda.so.1"}),
+            ("nvenc-lib-without-dxg", {"/usr/lib/wsl/lib/libnvidia-encode.so.1"}),
+            ("proc-only-container", {"/proc/driver/nvidia/version"}),
+            ("empty", set()),
+        )
+        for label, existing in negative_cases:
+            fake_exists, fake_glob = self._linux_paths(existing)
+            with self.subTest(case=label), \
+                    patch("peach.hardware_transcode.sys.platform", "linux"), \
+                    patch.object(Path, "exists", fake_exists), \
+                    patch.object(Path, "glob", fake_glob):
+                self.assertEqual(HardwareTranscoder()._candidates(), ())
+
+        host_files = {"/dev/nvidiactl", "/dev/nvidia0", "/dev/dxg", "/usr/lib/wsl/lib/libnvidia-encode.so.1"}
+        fake_exists, fake_glob = self._linux_paths(host_files, dev_nodes=("/dev/nvidia0",),
+                                                   dri_nodes=("/dev/dri/renderD128",))
+        with self.subTest(case="macos-ignores-host-linux-files"), \
+                patch("peach.hardware_transcode.sys.platform", "darwin"), \
+                patch.object(Path, "exists", fake_exists), \
+                patch.object(Path, "glob", fake_glob):
+            self.assertEqual(HardwareTranscoder()._candidates(), (HardwareEncoder("videotoolbox"),))
+
+    def test_wsl_auto_mode_skips_virtual_vaapi_probe_when_nvenc_succeeds(self):
+        wsl_files = {"/dev/dxg", "/usr/lib/wsl/lib/libnvidia-encode.so.1"}
+        wsl_exists, wsl_glob = self._linux_paths(wsl_files, dri_nodes=("/dev/dri/renderD128",))
+
+        def record_success(captured: list):
+            def run(cmd, **_kwargs):
+                captured.append(cmd)
+                return Mock(returncode=0)
+
+            return run
+
+        # WSL2 自动模式且未指定 VAAPI 设备：NVENC 探测成功后跳过虚拟 /dev/dri/renderD128，不产生多余告警。
+        commands = []
+        with patch("peach.hardware_transcode.sys.platform", "linux"), \
+                patch.object(Path, "exists", wsl_exists), \
+                patch.object(Path, "glob", wsl_glob), \
+                patch("peach.hardware_transcode.subprocess.run", side_effect=record_success(commands)):
+            with self.assertLogs("peach.hardware_transcode", level="INFO") as logs:
+                encoders = HardwareTranscoder().encoders(Path("ffmpeg"))
+        self.assertEqual(encoders, (HardwareEncoder("nvenc"),))
+        self.assertEqual(len(commands), 1)
+        self.assertIn("h264_nvenc", commands[0])
+        self.assertFalse(any("probe failed" in line for line in logs.output))
+
+        # WSL2 上 NVENC 探测失败时仍回退探测 VAAPI 节点。
+        commands = []
+
+        def nvenc_fails(cmd, **_kwargs):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, int("h264_nvenc" in cmd), stderr=b"no nvenc")
+
+        with patch("peach.hardware_transcode.sys.platform", "linux"), \
+                patch.object(Path, "exists", wsl_exists), \
+                patch.object(Path, "glob", wsl_glob), \
+                patch("peach.hardware_transcode.subprocess.run", side_effect=nvenc_fails):
+            encoders = HardwareTranscoder().encoders(Path("ffmpeg"))
+        self.assertEqual(encoders, (HardwareEncoder("vaapi", "/dev/dri/renderD128"),))
+        self.assertEqual(len(commands), 2)
+        self.assertIn("h264_nvenc", commands[0])
+        self.assertIn("h264_vaapi", commands[1])
+
+        # WSL2 显式配置 PEACH_VAAPI_DEVICE，或原生双卡 Linux（无 /dev/dxg）：NVENC 成功后仍保留 VAAPI 候选。
+        native_exists, native_glob = self._linux_paths({"/dev/nvidiactl", "/dev/nvidia0"},
+                                                       dri_nodes=("/dev/dri/renderD128",))
+        for label, env_extra, exists_fn, glob_fn in (
+            ("wsl-explicit-vaapi-device", {"PEACH_VAAPI_DEVICE": "/dev/dri/renderD128"}, wsl_exists, wsl_glob),
+            ("native-dual-gpu", {}, native_exists, native_glob),
+        ):
+            commands = []
+            with self.subTest(case=label), \
+                    patch.dict(os.environ, env_extra), \
+                    patch("peach.hardware_transcode.sys.platform", "linux"), \
+                    patch.object(Path, "exists", exists_fn), \
+                    patch.object(Path, "glob", glob_fn), \
+                    patch("peach.hardware_transcode.subprocess.run", side_effect=record_success(commands)):
+                encoders = HardwareTranscoder().encoders(Path("ffmpeg"))
+            self.assertEqual(encoders, (HardwareEncoder("nvenc"), HardwareEncoder("vaapi", "/dev/dri/renderD128")))
+            self.assertEqual(len(commands), 2)
 
     def test_invalid_backend_has_an_actionable_error(self):
         with patch.dict(os.environ, {"PEACH_TRANSCODE_BACKEND": "typo"}):
