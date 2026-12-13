@@ -1,4 +1,4 @@
-<!-- translated-from: docs/zh-CN/guide/AI.md sha256:c9b706040eab -->
+<!-- translated-from: docs/zh-CN/guide/AI.md sha256:555fc23b390d -->
 
 # AI features: connect a service and use the AI Assistant
 
@@ -20,7 +20,7 @@ Peach lets you use saved AI services only when you open it directly on its own c
 
 Subscription guests without sign-in see only the subscription card. A NAS administrator can separately approve one browser to manage the subscription temporarily. That approval applies only to the subscription.
 
-To submit an API key in the web app, you also need to open Peach over HTTPS or a local loopback address (such as `http://127.0.0.1`). For a NAS you manage over HTTP on your LAN, enter the key with the [terminal command](#hosts-without-a-desktop) instead.
+To submit an API key in the web app, open Peach over HTTPS, through a local loopback address (such as `http://127.0.0.1`), or after signing in on a headless deployment directly over a private LAN address or `.local` name over HTTP. Desktop non-loopback HTTP, unauthenticated access, and Docker NAS ChatGPT browser pairing still require HTTPS or a local loopback address. You can also enter the key with the [terminal command](#hosts-without-a-desktop).
 
 ## Connect an AI service
 
@@ -290,7 +290,7 @@ Before sending, the page names the recipient next to the action, for example "Ge
 | "Open AI Connections on the device running Peach to manage services, tasks, and prompts." | Make the change on the computer running Peach. On Docker or a NAS, enter the key with the [terminal command](#hosts-without-a-desktop) |
 | "Saved AI services are unavailable over public or proxied connections." | Open Peach directly on your LAN, or on the computer running Peach |
 | "To use AI on this device, set an access password under Network and access on that computer…" | Set an access password as described in [Network access](../deploy/NETWORK_ACCESS.md#access-password-and-access-token), then sign in on this device |
-| "Submit API keys over HTTPS or through the local loopback address." | Open Peach through a loopback address on the computer running it, or over HTTPS, or use the terminal command |
+| "Submit API keys over HTTPS or through the local loopback address." | On desktop, open Peach through a local loopback address or over HTTPS. On a headless deployment, sign in first to submit directly over LAN HTTP (or use HTTPS, a loopback address, or the [terminal command](#hosts-without-a-desktop)). Docker NAS browser pairing still requires HTTPS or a local loopback address |
 | "The AI service rejected the credentials. Check the API key and access permissions." | In the provider's console, check that the key is valid and has model access, then enter it again and save |
 | "Check the API base URL, DNS, and port." | Check the address and port. Public addresses must use HTTPS, local hostnames must resolve to loopback or private LAN addresses, and the address must not redirect |
 | "The endpoint changed. Enter the API key for the new endpoint." | Enter the key again after changing the address or protocol |

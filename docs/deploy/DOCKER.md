@@ -1,4 +1,4 @@
-<!-- translated-from: docs/zh-CN/deploy/DOCKER.md sha256:5d76f5c9ba8c -->
+<!-- translated-from: docs/zh-CN/deploy/DOCKER.md sha256:90700170f2d6 -->
 
 # Docker deployment
 
@@ -143,7 +143,7 @@ After configuration, run `docker compose exec peach peach doctor` to check the c
 
 ### Configure AI connections from the NAS terminal
 
-If you manage your NAS over LAN HTTP, enter the AI API key in the container terminal. The terminal hides the key as you type, and Peach saves it in the credentials folder on the data volume. After saving, open **Settings > AI connections** in the web app to see models or test the connection. You don't need to restart the container.
+When managing your NAS over LAN HTTP, you can also enter the AI API key in the container terminal. The terminal hides the key as you type, and Peach saves it in the credentials folder on the data volume. After saving, open **Settings > AI connections** in the web app to see models or test the connection. You don't need to restart the container.
 
 Run the following command in the folder that contains `compose.yaml`, replacing `openai` and `gpt-5.4-mini` with the real provider ID and model ID. If you use a NAS container manager, run `peach ai-configure openai gpt-5.4-mini` in the Peach container's terminal.
 
@@ -157,7 +157,7 @@ For a custom connection, use `custom` and provide `--label`, `--protocol`, and `
 docker compose exec peach peach ai-configure custom example-model --label 'My provider' --protocol openai --base-url https://api.example.com/v1
 ```
 
-If you submit the key in the web app, open Peach directly over HTTPS or a local loopback address.
+If you submit the key in the web app, open Peach directly over HTTPS or a local loopback address, or sign in and submit directly over a private LAN address or `.local` name over HTTP. Unauthenticated access and the ChatGPT browser pairing above still require HTTPS or a local loopback address.
 
 ## Configuration file and paths
 
