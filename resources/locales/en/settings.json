@@ -189,7 +189,7 @@
     "baseUrl": "API base URL",
     "port": "Port",
     "defaultPort": "Default port",
-    "endpointHelp": "Enter the full endpoint, such as http://127.0.0.1:3425/v1. Remote endpoints require HTTPS.",
+    "endpointHelp": "Enter the full endpoint, such as http://127.0.0.1:3425/v1. Public endpoints require HTTPS; private LAN and local addresses also support HTTP.",
     "magpieKeyHelp": "For Magpie on the same machine, use magpie-peach to attribute usage to Peach.",
     "endpointKey": "Enter the API key for the new endpoint",
     "readModels": "Load models",

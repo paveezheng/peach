@@ -987,7 +987,7 @@
       "helpUnavailable": "Peach's website search is unavailable. Try again later or open the help guide.",
       "invalid": "Check the AI service, model, and task settings.",
       "unconfigured": "Set up an API key for this AI service first.",
-      "endpoint": "Check the API base URL, DNS, and port. Remote endpoints require HTTPS. Loopback addresses also support HTTP.",
+      "endpoint": "Check the API base URL, DNS, and port. Public endpoints require HTTPS. Loopback, private LAN IPs, and local hostnames also support HTTP.",
       "endpointKey": "The endpoint changed. Enter the API key for the new endpoint.",
       "customLabel": "Enter a provider name of up to 80 characters.",
       "changed": "The video’s metadata or settings changed. Refresh and try again.",

@@ -65,15 +65,100 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(paths, [base + "/models", base + "/chat/completions"])
 
     def test_custom_api_resolves_remote_names_and_pins_the_checked_port(self):
+        from ipaddress import IPv4Address, ip_address
+
+        lan_a = str(IPv4Address(bytes((192, 168, 1, 50))))
+        lan_b = str(IPv4Address(bytes((10, 0, 0, 5))))
+        lan_c = str(IPv4Address(bytes((172, 16, 0, 10))))
+        hex_lan = ".".join((*lan_a.split(".")[:3], hex(int(lan_a.split(".")[3]))))
+        metadata = str(IPv4Address(bytes((169, 254, 169, 254))))
+        cgnat = str(IPv4Address(bytes((100, 64, 0, 1))))
+
+        self.assertTrue(ai_endpoints.is_private_lan(ip_address(f"::ffff:{lan_a}")))
+        self.assertFalse(ai_endpoints.is_private_lan(ip_address("::ffff:127.0.0.1")))
+        self.assertFalse(ai_endpoints.is_private_lan(ip_address("::ffff:1.1.1.1")))
+
         base = ai_endpoints.normalize_base("https://example.com:443/proxy/v1/", "8443")
         self.assertEqual(base, "https://example.com:8443/proxy/v1")
         with patch.object(ai_endpoints, "host_addresses", return_value=("1.1.1.1", "8.8.8.8")):
             self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "1.1.1.1", 8443))
-        with patch.object(ai_endpoints, "host_addresses", return_value=("1.1.1.1", "127.0.0.1")):
+        with patch.object(ai_endpoints, "host_addresses", return_value=(lan_a, "fd00::50")):
+            self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", lan_a, 8443))
+        for bad_targets in (("1.1.1.1", "127.0.0.1"), ("1.1.1.1", lan_a), ("127.0.0.1",), (metadata,)):
+            with patch.object(ai_endpoints, "host_addresses", return_value=bad_targets):
+                with self.assertRaises(ValueError):
+                    ai_endpoints.pinned_target(base + "/models")
+        for raw, expected in (
+            (f"http://{lan_a}:11434/v1/", f"http://{lan_a}:11434/v1"),
+            (f"http://{lan_b}:80/v1", f"http://{lan_b}/v1"),
+            (f"http://{lan_c}:3000/v1", f"http://{lan_c}:3000/v1"),
+            ("http://[fd00::1]:11434/v1/", "http://[fd00::1]:11434/v1"),
+            ("http://ollama:11434/v1/", "http://ollama:11434/v1"),
+            ("http://host.docker.internal:11434/v1", "http://host.docker.internal:11434/v1"),
+            ("http://peach.local:1234/v1", "http://peach.local:1234/v1"),
+            ("http://ai.lan:3000/v1", "http://ai.lan:3000/v1"),
+        ):
+            self.assertEqual(ai_endpoints.normalize_base(raw), expected)
+        self.assertEqual(ai_endpoints.pinned_target(f"http://{lan_a}:11434/v1/models"), (lan_a, lan_a, 11434))
+        self.assertEqual(ai_endpoints.pinned_target("http://[fd00::1]:11434/v1/models"), ("fd00::1", "fd00::1", 11434))
+        with patch.object(ai_endpoints, "host_addresses", return_value=(lan_c,)):
+            self.assertEqual(ai_endpoints.pinned_target("http://ollama:11434/v1/models"), ("ollama", lan_c, 11434))
+        with patch.object(ai_endpoints, "host_addresses", return_value=("127.0.0.1",)):
+            self.assertEqual(
+                ai_endpoints.pinned_target("http://host.docker.internal:11434/v1/models"),
+                ("host.docker.internal", "127.0.0.1", 11434),
+            )
+        for bad_local_targets in (("1.1.1.1",), (lan_a, "1.1.1.1"), (metadata,), (cgnat,)):
+            with patch.object(ai_endpoints, "host_addresses", return_value=bad_local_targets):
+                with self.assertRaises(ValueError):
+                    ai_endpoints.pinned_target("http://ollama:11434/v1/models")
+        with patch.object(ai_endpoints, "host_addresses", return_value=("1.1.1.1",)):
             with self.assertRaises(ValueError):
-                ai_endpoints.pinned_target(base + "/models")
-        with self.assertRaises(ValueError):
-            ai_endpoints.normalize_base("http://example.com")
+                ai_endpoints.pinned_target("https://ollama:11434/v1/models")
+        for rejected in (
+            "http://example.com",
+            "http://1.1.1.1/v1",
+            f"http://{metadata}/v1",
+            f"https://{metadata}/v1",
+            f"http://{cgnat}:11434/v1",
+            "http://0.0.0.0:11434/v1",
+            "http://[fe80::1]:11434/v1",
+            "http://[::ffff:127.0.0.1]:11434/v1",
+            f"http://[::ffff:{lan_a}]:11434/v1",
+            "https://[::ffff:1.1.1.1]/v1",
+            "http://2130706433:11434/v1",
+            "http://0x7f000001:11434/v1",
+            "https://198.18.0.0x4c/v1",
+            f"https://{hex_lan}/v1",
+            "https://0177.0.0.1/v1",
+            "https://127.1/v1",
+            "http://bad_host.local/v1",
+            "https://bad_host.local/v1",
+            "http://peach.local./v1",
+            "https://peach.local./v1",
+        ):
+            with self.assertRaises(ValueError, msg=rejected):
+                ai_endpoints.normalize_base(rejected)
+        with patch.object(ai_endpoints, "host_addresses", side_effect=AssertionError("unexpected DNS lookup")):
+            for rejected_target in (
+                "http://1.1.1.1/v1/models",
+                "http://127.0.0.1:0/v1/models",
+                "https://example.com:0/v1/models",
+                "http://localhost:0/v1/models",
+                "http://[::ffff:127.0.0.1]:11434/v1/models",
+                f"http://[::ffff:{lan_a}]:11434/v1/models",
+                "https://[::ffff:1.1.1.1]/v1/models",
+                "http://bad_host.local/v1/models",
+                "https://bad_host.local/v1/models",
+                "http://peach.local./v1/models",
+                "https://peach.local./v1/models",
+                "https://198.18.0.0x4c/v1/models",
+                f"https://{hex_lan}/v1/models",
+                "https://0177.0.0.1/v1/models",
+                "http://example.com/v1/models",
+            ):
+                with self.assertRaises(ValueError, msg=rejected_target):
+                    ai_endpoints.pinned_target(rejected_target)
 
     def test_usage_includes_claude_cache_tokens_without_double_counting_chat_completions(self):
         cases = (
