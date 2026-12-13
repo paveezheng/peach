@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from functools import lru_cache
 import hashlib
 import hmac
 import ipaddress
@@ -29,10 +31,31 @@ SESSIONS = "browser-sessions.json"
 ACTIVITY_INTERVAL = 60
 
 
+_POLICY_CACHE_LOCK = threading.Lock()
+_POLICY_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], dict]] = OrderedDict()
+_POLICY_CACHE_MAX = 64
+
+
 def load(path: Path | None) -> dict:
     """缺少策略的已有部署继续要求原访问口令，损坏的策略拒绝访问。"""
     if path is None:
         return {"mode": "legacy", "revision": "legacy"}
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        with _POLICY_CACHE_LOCK:
+            _POLICY_CACHE.pop(path, None)
+        return {"mode": "legacy", "revision": "legacy"}
+    except OSError:
+        with _POLICY_CACHE_LOCK:
+            _POLICY_CACHE.pop(path, None)
+        return {"mode": "locked", "revision": "locked"}
+    signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    with _POLICY_CACHE_LOCK:
+        cached = _POLICY_CACHE.get(path)
+        if cached is not None and cached[0] == signature:
+            _POLICY_CACHE.move_to_end(path)
+            return dict(cached[1])
     try:
         policy = json.loads(path.read_text(encoding="utf-8"))
         if (policy["mode"] not in {"open", "password"}
@@ -41,11 +64,18 @@ def load(path: Path | None) -> dict:
             raise ValueError("invalid access policy")
         if policy["mode"] == "password" and not all(isinstance(policy[k], str) for k in ("salt", "hash")):
             raise ValueError("invalid password hash")
-        return policy
     except FileNotFoundError:
+        with _POLICY_CACHE_LOCK:
+            _POLICY_CACHE.pop(path, None)
         return {"mode": "legacy", "revision": "legacy"}
     except (OSError, ValueError, KeyError, TypeError):
-        return {"mode": "locked", "revision": "locked"}
+        policy = {"mode": "locked", "revision": "locked"}
+    with _POLICY_CACHE_LOCK:
+        _POLICY_CACHE[path] = (signature, dict(policy))
+        _POLICY_CACHE.move_to_end(path)
+        while len(_POLICY_CACHE) > _POLICY_CACHE_MAX:
+            _POLICY_CACHE.popitem(last=False)
+    return dict(policy)
 
 
 def validate_password(password: str, confirmation: str) -> None:
@@ -91,6 +121,8 @@ def save(path: Path, password: str) -> dict:
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+    with _POLICY_CACHE_LOCK:
+        _POLICY_CACHE.pop(path, None)
     try:
         Sessions(sessions_path(path)).reset(policy["revision"])
     except OSError:
@@ -102,8 +134,13 @@ def public(policy: dict) -> dict:
     return {"mode": policy["mode"], "revision": policy["revision"]}
 
 
+@lru_cache(maxsize=16)
+def _cached_signer(key: str) -> URLSafeSerializer:
+    return URLSafeSerializer(key, salt="peach-browser-access")
+
+
 def _signer(policy: dict) -> URLSafeSerializer:
-    return URLSafeSerializer(policy["key"], salt="peach-browser-access")
+    return _cached_signer(policy["key"])
 
 
 def digest(value: str) -> str:
@@ -127,7 +164,8 @@ def issue(policy: dict, days: int, sessions: Sessions | None = None, *,
 
 
 def valid_session(policy: dict, value: str, sessions: Sessions | None = None, *,
-                  device: str = "", network: str = "", remote: bool = False, require_password: bool = False) -> bool:
+                  device: str = "", network: str = "", remote: bool = False,
+                  require_password: bool = False, client_info=None) -> bool:
     """核签名、代次与期限；给了设备记录时还要求记录里有这一行。
 
     升级前签发的令牌载荷里没有 `id`，记录里也没有它：头一次见到时补登一行，不让已登录
@@ -146,7 +184,8 @@ def valid_session(policy: dict, value: str, sessions: Sessions | None = None, *,
     if sessions is None:
         return True
     return sessions.check(policy["revision"], digest(value), expires=payload["expires"],
-                          legacy="id" not in payload, device=device, network=network, remote=remote)
+                          legacy="id" not in payload, device=device, network=network, remote=remote,
+                          client_info=client_info)
 
 
 def sessions_path(policy_path: Path) -> Path:
@@ -193,6 +232,7 @@ def network_of(address: str) -> str:
 
 _CACHE: dict[Path, tuple[tuple[int, int, int], dict]] = {}
 _CACHE_LOCK = threading.Lock()
+_TOUCHING: set[tuple[Path, str]] = set()
 _LIMIT = 200
 _ID = re.compile(r"[0-9a-f]{16}")
 _FIELDS = frozenset({"id", "device", "network", "remote", "created_at", "last_seen", "expires", "legacy"})
@@ -273,13 +313,18 @@ class Sessions:
         self._update(revision, change, authoritative=True)
 
     def check(self, revision: str, key: str, *, expires: int, legacy: bool,
-              device: str, network: str, remote: bool) -> bool:
+              device: str = "", network: str = "", remote: bool = False, client_info=None) -> bool:
         data = self._read()
         current = data["revision"] == revision
         row = data["sessions"].get(key) if current else None
         if row is None:
             if not legacy or (current and key in data["revoked"]):
                 return False
+            if client_info is not None:
+                info = client_info()
+                device = info.get("device", device)
+                network = info.get("network", network)
+                remote = bool(info.get("remote", remote))
 
             def register(data, now):
                 if key in data["revoked"]:
@@ -292,15 +337,30 @@ class Sessions:
                 pass
             return True
         if time.time() - row["last_seen"] >= ACTIVITY_INTERVAL:
-            def touch(data, now):
-                if key not in data["sessions"]:
-                    return False
-                data["sessions"][key].update(last_seen=int(now), device=device or data["sessions"][key]["device"],
-                                             network=network, remote=remote)
+            touch_key = (self.path, key)
+            with _CACHE_LOCK:
+                if touch_key in _TOUCHING:
+                    return True
+                _TOUCHING.add(touch_key)
             try:
-                self._update(revision, touch, authoritative=False, timeout=0)
-            except OSError:
-                pass
+                if client_info is not None:
+                    info = client_info()
+                    device = info.get("device", device)
+                    network = info.get("network", network)
+                    remote = bool(info.get("remote", remote))
+
+                def touch(data, now):
+                    if key not in data["sessions"]:
+                        return False
+                    data["sessions"][key].update(last_seen=int(now), device=device or data["sessions"][key]["device"],
+                                                 network=network, remote=remote)
+                try:
+                    self._update(revision, touch, authoritative=False, timeout=0)
+                except OSError:
+                    pass
+            finally:
+                with _CACHE_LOCK:
+                    _TOUCHING.discard(touch_key)
         return True
 
     def rows(self, revision: str, current: str = "") -> list[dict]:

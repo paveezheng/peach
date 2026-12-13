@@ -44,6 +44,7 @@ from . import brand_marks
 from . import jav_poster_crop
 from .jobs import BackgroundJob
 from .media import normalized_path
+from .platform import translate_ledger_path
 # `previews` 是取图那一侧，不是 web 域处理器：依赖方向仍然只有一个走法。落盘名的
 # 规则必须和 `/logo` 用的是同一个函数，否则可用性判定迟早和取图对不上。
 from .previews import ENTITY_IMAGE_KINDS, LOGO_VARIANTS, entity_image_key, logo_key
@@ -77,12 +78,15 @@ class AvatarRootIndex(NamedTuple):
     """`avatar_root` 一次扫描的产物。两样东西同处一个目录，分开扫就是白扫两遍。
 
     `entity_images` 是已装实体图的 casefold 落盘名到它的版本（修改时间的十六进制纳秒），
-    `generated` 是已经裁好的头像资产 id。两者的判据不一样，故意不合并成一个集合：实体图
-    有就是有、没有就是没有，而头像是按需生成的，「目录里没有」只说明还没裁过。
+    `generated` 是已经裁好的头像资产 id，`face_files` 是已存在 `.face.json` 边车的 casefold 主名。
+    两者的判据不一样，故意不合并成一个集合：实体图有就是有、没有就是没有，而头像是按需生成的，
+    「目录里没有」只说明还没裁过。
     """
 
     entity_images: Mapping[str, str]
     generated: frozenset[int]
+    face_files: frozenset[str] = frozenset()
+    settling: bool = False
 
 
 
@@ -205,6 +209,10 @@ class WebContract:
         self.keyed_cache: OrderedDict[str, tuple[float, object, object]] = OrderedDict()
         #: 封面索引的单档缓存：casefold(归一番号) → (文件时间与大小戳, 索引项或 None)。
         self._cover_entries: dict[str, tuple[tuple, dict | None]] = {}
+        self._avatar_focus_lock = threading.Lock()
+        self._avatar_focus_cache: OrderedDict[tuple[str, int, int, int], dict | None] = OrderedDict()
+        self._provenance_cache: OrderedDict[tuple[str, int, int, int], bool] = OrderedDict()
+        self._snapshot_parents: tuple[Path, ...] | None = None
         #: 每次 cache_bust 递增。在途计算据此判断自己出发后缓存是否失效过。
         self.cache_generation = 0
         self.revision_cache_keys: set[str] = set()
@@ -408,7 +416,7 @@ class WebContract:
         try:
             with self.read_connection() as connection:
                 revisions = {str(table): int(count) for table, count in connection.execute(
-                    "SELECT tbl, total(n) FROM ledger_revision GROUP BY tbl")}
+                    "SELECT tbl, n FROM ledger_revision")}
         except sqlite3.Error:
             revisions = None
         if snapshot is not None:
@@ -556,6 +564,17 @@ class WebContract:
             else:
                 self.foreground_generation = self.cache_generation
 
+    def is_cached_object(self, value: object) -> bool:
+        """对象当前是否正驻留在契约聚合/LRU 缓存中，供 HTTP 层安全复用预序列化字节。"""
+        with self.cache_lock:
+            for entry in self.cache.values():
+                if entry[2] is value:
+                    return True
+            for entry in self.keyed_cache.values():
+                if entry[2] is value:
+                    return True
+            return False
+
     def read_connection(self):
         return self.database.read_connection()
 
@@ -563,15 +582,104 @@ class WebContract:
         """`notify=False` 的写入不清缓存，给只改观看进度的播放心跳用（`LedgerDatabase.write_transaction`）。"""
         return self.database.write_transaction(notify=notify)
 
+    def _snapshot_root_parents(self) -> tuple[Path, ...]:
+        if self._snapshot_parents is not None:
+            return self._snapshot_parents
+        if self.snapshot_root is None:
+            return ()
+        abs_root = Path(os.path.abspath(os.fspath(self.snapshot_root)))
+        try:
+            resolved = self.snapshot_root.resolve()
+        except OSError:
+            resolved = abs_root
+        parents = (abs_root,) if resolved == abs_root else (abs_root, resolved)
+        self._snapshot_parents = parents
+        return parents
+
+    def snapshot_index(self) -> Mapping[str, Path]:
+        """本机 `snapshot_root` 目录索引：casefold 文件名 → 解析后的文件路径。"""
+        if self.snapshot_root is None:
+            return {}
+        return self._directory_index("snapshot-index", self.snapshot_root, self._scan_snapshot_root,
+                                     ttl=math.inf)
+
+    def _scan_snapshot_root(self) -> Mapping[str, Path]:
+        if self.snapshot_root is None:
+            return {}
+        try:
+            base = self.snapshot_root.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(self.snapshot_root)))
+        except OSError:
+            base = Path(os.path.abspath(os.fspath(self.snapshot_root)))
+        found: dict[str, Path] = {}
+        try:
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if entry.is_file():
+                        found[entry.name.casefold()] = base / entry.name
+        except OSError:
+            return {}
+        return found
+
+    def poster_index(self) -> frozenset[str]:
+        """本机 `poster_root` 目录索引：已生成本地海报的 casefold 文件名集合。"""
+        return self._directory_index("poster-index", self.poster_root, self._scan_poster_root,
+                                     ttl=math.inf)
+
+    def _scan_poster_root(self) -> frozenset[str]:
+        found: set[str] = set()
+        try:
+            with os.scandir(self.poster_root) as entries:
+                for entry in entries:
+                    if entry.is_file():
+                        found.add(entry.name.casefold())
+        except OSError:
+            return frozenset()
+        return frozenset(found)
+
+    def has_local_poster(self, asset_id) -> bool:
+        """是否存在本机生成的 `{asset_id}_4.jpg` 海报，优先走目录索引避免逐行 stat。"""
+        name = f"{asset_id}_4.jpg"
+        if name.casefold() in self.poster_index():
+            return True
+        version = path_version(self.poster_root)
+        if version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000:
+            return (self.poster_root / name).is_file()
+        return False
+
     def has_snapshot(self, raw_path: str | None) -> bool:
         return self.snapshot_file(raw_path) is not None
 
     def snapshot_file(self, raw_path: str | None) -> Path | None:
-        """账本里那条接触印相路径在本机的文件；不在盘上是 None。"""
+        """账本里那条接触印相路径在本机的文件；本机生成目录走目录索引，外部路径走有界探测。"""
         if not raw_path:
             return None
-        path = normalized_path(raw_path) if self.snapshot_root is not None else Path(raw_path)
-        return path if path.is_file() else None
+        if self.snapshot_root is None:
+            path = Path(raw_path)
+            return path if path.is_file() else None
+        translated = translate_ledger_path(raw_path)
+        abs_path = Path(os.path.abspath(os.fspath(translated)))
+        if abs_path.parent in self._snapshot_root_parents():
+            hit = self.snapshot_index().get(abs_path.name.casefold())
+            if hit is not None:
+                return hit
+            version = path_version(self.snapshot_root)
+            if version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000:
+                direct = self.snapshot_root / abs_path.name
+                if direct.is_file():
+                    try:
+                        return direct.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(direct)))
+                    except OSError:
+                        return direct
+            return None
+        try:
+            from . import media_io
+            key = media_io.mount_key(abs_path)
+            path = media_io.bounded(key, normalized_path, raw_path)
+            if isinstance(path, Path) and media_io.bounded(media_io.mount_key(path), path.is_file):
+                return path
+            return None
+        except OSError:
+            return None
 
     def cover_path(self, code: str | None) -> Path | None:
         """封面按归一番号存一份，多个文件共用同一张；没有就返回 None。"""
@@ -833,7 +941,7 @@ class WebContract:
         目录见 `_directory_index`。
         """
         return self._directory_index("logo-index", self.logo_root, self._scan_logo_root,
-                                     ttl=CACHE_TTL)
+                                     ttl=math.inf)
 
     def _scan_logo_root(self) -> Mapping[str, str]:
         """一次目录扫描收齐已装标识，并入随仓库分发的那批（ADR-0026）。
@@ -893,10 +1001,10 @@ class WebContract:
         口味与复核按头像目录版本重算时拿到的也是这一份；刚写过的目录见 `_directory_index`。
         """
         return self._directory_index("avatar-root-index", self.avatar_root, self._scan_avatar_root,
-                                     ttl=CACHE_TTL)
+                                     ttl=math.inf)
 
     def _scan_avatar_root(self) -> AvatarRootIndex:
-        """一次目录扫描同时收齐实体图和已裁头像。目录不存在就是两个空集合。
+        """一次目录扫描同时收齐实体图、已裁头像与 `.face.json` 边车。目录不存在就是空集合。
 
         实体图顺手记下修改时间：换头像是原地覆盖同一个文件，地址不带版本时，同一页里
         浏览器直接复用内存里那张旧图，不刷新就看不到新的。Windows 上 `entry.stat()`
@@ -904,6 +1012,9 @@ class WebContract:
         """
         entity_images: dict[str, str] = {}
         generated: set[int] = set()
+        face_files: set[str] = set()
+        version = path_version(self.avatar_root)
+        settling = version is None or (time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000)
         try:
             with os.scandir(self.avatar_root) as entries:
                 for entry in entries:
@@ -913,6 +1024,9 @@ class WebContract:
                         # `/entity-image` 会取的文件，不算这个实体有图。
                         if entry.is_file():
                             entity_images[name[:-len(".img")]] = f"{entry.stat().st_mtime_ns:x}"
+                    elif name.endswith(".face.json"):
+                        if entry.is_file():
+                            face_files.add(name[:-len(".face.json")])
                     elif name.endswith(".jpg"):
                         # 头像按资产 id 落盘。生成中途的 `<id>.<格>.tmp.jpg` 不算数，
                         # 它随时会被删掉或改名。
@@ -920,8 +1034,8 @@ class WebContract:
                         if stem.isdigit() and entry.is_file():
                             generated.add(int(stem))
         except OSError:
-            return AvatarRootIndex({}, frozenset())
-        return AvatarRootIndex(entity_images, frozenset(generated))
+            return AvatarRootIndex({}, frozenset(), frozenset(), True)
+        return AvatarRootIndex(entity_images, frozenset(generated), frozenset(face_files), settling)
 
     def entity_image_version(self, kind: str, entity_id) -> str:
         """这个实体那张图的版本，页面拼进 `/entity-image` 的 `v=`；没有图是空串。
@@ -1009,14 +1123,31 @@ class WebContract:
             key = entity_image_key(kind, entity_id)
         except (TypeError, ValueError):
             return None
-        path = self.avatar_root / f"{key}.face.json"
-        if not path.is_file():
+        index = self.avatar_root_index()
+        if not index.settling and key.casefold() not in index.face_files:
             return None
+        path = self.avatar_root / f"{key}.face.json"
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        cache_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._avatar_focus_lock:
+            if cache_key in self._avatar_focus_cache:
+                self._avatar_focus_cache.move_to_end(cache_key)
+                cached = self._avatar_focus_cache[cache_key]
+                return dict(cached) if cached is not None else None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        return avatar_face.focus_hint(data)
+        hint = avatar_face.focus_hint(data)
+        with self._avatar_focus_lock:
+            self._avatar_focus_cache[cache_key] = dict(hint) if hint is not None else None
+            self._avatar_focus_cache.move_to_end(cache_key)
+            while len(self._avatar_focus_cache) > 4096:
+                self._avatar_focus_cache.popitem(last=False)
+        return dict(hint) if hint is not None else None
 
     def has_fts(self) -> bool:
         if self._fts_available is None:
@@ -1029,7 +1160,22 @@ class WebContract:
     def user_entity_image(self, kind: str, entity_id: int) -> bool:
         path = self.avatar_root / f"{entity_image_key(kind, entity_id)}.img.provenance.json"
         try:
+            st = path.stat()
+        except OSError:
+            return False
+        cache_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._avatar_focus_lock:
+            if cache_key in self._provenance_cache:
+                self._provenance_cache.move_to_end(cache_key)
+                return self._provenance_cache[cache_key]
+        try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
-        return isinstance(record, dict) and record.get("user_selected") is True
+        selected = isinstance(record, dict) and record.get("user_selected") is True
+        with self._avatar_focus_lock:
+            self._provenance_cache[cache_key] = selected
+            self._provenance_cache.move_to_end(cache_key)
+            while len(self._provenance_cache) > 4096:
+                self._provenance_cache.popitem(last=False)
+        return selected

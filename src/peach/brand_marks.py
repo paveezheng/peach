@@ -17,6 +17,8 @@ ADR-0026 从 ADR-0024 的「字节不进 Git」里划出一条窄例外：厂牌
 from __future__ import annotations
 
 import json
+import os
+import threading
 from pathlib import Path
 
 from .settings_file import PROJECT_ROOT
@@ -51,6 +53,39 @@ def content_type(path: Path) -> str:
     return CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
 
 
+_DIR_CACHE_LOCK = threading.Lock()
+_DIR_CACHE: dict[str, tuple[int, dict[str, Path], tuple[Path, ...]]] = {}
+
+
+def _directory_index(base: Path) -> tuple[dict[str, Path], tuple[Path, ...]]:
+    """按目录 `mtime_ns` 缓存内置标识文件映射，避免每次 `/logo` 线性扫目录。"""
+    try:
+        mtime_ns = base.stat().st_mtime_ns
+    except OSError:
+        return {}, ()
+    key = str(base)
+    with _DIR_CACHE_LOCK:
+        hit = _DIR_CACHE.get(key)
+        if hit is not None and hit[0] == mtime_ns:
+            return hit[1], hit[2]
+    try:
+        entries = sorted(
+            (Path(entry.path) for entry in os.scandir(base) if entry.is_file()),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        return {}, ()
+    by_stem: dict[str, Path] = {}
+    for path in entries:
+        by_stem.setdefault(path.stem.lower(), path)
+    files = tuple(entries)
+    with _DIR_CACHE_LOCK:
+        _DIR_CACHE[key] = (mtime_ns, by_stem, files)
+        if len(_DIR_CACHE) > 32:
+            _DIR_CACHE.pop(next(iter(_DIR_CACHE)))
+    return by_stem, files
+
+
 def find(stem: str, root: Path | None = None) -> Path | None:
     """内置目录里主名为 `stem` 的标识；没有就是 None。
 
@@ -62,12 +97,12 @@ def find(stem: str, root: Path | None = None) -> Path | None:
     而 `_logo_file` 本来就按大小写不敏感找。
     """
     base = STUDIOS_DIR if root is None else root
-    if not stem or not base.is_dir():
+    if not stem:
         return None
-    wanted = stem.lower()
-    for path in sorted(base.iterdir()):
-        if path.is_file() and path.stem.lower() == wanted:
-            return path
+    by_stem, _ = _directory_index(base)
+    path = by_stem.get(stem.lower())
+    if path is not None and path.is_file():
+        return path
     return None
 
 
@@ -81,11 +116,12 @@ def installed_stems(variants: tuple[str, ...], root: Path | None = None) -> froz
     再导一次就成环。
     """
     base = STUDIOS_DIR if root is None else root
-    if not base.is_dir():
+    _, files = _directory_index(base)
+    if not files:
         return frozenset()
     stems: set[str] = set()
-    for path in base.iterdir():
-        if not path.is_file() or path.suffix.lower() not in CONTENT_TYPES:
+    for path in files:
+        if path.suffix.lower() not in CONTENT_TYPES:
             continue
         stem = path.stem.casefold()
         for variant in variants:

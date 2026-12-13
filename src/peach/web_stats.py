@@ -17,6 +17,7 @@ import time
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from .catalog_rules import tag_cat
 from .catalog_vocabulary import LENGTH_BANDS, QUALITY_BANDS
@@ -383,6 +384,8 @@ def w_search_history(contract: WebContract, body):
 STORAGE_KINDS = ("system", "local", "115", "pikpak")
 #: 每个根的在线与容量探测期限（秒）；网盘挂载卡住时这一行按离线显示。
 VOLUME_PROBE_SECONDS = 10.0
+#: 存储卷容量缓存时长（秒）：卷容量变化慢，延长缓存避免频繁探测 FUSE/网盘挂载。
+STORAGE_CACHE_TTL = 300
 REFRESH_WARNING_CODE = "taste.refreshWarning"
 #: 书签来源的资料名：「资料名 · 书签」，按界面语言写。
 BOOKMARK_PROFILE_CODE = "taste.bookmarkProfile"
@@ -414,6 +417,17 @@ def _probe_volume(root, is_system: bool) -> dict:
         return {"online": False}
 
 
+def _probe_group_key(root, is_system: bool) -> tuple[object, ...]:
+    """多个库指向同一真实 FUSE/远程挂载点时归为同一探测键，只查一次；本机卷各自快速直测。"""
+    if isinstance(root, Path):
+        from . import media_io
+        info = media_io.mount_info(root)
+        if info is not None and not media_io.is_local_non_fuse(root):
+            mountpoint, dev_id, _fstype = info
+            return ("mount", dev_id, mountpoint, bool(is_system))
+    return ("root", str(root), bool(is_system))
+
+
 def _storage_volumes() -> list[dict[str, object]]:
     """返回当前主机可验证的系统卷、资源盘和网盘容量。
 
@@ -426,13 +440,23 @@ def _storage_volumes() -> list[dict[str, object]]:
         for location, roots in LOCATION_ROOT_DECLARATIONS.items()
         for index, root in enumerate(roots)
     ]
-    probing = [(root, is_system) for _kind, _label, root, is_system in declarations if not is_unmapped(root)]
-    # 各根并行探测，整页最多等一个期限。
-    with ThreadPoolExecutor(max_workers=max(len(probing), 1), thread_name_prefix="peach-volume") as pool:
-        probes = dict(zip(probing, pool.map(lambda item: _probe_volume(*item), probing)))
+    grouped: dict[tuple[object, ...], tuple[object, bool]] = {}
+    key_for_item: dict[tuple[object, bool], tuple[object, ...]] = {}
+    for _kind, _label, root, is_system in declarations:
+        if is_unmapped(root):
+            continue
+        group_key = _probe_group_key(root, is_system)
+        key_for_item[(root, is_system)] = group_key
+        grouped.setdefault(group_key, (root, is_system))
+    unique_keys = list(grouped.keys())
+    unique_items = [grouped[k] for k in unique_keys]
+    # 各唯一底层挂载点并行探测，整页最多等一个期限。
+    with ThreadPoolExecutor(max_workers=max(len(unique_items), 1), thread_name_prefix="peach-volume") as pool:
+        group_probes = dict(zip(unique_keys, pool.map(lambda item: _probe_volume(*item), unique_items)))
     volumes: list[dict[str, object]] = []
     for kind, label, root, is_system in declarations:
-        probe = probes.get((root, is_system), {"online": False})
+        group_key = key_for_item.get((root, is_system))
+        probe = group_probes.get(group_key, {"online": False}) if group_key is not None else {"online": False}
         mounted = bool(probe.get("online"))
         row: dict[str, object] = {
             "kind": kind,
@@ -622,7 +646,7 @@ def q_stats(contract: WebContract):
         "stats-playback", lambda: _playback_stats(contract, scope),
         repr((_utc_offset(datetime.now().astimezone()), scope)), tables=PLAY_STATS_TABLES))
     out["recent"] = _recent_list_rows(contract, out["recent"])
-    out.update(contract.cached_for("stats-storage", _storage_stats, ttl=CACHE_TTL))
+    out.update(contract.cached_for("stats-storage", _storage_stats, ttl=STORAGE_CACHE_TTL))
     return out
 
 

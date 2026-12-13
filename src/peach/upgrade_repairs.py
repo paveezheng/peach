@@ -2604,6 +2604,22 @@ class UpgradeRepairs:
                         self.contract.db_path, run_id)['id']
                 self._save_receipt(receipt)
 
+    @staticmethod
+    def _background_job(fn):
+        """将 APScheduler 后台修复任务包裹在 `in_background` 内，避免击穿 ADR-0146 与结果节流。"""
+        from . import repository
+
+        wrapped = repository.in_background(fn)
+
+        def run():
+            previous = getattr(repository._WRITER, 'background', False)
+            try:
+                return wrapped()
+            finally:
+                repository._WRITER.background = previous
+
+        return run
+
     def start(self) -> None:
         if self.available and not self.scheduler.running:
             on_finished = getattr(self.contract.followups, 'on_finished', None)
@@ -2611,19 +2627,22 @@ class UpgradeRepairs:
                 on_finished(self._followup_finished)
                 self._listening = True
             # 派发线程由调度器起，首轮立即跑、不挡服务启动：同步跑完首轮才返回，HTTPS 要晚一分钟才监听。
-            self.scheduler.add_job(self._run, max_instances=1)
-            self.scheduler.add_job(self._settle_verification, max_instances=1)
-            self.scheduler.add_job(self._settle_spaced_performers, max_instances=1)
-            self.scheduler.add_job(self._settle_enhancement_names, max_instances=1)
-            self.scheduler.add_job(self._backfill_identities, max_instances=1)
-            self.scheduler.add_job(self._repair_feed_overflow, max_instances=1)
-            self.scheduler.add_job(self._release_studio_misses, max_instances=1)
-            self.scheduler.add_job(self._clear_stale_codes, max_instances=1)
-            self.scheduler.add_job(self._prune_task_controls, max_instances=1)
-            self.scheduler.add_job(self._prune_repair_checkpoints, max_instances=1)
-            self.scheduler.add_job(self._prune_failed_followups, max_instances=1)
-            self.scheduler.add_job(self._prune_processing_state, max_instances=1)
-            self.scheduler.add_job(self._backfill_avatar_faces, max_instances=1)
+            for job in (
+                self._run,
+                self._settle_verification,
+                self._settle_spaced_performers,
+                self._settle_enhancement_names,
+                self._backfill_identities,
+                self._repair_feed_overflow,
+                self._release_studio_misses,
+                self._clear_stale_codes,
+                self._prune_task_controls,
+                self._prune_repair_checkpoints,
+                self._prune_failed_followups,
+                self._prune_processing_state,
+                self._backfill_avatar_faces,
+            ):
+                self.scheduler.add_job(self._background_job(job), max_instances=1)
             self.scheduler.start()
 
     def stop(self) -> None:

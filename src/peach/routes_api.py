@@ -12,6 +12,7 @@ router；同理本模块内部两条 catch-all 写在文件末尾，具名端点
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import json
 import logging
@@ -20,7 +21,10 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import threading
 import uuid
+import weakref
+from collections import OrderedDict
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -463,6 +467,18 @@ def media_library_list(request: Request, args: dict[str, str] = Depends(require_
                           for row in media_libraries.libraries(config)]}
 
 
+@router.get("/api/bootstrap")
+def bootstrap(request: Request, args: dict[str, str] = Depends(require_auth)):
+    """首屏初始化聚合：一次返回来源可达性、账本设置、媒体库清单与新手教程进度。"""
+    contract = request.app.state.web_contract
+    return _json({
+        "sources": source_health(request, args),
+        "settings": web_contract.dispatch_api_get(contract, "/api/settings", {}),
+        "libraries": media_library_list(request, args),
+        "tutorial_progress": web_contract.dispatch_api_get(contract, "/api/tutorial-progress", {}),
+    })
+
+
 def _own_data_path(raw: str) -> Path | None:
     """把前端递回来的路径收回到 Peach 自己的数据目录里，越界的一律返回 `None`。
 
@@ -600,11 +616,12 @@ async def item_cover_set(
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
     contract.cache_bust()
-    return {"ok": True, "receipt": receipt, "item": web_contract.q_item(contract, asset_id)}
+    item = await asyncio.to_thread(web_contract.q_item, contract, asset_id)
+    return _json({"ok": True, "receipt": receipt, "item": item})
 
 
 @router.post("/api/item-cover/restore")
-async def item_cover_restore(
+def item_cover_restore(
     request: Request,
     body: dict = Body(...),
     _args: dict[str, str] = Depends(require_auth),
@@ -614,11 +631,11 @@ async def item_cover_restore(
     contract = request.app.state.web_contract
     asset_id = int(body.get("id") or 0)
     try:
-        receipt = await asyncio.to_thread(restore_user_cover, contract, asset_id)
+        receipt = restore_user_cover(contract, asset_id)
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
     contract.cache_bust()
-    return {"ok": True, "receipt": receipt, "item": web_contract.q_item(contract, asset_id)}
+    return _json({"ok": True, "receipt": receipt, "item": web_contract.q_item(contract, asset_id)})
 
 
 @router.post("/api/taste/import")
@@ -670,12 +687,15 @@ async def taste_import(
         analysis = await asyncio.to_thread(
             analyze_history, contract.taste_history_store, contract.taste_history_root,
         )
-        write_manifest(contract.taste_history_manifest, results, analysis)
+        await asyncio.to_thread(
+            write_manifest, contract.taste_history_manifest, results, analysis,
+        )
         contract.cache_bust()
-        return {
+        dashboard = await asyncio.to_thread(web_contract.q_taste, contract, {"window": "all"})
+        return _json({
             "refresh": results,
-            "dashboard": web_contract.q_taste(contract, {"window": "all"}),
-        }
+            "dashboard": dashboard,
+        })
     except OverflowError:
         temporary.unlink(missing_ok=True)
         return JSONResponse(message_fields("api.routes.importTooLarge", key="error"), status_code=413)
@@ -830,22 +850,113 @@ def _conflict(error: TaskRunConflict) -> JSONResponse:
 LOCAL_ONLY_ROUTES = frozenset({"/api/media-processing", "/api/thumbnail-jobs"})
 
 
-def _json(payload) -> Response:
+_SERIALIZED_MIN_BYTES = 32768
+_SERIALIZED_MAX_ENTRIES = 8
+_SERIALIZED_GZIP_LEVEL = 4
+_SERIALIZED_LOCK = threading.Lock()
+_SERIALIZED_CACHE: weakref.WeakKeyDictionary[object, OrderedDict[int, list[Any]]] = weakref.WeakKeyDictionary()
+
+
+def _accepts_gzip(header: str) -> bool:
+    for item in header.split(","):
+        token, _, params = item.strip().partition(";")
+        if token.strip().lower() not in ("gzip", "*"):
+            continue
+        quality = params.strip().lower()
+        if quality.startswith("q="):
+            try:
+                return float(quality[2:]) > 0
+            except ValueError:
+                return False
+        return True
+    return False
+
+
+def _is_cached_aggregate(contract: object, payload: object) -> bool:
+    checker = getattr(contract, "is_cached_object", None)
+    return bool(checker(payload)) if checker is not None else False
+
+
+def _serialize_bytes(payload) -> bytes | Response:
+    try:
+        return json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":"), default=jsonable_encoder).encode("utf-8")
+    except TypeError:
+        # JSON 原生键之外的日期、路径等，沿用框架转换键和值的规则。
+        return JSONResponse(jsonable_encoder(payload))
+
+
+def _cached_json_response(contract: object, payload: object, *, accepts_gzip: bool) -> Response | None:
+    if not isinstance(payload, (dict, list)) or not _is_cached_aggregate(contract, payload):
+        return None
+    key = id(payload)
+    with _SERIALIZED_LOCK:
+        bucket = _SERIALIZED_CACHE.get(contract)
+        entry = bucket.get(key) if bucket is not None else None
+        if bucket is not None and entry is not None and entry[0] is payload:
+            bucket.move_to_end(key)
+            raw: bytes = entry[1]
+            packed: bytes | None = entry[2]
+        else:
+            raw = b""
+            packed = None
+            entry = None
+    if entry is not None:
+        if accepts_gzip:
+            if packed is None:
+                packed = gzip.compress(raw, compresslevel=_SERIALIZED_GZIP_LEVEL, mtime=0)
+                with _SERIALIZED_LOCK:
+                    if entry[0] is payload and entry[2] is None:
+                        entry[2] = packed
+            return Response(packed, media_type="application/json",
+                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+        return Response(raw, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+
+    encoded = _serialize_bytes(payload)
+    if isinstance(encoded, Response):
+        return encoded
+    if len(encoded) < _SERIALIZED_MIN_BYTES:
+        return Response(encoded, media_type="application/json")
+    packed = gzip.compress(encoded, compresslevel=_SERIALIZED_GZIP_LEVEL, mtime=0) if accepts_gzip else None
+    with _SERIALIZED_LOCK:
+        try:
+            bucket = _SERIALIZED_CACHE.get(contract)
+            if bucket is None:
+                bucket = OrderedDict()
+                _SERIALIZED_CACHE[contract] = bucket
+        except TypeError:
+            bucket = None
+        if bucket is not None:
+            stale_keys = [k for k, item in bucket.items() if not _is_cached_aggregate(contract, item[0])]
+            for k in stale_keys:
+                bucket.pop(k, None)
+            bucket[key] = [payload, encoded, packed]
+            bucket.move_to_end(key)
+            while len(bucket) > _SERIALIZED_MAX_ENTRIES:
+                bucket.popitem(last=False)
+    if accepts_gzip and packed is not None:
+        return Response(packed, media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return Response(encoded, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+
+
+def _json(payload, *, contract: object = None, accepts_gzip: bool = False) -> Response:
     """契约读接口的 JSON 响应，字节与 FastAPI 默认的那一份相同。
 
     FastAPI 默认先用 `jsonable_encoder` 把整份结果逐个值走一遍再交给 `json.dumps`；
     复核队列一份二十多 MB，光这一遍就要近五秒。契约结果本来就是 JSON 原生类型，只把
-    认不出的值（路径、时间等）交给它。
+    认不出的值（路径、时间等）交给它；大聚合缓存命中时复用已序列化 UTF-8 与 gzip 字节。
     """
     if isinstance(payload, Response):
         return payload
-    try:
-        content = json.dumps(payload, ensure_ascii=False, allow_nan=False,
-                             separators=(",", ":"), default=jsonable_encoder).encode("utf-8")
-    except TypeError:
-        # JSON 原生键之外的日期、路径等，沿用框架转换键和值的规则。
-        return JSONResponse(jsonable_encoder(payload))
-    return Response(content, media_type="application/json")
+    if contract is not None:
+        cached = _cached_json_response(contract, payload, accepts_gzip=accepts_gzip)
+        if cached is not None:
+            return cached
+    encoded = _serialize_bytes(payload)
+    if isinstance(encoded, Response):
+        return encoded
+    return Response(encoded, media_type="application/json")
 
 
 @router.get("/api/{route:path}")
@@ -890,7 +1001,8 @@ def _api_get(request: Request, route: str, args: dict[str, str]):
         LOGGER.exception("unhandled GET contract error for /api/%s", route)
         return JSONResponse({"error": "internal server error"}, status_code=500)
     # 序列化留在 try 外：结果编码失败与以前一样是一个 500，不被上面翻成 400。
-    return _json(payload)
+    return _json(payload, contract=state.web_contract,
+                 accepts_gzip=_accepts_gzip(request.headers.get("accept-encoding", "")))
 
 
 @router.post("/api/{route:path}")

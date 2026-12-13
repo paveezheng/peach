@@ -32,7 +32,7 @@ def inspect_schema(installed, directory) -> dict:
     return result
 
 
-def inspect_database(path, directory=None, *, known_corruption=False) -> dict:
+def inspect_database(path, directory=None, *, known_corruption=False, include_schema: bool = True) -> dict:
     """读取账本与迁移校验结果；错误只输出状态，不携带路径或 SQL。"""
     result = {"database": "missing", "readable": False, "schema": "unavailable",
               "version": None, "pending": [], "mismatched": [], "unknown_versions": 0}
@@ -47,7 +47,8 @@ def inspect_database(path, directory=None, *, known_corruption=False) -> dict:
             connection.execute("PRAGMA query_only=ON")
             installed = applied(connection)
             result["database"] = "available" if installed else "empty"
-            result.update(inspect_schema(installed, directory))
+            if include_schema:
+                result.update(inspect_schema(installed, directory))
             connection.execute("SELECT id FROM asset LIMIT 1").fetchone()
             result["readable"] = True
     except sqlite3.Error as error:
@@ -61,7 +62,7 @@ def inspect_database(path, directory=None, *, known_corruption=False) -> dict:
 
 
 def database_status(path) -> str:
-    return inspect_database(path)["database"]
+    return inspect_database(path, include_schema=False)["database"]
 
 
 def _web_ready(settings: PeachSettings) -> bool:
