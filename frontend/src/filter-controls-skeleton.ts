@@ -5,6 +5,7 @@ import { SEGMENTED_GLASS_TRACK, SEGMENT_GLASS } from './react/components/segment
 import { catalogView } from './react/catalog-grid/catalog-view';
 import { t } from './i18n';
 import { appSettingsStore } from './appearance/settings';
+import { isFolderBrowseActive } from './library-defaults';
 import { normalizeSortControl, type SortControlGroup } from './sort-controls';
 
 interface FilterSkeletonField { key: string; id: string; label: string }
@@ -51,9 +52,9 @@ export function filterControlsSkeletonHtml(sorts: readonly EntitySortKey[], layo
   { folders = true, shuffle = true, views = true, fields = [], group = layout?.name === 'jav-layout' ? 'jav' : 'catalog' }:
   { folders?: boolean; shuffle?: boolean; views?: boolean; fields?: FilterSkeletonField[]; group?: SortControlGroup } = {}): string {
   const view = catalogView();
-  const params = new URLSearchParams(location.search);
   const sizes = layout && view === 'cards' ? segments(layout.label, layout.value, layout.options) : '';
-  const folder = folders ? `<button type="button" data-folder-mode-toggle="" aria-label="${t('catalog:catalogFolders.folderMode')}" aria-pressed="${params.get('browse') === 'folders' || !!params.get('folder')}" ${FILTER_WAITING}>${icon('ri-folder-3-line')}</button>` : '';
+  const folderActive = isFolderBrowseActive(location.pathname, location.search, appSettingsStore().value);
+  const folder = folders ? `<button type="button" data-folder-mode-toggle="" aria-label="${t('catalog:catalogFolders.folderMode')}" aria-pressed="${folderActive}" ${FILTER_WAITING}>${icon('ri-folder-3-line')}</button>` : '';
   const batch = shuffle ? `<button type="button" data-entity-batch="" data-filter-action="" aria-label="${t('catalog:entityFilter.shuffle')}" ${FILTER_WAITING}>${icon('shuffle')}</button>` : '';
   const toggle = views ? catalogViewSkeletonHtml() : '';
   const divider = fields.length ? '<span data-entity-sep="" aria-hidden="true"></span>' : '';

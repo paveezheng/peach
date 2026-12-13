@@ -1,5 +1,6 @@
 import { apiSend, errorMessage } from '../api';
 import { t } from '../i18n';
+import { normalizeLibraryDefaults, type LibraryDefaults } from '../library-defaults';
 import type { SettingsStore } from '../settings-store';
 import type { HomeGlow } from './home-glow';
 
@@ -20,6 +21,7 @@ export interface BrowsePreferences {
   recentTags: string[];
   queueSort: Record<string, { sort: string; dir: string } | null>;
   pageSizes: Record<string, number>;
+  libraryDefaults: LibraryDefaults;
   theme: string;
   accent: string;
   homeGlow: HomeGlow;
@@ -31,8 +33,10 @@ type Key = keyof BrowsePreferences;
 const APPEARANCE: readonly Key[] = ['theme', 'accent', 'homeGlow'];
 const KEYS: readonly Key[] = ['catalogView', 'photoLayout', 'followLayout', 'defaultSort', 'defaultSortDirection', 'batchSize',
   'followPageSize', 'feedNewRows', 'feedLimit', 'homeShortsLimit', 'homeTiers', 'homePreviewOnly', 'autoChineseSubtitles',
-  'recentTags', 'queueSort', 'pageSizes', ...APPEARANCE];
-const MAPS = ['queueSort', 'pageSizes'] as const;
+  'recentTags', 'queueSort', 'pageSizes', 'libraryDefaults', ...APPEARANCE];
+const MAPS = ['queueSort', 'pageSizes', 'libraryDefaults'] as const;
+const NULLABLE_MAPS: readonly Key[] = ['queueSort', 'libraryDefaults'];
+const PRUNED_MAPS: readonly Key[] = ['libraryDefaults'];
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 function snapshot(settings: BrowsePreferences): Patch {
@@ -43,16 +47,33 @@ function changedEntries(before: Patch, next: Patch): Patch {
   const patch = Object.fromEntries(KEYS.filter(key => !same(before[key], next[key])).map(key => [key, next[key]])) as Patch;
   for (const key of MAPS) {
     if (!(key in patch)) continue;
-    Object.assign(patch, { [key]: Object.fromEntries(Object.entries(next[key] ?? {}).filter(([id, value]) =>
-      !same((before[key] as Record<string, unknown> | undefined)?.[id], value))) });
+    const prevMap = (before[key] as Record<string, unknown> | undefined) ?? {};
+    const nextMap = (next[key] as Record<string, unknown> | undefined) ?? {};
+    const diff: Record<string, unknown> = {};
+    for (const [id, value] of Object.entries(nextMap)) {
+      if (!same(prevMap[id], value)) diff[id] = value;
+    }
+    if (NULLABLE_MAPS.includes(key)) {
+      for (const id of Object.keys(prevMap)) {
+        if (!(id in nextMap)) diff[id] = null;
+      }
+    }
+    Object.assign(patch, { [key]: diff });
   }
   return patch;
 }
 
-function merge(base: Patch, next: Patch): Patch {
+function merge(base: Patch, next: Patch, pruneNulls = false): Patch {
   const result = { ...base, ...next };
   for (const key of MAPS) {
-    if (key in next) Object.assign(result, { [key]: { ...base[key], ...next[key] } });
+    if (!(key in next)) continue;
+    const merged: Record<string, unknown> = { ...(base[key] as Record<string, unknown> | undefined), ...(next[key] as Record<string, unknown> | undefined) };
+    if (pruneNulls && PRUNED_MAPS.includes(key)) {
+      for (const [id, value] of Object.entries(merged)) {
+        if (value === null || value === undefined) delete merged[id];
+      }
+    }
+    Object.assign(result, { [key]: merged });
   }
   return result;
 }
@@ -61,6 +82,7 @@ export function instancePreferences(store: SettingsStore<Settings>, defaults: Br
   let previous = snapshot(store.value);
   const legacy = changedEntries(snapshot(defaults), previous);
   if (store.value.localAppearance) for (const key of APPEARANCE) delete legacy[key];
+  for (const key of PRUNED_MAPS) delete legacy[key];
   let cached: Patch = {};
   let queued: Patch = {};
   let active: Patch = {};
@@ -71,7 +93,11 @@ export function instancePreferences(store: SettingsStore<Settings>, defaults: Br
   let notify: (keys: Key[]) => void = () => {};
 
   const apply = (restoreAppearance = false) => {
-    const values = merge(merge(merge(legacy, cached), active), queued);
+    const remoteBase: Patch = {
+      ...cached,
+      libraryDefaults: normalizeLibraryDefaults(cached.libraryDefaults),
+    };
+    const values = merge(merge(merge(legacy, remoteBase, true), active, true), queued, true);
     const keys = KEYS.filter(key => {
       if (store.value.localAppearance && APPEARANCE.includes(key)) return false;
       return (key in values || (restoreAppearance && APPEARANCE.includes(key)))

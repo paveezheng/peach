@@ -225,7 +225,14 @@ html[data-theme-snapshot] [data-settings-panel] :is([data-settings-glide],[data-
 [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-sort-controls]{display:flex;gap:8px;justify-content:end}
 [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-sort-controls]>div{flex:0 1 112px;min-width:0}
 [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-sort-controls] [data-choice-field]{width:112px;min-width:0}
-[data-settings-panel] [data-setting-sort-controls] [data-sort-direction-icon] svg{width:16px;height:16px;stroke:currentColor;fill:none}
+[data-settings-panel] [data-setting-sort-controls] [data-sort-direction-icon] svg,[data-settings-panel] [data-library-default-controls] [data-sort-direction-icon] svg{width:16px;height:16px;stroke:currentColor;fill:none}
+[data-settings-panel] [data-library-defaults-help]{margin:0;padding:0 12px;color:var(--color-text-secondary);font:400 var(--text-caption-1-regular)/var(--text-caption-1-regular--line-height) var(--font-sans)}
+[data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-row][data-library-default-row]{display:flex;flex-direction:column;align-items:stretch;gap:10px;padding:12px 12px 12px 0}
+[data-settings-panel] [data-library-default-name]{min-width:0;font:500 var(--text-body-regular)/var(--text-body-regular--line-height) var(--font-sans);color:var(--color-text-primary)}
+[data-settings-panel] [data-library-default-controls]{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:8px;min-width:0}
+[data-settings-panel] [data-library-default-field]{display:flex;flex-direction:column;gap:4px;min-width:0}
+[data-settings-panel] [data-library-default-label]{color:var(--color-text-secondary);font:400 var(--text-caption-1-regular)/var(--text-caption-1-regular--line-height) var(--font-sans)}
+[data-settings-panel] [data-library-default-field] [data-choice-field]{width:100%;min-width:0}
 @media (max-width:760px){[data-settings-panel][data-settings-panel]{padding:12px;grid-template-columns:minmax(0,1fr)}}
 @media (max-width:760px){[data-settings-panel] [data-settings-card][data-settings-card]{width:calc(100vw - 24px);max-width:calc(100vw - 24px);min-width:0}}
 /* 设置行按标题与控件的实际宽度换行，控件始终靠右。 */
@@ -237,6 +244,8 @@ html[data-theme-snapshot] [data-settings-panel] :is([data-settings-glide],[data-
   [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-row]:has(>span>small)>:last-child{align-self:flex-start}
   [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-row]>:last-child{flex:0 0 auto;margin-left:auto;max-width:100%}
   [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-sort-controls] [data-choice-field]{max-width:100%}
+  [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-row][data-library-default-row]{flex-direction:column;flex-wrap:nowrap}
+  [data-settings-panel] [data-settings-card] [data-settings-scroll] [data-setting-row][data-library-default-row]>:last-child{flex:1 1 auto;margin-left:0;width:100%}
 }
 @media (max-width:760px){[data-settings-panel] [data-settings-card]>[data-settings-nav]{min-width:0;max-width:100%}}
 /* 纯图标按钮不继承浏览器按钮的水平内边距。 */

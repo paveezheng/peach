@@ -587,6 +587,50 @@ describe('设置面板与壳的接缝', () => {
     expect(again.querySelector('[data-glow-dial="speed"]')).toBe(dial);
     await close(current);
   });
+
+  it('全局默认排序支持发行时间与名称，并可按媒体库分别覆盖默认视图、排序与方向后恢复继承', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).startsWith('/api/libraries')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ libraries: [{ id: 'av', name: 'AV', icon: 'film', color: 'rose' }] }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }));
+    const current = await setup();
+    const panel = await open(current, '浏览与播放');
+
+    // 全局默认排序支持发行时间与名称，方向按列展示对应措辞
+    await choose(selectButton(panel, 'defaultSortSetting'), '发行时间');
+    expect(current.value.defaultSort).toBe('release');
+    expect(selectButton(panel, 'defaultSortDirectionSetting')?.textContent).toContain('从新到旧');
+    await choose(selectButton(panel, 'defaultSortSetting'), '名称');
+    expect(current.value.defaultSort).toBe('name');
+    expect(selectButton(panel, 'defaultSortDirectionSetting')?.textContent).toContain('从 Z 到 A');
+
+    // 按媒体库设置：切换视图、排序、方向，再全部恢复跟随全局时清空覆盖
+    expect(panel.querySelector('[data-library-default-row="av"]')?.textContent).toContain('AV');
+    expect(selectButton(panel, 'libraryDefaultSortDir-av')).toBeNull();
+    await choose(selectButton(panel, 'libraryDefaultView-av'), '文件夹模式');
+    expect(current.value.libraryDefaults).toEqual({ av: { defaultView: 'folders' } });
+    await choose(selectButton(panel, 'libraryDefaultSort-av'), '发行时间');
+    expect(current.value.libraryDefaults).toEqual({ av: { defaultView: 'folders', defaultSort: 'release' } });
+    expect(selectButton(panel, 'libraryDefaultSortDir-av')?.textContent).toContain('从新到旧');
+    await choose(selectButton(panel, 'libraryDefaultSortDir-av'), '从旧到新');
+    expect(current.value.libraryDefaults).toEqual({
+      av: { defaultView: 'folders', defaultSort: 'release', defaultSortDirection: 'asc' },
+    });
+    expect(effects(current.changed)).toContain('libraryDefaults');
+
+    // 切回跟随全局后删除该库覆盖条目，并收起方向选择器
+    await choose(selectButton(panel, 'libraryDefaultView-av'), '跟随全局');
+    await choose(selectButton(panel, 'libraryDefaultSort-av'), '跟随全局');
+    expect(current.value.libraryDefaults).toEqual({});
+    expect(selectButton(panel, 'libraryDefaultSortDir-av')).toBeNull();
+    await close(current);
+  });
 });
 
 describe('常驻组件', () => {

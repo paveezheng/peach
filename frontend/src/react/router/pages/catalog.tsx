@@ -27,6 +27,7 @@ import { cleanTagFilter, isCatalogPath, newSeed, ROUTE_STATES } from '@peach/leg
 import { pageOpens, state, subscribeShell, writeShell, type CatalogFilters } from '@peach/shell';
 
 import { junkPath, junkRoute } from '../../../junk-queue';
+import { resolveCatalogBrowse, resolveLibrarySortPreference } from '../../../library-defaults';
 import { sortFromAddress } from '../../../sort-preferences';
 import { lengthParam, orientParam } from '../../../core/stored-values';
 import {
@@ -89,7 +90,8 @@ function filtersAt(pathname: string, search: string, entering: boolean, shell: C
     return { ...previous, ...catalogConditionAddress(new URLSearchParams()), loc: catalogLocationFromAddress(params, 'trash'),
       creator: '', studio: '', tag: '', orient: '', state: 'trash', q: '' };
   }
-  const { defaultSort, defaultSortDirection } = appSettingsStore().value;
+  const settings = appSettingsStore().value;
+  const { defaultSort, defaultSortDirection } = resolveLibrarySortPreference(settings);
   const nextState = ROUTE_STATES[pathname] || params.get('state') || '';
   return {
     ...previous,
@@ -106,7 +108,7 @@ function filtersAt(pathname: string, search: string, entering: boolean, shell: C
     q: params.get('q') || '', jav: params.get('jav') || '',
     performer: params.get('performer') || '', series: params.get('series') || '',
     year: params.get('year') || '', translation_missing: params.get('translation_missing') || '',
-    browse: params.get('browse') === 'folders' || params.get('folder') ? 'folders' : '',
+    browse: resolveCatalogBrowse(pathname, search, settings),
     folder: params.get('folder') || '', folder_recursive: params.get('folder_recursive') === '0' ? '0' : '',
   };
 }
@@ -126,6 +128,8 @@ function openCatalog(load: () => void | Promise<void>): void {
 function settle(mark: Seen, actions: ShellActions): void {
   const was = { ...mark };
   const now = seen(was.opened);
+  // 覆盖层（如设置面板）内部切页时保留底层上一次绘制时的筛选快照，关掉覆盖层才能识别期间发生的偏好变化。
+  if (was.covered && now.covered) now.filters = was.filters;
   Object.assign(mark, now);
   const shell = actions.catalog;
   if (!shell || now.opens === 0) return;

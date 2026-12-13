@@ -31,7 +31,7 @@ import { trashFilterSkeletonHtml } from './../catalog-filter-skeleton';
 import { selectionState, setSelectMode } from './selection.js';
 import { manageHeaderSkeletonHtml, manageHeaderView } from './../manage-header';
 import { junkPath } from './../junk-queue';
-import { JAV_RELEASE_SORT, SORTS } from './../sort-preferences';
+import { JAV_RELEASE_SORT, NAME_SORT, SORTS } from './../sort-preferences';
 import { dropBars } from './../catalog-bars';
 import { entityState, pushEntityPage, syncPhotoWalls } from './entity.js';
 import { routeMetaOf } from './../history/route-meta';
@@ -313,7 +313,7 @@ export function javActive(){
 
 export function sortOptions(jav=javActive()){
   const ordered=SORTS.filter(([key])=>key!=='seed');
-  return jav?[JAV_RELEASE_SORT,...ordered]:[...ordered,JAV_RELEASE_SORT];
+  return jav?[JAV_RELEASE_SORT,...ordered,NAME_SORT]:[...ordered,JAV_RELEASE_SORT,NAME_SORT];
 }
 
 export function homeLayoutActive(){

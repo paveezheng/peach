@@ -1,4 +1,4 @@
-import { useContext, useDeferredValue, useEffect, useId, useLayoutEffect, useState, type ReactNode } from 'react';
+import { useContext, useDeferredValue, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useInRouterContext, useLocation } from 'react-router';
 import { useQueries, useQuery } from '@tanstack/react-query';
@@ -10,8 +10,10 @@ import { Button, ButtonLink } from '@/components/base/buttons/button';
 import { IconButton } from '@/components/base/buttons/icon-button';
 import { SearchField } from '@/components/base/search-field/search-field';
 import { Checkbox } from '@/components/base/checkbox/checkbox';
+import { appSettingsStore } from '@peach/appearance';
 import { isCatalogPath } from '@peach/legacy/core';
 import { errorMessage } from '../../api';
+import { activeLibraryId, folderTogglePatch, isFolderBrowseActive } from '../../library-defaults';
 import { ModalFrame, ModalHeader } from '../components/modal-frame';
 import { Note } from '../components/note';
 import { QueryErrorNote } from '../components/query-error-note';
@@ -20,7 +22,7 @@ import { useOverlayScrollbar } from '../components/overlay-scrollbar';
 import { ShellActionsContext } from '../router/router';
 import { FolderRuleDialog } from './folder-rule-dialog';
 import { useFolderStickyOffset } from './use-folder-sticky-offset';
-import { folderHref, folderQuery, PURPOSES, type FolderPage, type FolderScope, type MediaFolder } from './catalog-folders';
+import { folderHeaderChildren, folderHref, folderQuery, PURPOSES, singleExpandableRoot, type FolderPage, type FolderScope, type MediaFolder } from './catalog-folders';
 import { t } from '../../i18n';
 
 export function FolderBrowseToggle() {
@@ -30,13 +32,13 @@ export function FolderBrowseToggle() {
 function FolderBrowseControl() {
   const address = useLocation();
   const actions = useContext(ShellActionsContext);
+  const store = appSettingsStore();
+  useSyncExternalStore(store.subscribe, store.version);
   if (!isCatalogPath(address.pathname) && !/^\/(performers|creators|studios|series|agencies|tags)\/[^/]+$/.test(address.pathname)) return null;
-  const params = new URLSearchParams(address.search);
-  const active = params.get('browse') === 'folders' || !!params.get('folder');
+  const active = isFolderBrowseActive(address.pathname, address.search, store.value);
   return <IconButton size="small" data-folder-mode-toggle="" aria-label={t('catalog:catalogFolders.folderMode')} title={t('catalog:catalogFolders.folderMode')} aria-pressed={active}
     icon={RiFolder3Line}
-    onClick={() => actions?.navigate(folderHref(address,
-      active ? { browse: null, folder: null, folder_recursive: null } : { browse: 'folders' }))} />;
+    onClick={() => actions?.navigate(folderHref(address, folderTogglePatch(address.pathname, address.search, store.value)))} />;
 }
 
 export function EntityFolderWorkspace({ children, enabled }: { children: ReactNode; enabled: boolean }) {
@@ -61,12 +63,18 @@ export function CatalogFolders({ treeTarget, headerTarget, enabled = true }: {
 } = {}) {
   const address = useLocation();
   const actions = useContext(ShellActionsContext);
+  const store = appSettingsStore();
+  useSyncExternalStore(store.subscribe, store.version);
   const params = new URLSearchParams(address.search);
-  const active = enabled && (params.get('browse') === 'folders' || !!params.get('folder'));
-  const scope: FolderScope = { loc: params.get('loc') ?? '', library: params.get('library') ?? '' };
+  const active = enabled && (treeTarget
+    ? (params.get('browse') === 'folders' || !!params.get('folder'))
+    : isFolderBrowseActive(address.pathname, address.search, store.value));
+  const scope: FolderScope = { loc: params.get('loc') ?? '', library: params.get('library') ?? activeLibraryId() };
   useFolderStickyOffset(active, treeTarget);
   const key = params.get('folder') || '';
   const query = useQuery({ ...folderQuery(scope, key), enabled: active });
+  const autoRootId = singleExpandableRoot(query.data?.roots, key);
+  const autoRootQuery = useQuery({ ...folderQuery(scope, autoRootId), enabled: active && !!autoRootId });
   const [drawer, setDrawer] = useState(false);
   const [editing, setEditing] = useState(false);
   const treeHost = treeTarget ?? document.getElementById('catalogFoldersTree');
@@ -88,6 +96,9 @@ export function CatalogFolders({ treeTarget, headerTarget, enabled = true }: {
     actions.navigate(folderHref(address, { browse: 'folders', folder: id }));
   };
   const data = query.data;
+  const autoRootPending = Boolean(autoRootId && autoRootQuery.isPending);
+  const headerChildren = folderHeaderChildren(data, autoRootId, autoRootQuery.data, autoRootPending);
+  const headerChildrenKey = autoRootId && autoRootQuery.data?.children.length ? `root:${autoRootId}` : key;
   const navigation = <FolderTree scope={scope} selected={key} current={data} go={go} reportedError={drawer ? null : query.error} />;
   return <>
     {createPortal(navigation, treeHost)}
@@ -110,8 +121,8 @@ export function CatalogFolders({ treeTarget, headerTarget, enabled = true }: {
           onChange={on => actions.navigate(folderHref(address, { folder_recursive: on ? null : '0' }))}>{t('catalog:catalogFolders.includeSubfolders')}</Checkbox>
         <span className="text-caption-1-regular text-text-tertiary">{data.rule ? `${PURPOSES[data.rule.purpose]}${data.rule.name ? ` · ${data.rule.name}` : ''}` : t('catalog:folderRule.purposeCategory')}</span>
       </div> : null}
-      {query.isPending ? <div data-skeleton="" aria-busy="true" aria-label={t('catalog:catalogFolders.loading')} className="folder-children">{Array.from({ length: 6 }, (_, i) => <span key={i} className="skeleton-sheen h-8 w-28 rounded-lg" />)}</div> : null}
-      {data?.children.length ? <FolderChildren key={key} nodes={data.children} go={go} /> : null}
+      {query.isPending || autoRootPending ? <div data-skeleton="" aria-busy="true" aria-label={t('catalog:catalogFolders.loading')} className="folder-children">{Array.from({ length: 6 }, (_, i) => <span key={i} className="skeleton-sheen h-8 w-28 rounded-lg" />)}</div> : null}
+      {headerChildren.length ? <FolderChildren key={headerChildrenKey} nodes={headerChildren} go={go} /> : null}
     </div>, headerHost)}
     <ModalFrame isOpen={drawer} onOpenChange={setDrawer} width="form" label={t('catalog:catalogFolders.tree')} fitVisualViewport>
       <ModalHeader title={t('catalog:catalogFolders.treeTitle')} closeLabel={t('catalog:catalogFolders.closeTree')} onClose={() => setDrawer(false)} />
@@ -141,10 +152,18 @@ export function FolderTree({ scope, selected, current, go, reportedError, showVi
 }) {
   const roots = useQuery(folderQuery(scope));
   const [expanded, setExpanded] = useState<Set<Key>>(new Set());
+  const autoExpandedRoot = useRef('');
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
   const searchQuery = useQuery({ ...folderQuery(scope, '', deferredSearch), enabled: !!deferredSearch.trim() });
   const scroll = useOverlayScrollbar<HTMLDivElement>();
+  const singleRootId = singleExpandableRoot(roots.data?.roots);
+  const singleRootMarker = singleRootId ? `${scope.loc ?? ''}|${scope.library ?? ''}|${singleRootId}` : '';
+  useEffect(() => {
+    if (!singleRootMarker || autoExpandedRoot.current === singleRootMarker) return;
+    autoExpandedRoot.current = singleRootMarker;
+    setExpanded(previous => (previous.has(singleRootId) ? previous : new Set([...previous, singleRootId])));
+  }, [singleRootId, singleRootMarker]);
   useEffect(() => {
     if (current?.ancestors.length) setExpanded(previous => new Set([...previous, ...current.ancestors.filter(row => row.has_children).map(row => row.id)]));
   }, [current?.ancestors]);

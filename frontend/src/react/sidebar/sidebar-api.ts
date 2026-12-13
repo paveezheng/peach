@@ -9,6 +9,7 @@
  * 筛选、路由与取数仍归壳。成员、按下态与数字由壳算好推进来，点下去的动作回到壳的
  * `commitContextFilter`、`navTo` 与关注页的筛选。导航顺序读的是同一份 `appSettings`
  * （`host.store`）：设置面板或这一列自己拖动改了顺序，侧栏按 store 的通知当场重排。 */
+import type { LibraryDefaults } from '../../library-defaults';
 import type { SettingsStore } from '../../settings-store';
 import type { SidebarFilterPreferences } from '../../sidebar-filters';
 
@@ -91,7 +92,7 @@ export interface SidebarHost {
   /** 侧栏画进去的那一层（`#drawerScroll`），也是常驻组件的宿主。覆盖式滚动条由壳挂在它上面，轨道住在 `#drawer` 里。 */
   scroll: HTMLElement;
   /** 界面偏好的那一份 store（`appSettings`）。 */
-  store: SettingsStore<{ sidebarOrder: string[]; sidebarFilters?: SidebarFilterPreferences; libraryOrder?: string[] }>;
+  store: SettingsStore<{ sidebarOrder: string[]; sidebarFilters?: SidebarFilterPreferences; libraryOrder?: string[]; libraryDefaults?: LibraryDefaults }>;
   /** 侧栏能放的全部入口，`[键, 名称, 字形]`；首页那一项的键是空串。 */
   navCatalog: readonly (readonly [string, string, string])[];
   /** 这一项此刻亮不亮（壳的 `navOn`，读地址与目录筛选）。 */

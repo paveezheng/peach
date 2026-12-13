@@ -40,6 +40,7 @@ import { junkRoute } from './../junk-queue';
 import { wallAddress } from '../react/video-wall/wall-route';
 import { restoringPage } from '../history/page-navigation';
 import { joinList, t as tr } from '../i18n';
+import { catalogSearchTarget, libraryLandingHref, resolveLibraryDefaultView } from '../library-defaults';
 import { confirmBody } from '../react/components/bulk-action';
 export const catalogState = { homeHasFeed: undefined, barsRequestSeq: undefined, barsPendingSeq: undefined, barsRendered: undefined, catalogFilterProps: undefined, catalogFilterMounting: undefined, lastCount: undefined, catalogTagRows: undefined, catalogTopsPages: undefined, initialParams: undefined, resolveSort: undefined, initialCatalogUrl: undefined, initialParam: undefined, HOME_QUERY_KEYS: undefined, searchValueSnapshot: undefined, cancelSearchDissolve: undefined, rememberSearchValue: undefined, clearSearchField: undefined, mixRelatedCache: undefined, reduceMotion: undefined, tagList: undefined, tagPressed: undefined, withTagToggled: undefined, gridHelpers: undefined, gridActions: undefined, topsQueryParams: undefined, facetCountsSeq: undefined, VIEW_PILLS: undefined, catalogViews: undefined, TAGS_FIRST: undefined, catalogOnScreen: undefined, COMBO_LABELS: undefined, hideCatalogCombo: undefined, junkQueueHelpers: undefined, junkQueueActions: undefined };
 
@@ -59,7 +60,8 @@ export function resetHomeState() {
 export function goHome(filters=null){
   resetHomeState();
   if(filters){Object.assign(state,filters);notifyShell()}
-  navigationState.route(filters?homePath():'/');catalogState.clearSearchField();disposeStage(false);
+  else if(resolveLibraryDefaultView(preferencesState.appSettings)==='folders'){state.browse='folders';notifyShell()}
+  navigationState.route(filters?homePath():libraryLandingHref(preferencesState.appSettings));catalogState.clearSearchField();disposeStage(false);
   syncNavigation();buildBars();
 }
 
@@ -268,8 +270,12 @@ export function catalogFilterActions(){
     /* 同顶栏搜索的落点（`searchActions.search`）：换词、写地址，目录照新词重取。 */
     search:query=>{
       catalogState.rememberSearchValue();disposeStage(false);
-      state.q=query;state.q_any='';notifyShell();paintCatalogFilter({query});
-      navigationState.route(state.jav==='1'?homePath():state.q?'/?q='+encodeURIComponent(state.q):'/',true);
+      state.q=query;state.q_any='';
+      if(state.jav==='1'){notifyShell();paintCatalogFilter({query});navigationState.route(homePath(),true);return}
+      const target=catalogSearchTarget(state.q,state.browse||'',preferencesState.appSettings);
+      state.browse=target.browse;state.folder='';state.folder_recursive='';
+      notifyShell();paintCatalogFilter({query});
+      navigationState.route(target.href,true);
     },
     chooseFacet:(kind,name)=>commitContextFilter(filters=>{
       filters[kind]=filters[kind]===name?'':name;
@@ -632,7 +638,7 @@ export function junkQueueProps(){
 
 export function installCatalog7() {
     catalogState.initialParams = new URLSearchParams(location.search);
-    catalogState.resolveSort = (sort,dir,fallback=preferencesState.appSettings.defaultSort)=>resolveSort(sort,dir,preferencesState.appSettings,fallback);
+    catalogState.resolveSort = (sort,dir,fallback)=>resolveSort(sort,dir,preferencesState.appSettings,fallback);
     writeShell(homeCatalogState(initialCatalogFilters(location,preferencesState.appSettings,receiptsState.rollSeed)));
     catalogState.searchValueSnapshot={text:'',scrollLeft:0};
     catalogState.cancelSearchDissolve=()=>{};

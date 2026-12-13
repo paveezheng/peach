@@ -1329,6 +1329,14 @@
     "sidebarGlow": "Sidebar glow",
     "tasteAndHistory": "Taste and history",
     "theme": "Theme",
+    "libraryDefaults": "Per-library defaults",
+    "libraryDefaultsHelp": "Override the default landing view and sort order for individual libraries. Unset libraries follow global settings.",
+    "libraryDefaultView": "Default landing view",
+    "libraryDefaultSort": "Default sort",
+    "libraryDefaultSortDirection": "Sort direction",
+    "followGlobal": "Follow global",
+    "viewCatalog": "Video list",
+    "viewFolders": "Folders",
     "localAppearance": "Customize appearance on this browser",
     "localAppearanceHelp": "Theme, accent color and glow apply only to this browser. Turn this off to restore the instance appearance.",
     "instanceSaveFailed": "Could not save preferences to this instance ({{error}})",
@@ -1663,6 +1671,7 @@
     "testSubdirectory": "Test this subdirectory."
   },
   "sortOrder": {
+    "aToZ": "A to Z",
     "fewestFirst": "Fewest first",
     "highestFirst": "Highest first",
     "largestFirst": "Largest first",
@@ -1670,12 +1679,14 @@
     "longestFirst": "Longest first",
     "lowestFirst": "Lowest first",
     "mostFirst": "Most first",
+    "name": "Name",
     "newestFirst": "Newest first",
     "oldestFirst": "Oldest first",
     "recentFirst": "Most recent first",
     "releaseDate": "Release date",
     "shortestFirst": "Shortest first",
-    "smallestFirst": "Smallest first"
+    "smallestFirst": "Smallest first",
+    "zToA": "Z to A"
   },
   "sourceCredentials": {
     "groupNotNeeded": "No credentials needed",

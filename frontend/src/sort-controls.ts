@@ -8,8 +8,8 @@ export const FILTER_CONTROL_KEYS = {
   javOnline: ['performer', 'studio', 'tags'],
 } as const;
 export const SORT_CONTROL_KEYS = {
-  catalog: [...FILTER_CONTROL_KEYS.catalog, 'rating', 'o', 'plays', 'dur', 'size', 'new', 'played', 'release'],
-  jav: [...FILTER_CONTROL_KEYS.jav, 'release', 'rating', 'o', 'plays', 'dur', 'size', 'new', 'played'],
+  catalog: [...FILTER_CONTROL_KEYS.catalog, 'rating', 'o', 'plays', 'dur', 'size', 'new', 'played', 'release', 'name'],
+  jav: [...FILTER_CONTROL_KEYS.jav, 'release', 'rating', 'o', 'plays', 'dur', 'size', 'new', 'played', 'name'],
   follow: [...FILTER_CONTROL_KEYS.follow, 'new', 'hot', 'dur'],
   releases: [...FILTER_CONTROL_KEYS.releases, 'release_date', 'source_score', 'duration', 'code', 'taste'],
   discover: [...FILTER_CONTROL_KEYS.discover, 'taste', 'release_date', 'source_score', 'duration', 'code'],

@@ -12,8 +12,10 @@ import { applyAccent, applyGlassFaces, applyHomeGlow, paintHomeGlowNow, wireHome
 import { navigationState } from './navigation.js';
 import { $, LOC, esc, icon, isCatalogPath } from '../core';
 import { peachHistory, shellNavigate } from './../history/index';
+import { isPreferencePath, settingsBackgroundOf } from './../history/settings-route';
 import { notifyShell, selectMode, selected, state } from './../shell/index';
 import { preferredDirection } from './../sort-preferences';
+import { resolveCatalogBrowse, resolveLibrarySortPreference } from './../library-defaults';
 import { releaseHoverPreviews, setHoverState } from './../card-art/hover';
 import { reloadCurrentSurface } from './layout.js';
 import { refreshPageNavigation } from '../history/page-navigation';
@@ -201,9 +203,14 @@ preferencesState.settingsEffects = {
     if(has('feedNewRows'))syncHomeFeedSetting(state.browse==='folders');
     else if(has('feedLimit'))refreshFeedRows();
     if(has('homePreviewOnly'))preferencesState.settingsEffects.homePreviewOnly();
-    if((has('defaultSort')||has('defaultSortDirection'))&&!new URLSearchParams(location.search).has('sort')&&location.pathname==='/'){
+    let reloaded=false;
+    if(has('libraryDefaults')){
+      reloaded=preferencesState.settingsEffects.libraryDefaults();
+    }else if((has('defaultSort')||has('defaultSortDirection'))&&!new URLSearchParams(location.search).has('sort')&&location.pathname==='/'){
       preferencesState.settingsEffects.defaultSort();
-    }else if((has('homeShortsLimit')||has('batchSize'))&&isCatalogPath(location.pathname))loadCatalog();
+      reloaded=true;
+    }
+    if(!reloaded&&(has('homeShortsLimit')||has('batchSize'))&&isCatalogPath(location.pathname))loadCatalog();
     if(has('followLayout')||has('followPageSize')||has('queueSort'))notifyShell();
   },
   performerNameLanguage:()=>{
@@ -223,15 +230,49 @@ preferencesState.settingsEffects = {
   glow:()=>{applyHomeGlow();applyGlassFaces()},
   batchSize:()=>{if(location.pathname==='/')loadCatalog()},
   defaultSort:()=>{
-    state.sort=preferencesState.appSettings.defaultSort;
-    state.dir=preferredDirection(state.sort,preferencesState.appSettings.defaultSort,preferencesState.appSettings.defaultSortDirection);
+    const resolved=resolveLibrarySortPreference(preferencesState.appSettings);
+    if(state.sort===resolved.defaultSort&&state.dir===resolved.defaultSortDirection)return;
+    state.sort=resolved.defaultSort;
+    state.dir=resolved.defaultSortDirection;
     notifyShell();
     if(location.pathname==='/')replaceCatalogAddress();
   },
   sortDirection:()=>{
-    state.dir=preferredDirection(state.sort,preferencesState.appSettings.defaultSort,preferencesState.appSettings.defaultSortDirection);
+    const resolved=resolveLibrarySortPreference(preferencesState.appSettings);
+    const nextDir=preferredDirection(state.sort,resolved.defaultSort,resolved.defaultSortDirection);
+    if(state.dir===nextDir)return;
+    state.dir=nextDir;
     notifyShell();
     if(location.pathname==='/')replaceCatalogAddress();
+  },
+  libraryDefaults:()=>{
+    const current=peachHistory.navigation.location;
+    const overlay=isPreferencePath(current.pathname);
+    const surface=overlay?settingsBackgroundOf(current.state):current;
+    if(!surface||surface.pathname!=='/')return false;
+    const search=surface.search||'';
+    const params=new URLSearchParams(search);
+    let changed=false;
+    if(!params.has('sort')){
+      const resolved=resolveLibrarySortPreference(preferencesState.appSettings);
+      if(state.sort!==resolved.defaultSort||state.dir!==resolved.defaultSortDirection){
+        state.sort=resolved.defaultSort;
+        state.dir=resolved.defaultSortDirection;
+        changed=true;
+      }
+    }
+    if(!params.has('browse')&&!params.has('folder')){
+      const nextBrowse=resolveCatalogBrowse(surface.pathname,search,preferencesState.appSettings);
+      if(state.browse!==nextBrowse){
+        state.browse=nextBrowse;
+        syncHomeFeedSetting(state.browse==='folders');
+        changed=true;
+      }
+    }
+    if(!changed)return false;
+    notifyShell();
+    if(!overlay){loadCatalog();return true}
+    return false;
   },
   hoverPreview:()=>{if(!preferencesState.appSettings.hoverPreview)releaseHoverPreviews()},
   hoverDelay:()=>{

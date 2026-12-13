@@ -35,3 +35,22 @@ export function folderHref(address: { pathname: string; search: string }, patch:
   }
   return address.pathname + (params.size ? `?${params}` : '');
 }
+
+/** 只有一个根目录且包含子目录时，在未选中具体目录的根视图下返回该根目录 ID，以便默认展开其一级子目录。 */
+export function singleExpandableRoot(roots: readonly MediaFolder[] | undefined, selectedKey = ''): string {
+  if (selectedKey || !roots || roots.length !== 1) return '';
+  const only = roots[0];
+  return only && only.has_children ? only.id : '';
+}
+
+/** 计算目录头部要展示的子目录胶囊：自动展开单根目录且子目录尚未加载完成时不先闪现根目录按钮。 */
+export function folderHeaderChildren(
+  data: FolderPage | undefined,
+  autoRootId: string,
+  autoRootData: FolderPage | undefined,
+  autoRootPending: boolean,
+): MediaFolder[] {
+  if (autoRootId && autoRootPending) return [];
+  if (autoRootId && autoRootData?.children.length) return autoRootData.children;
+  return data?.children ?? [];
+}

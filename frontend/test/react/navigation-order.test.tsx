@@ -22,7 +22,7 @@ afterEach(() => {
 
 it('排序项保留个人顺序和隐藏选择，新增项追加，过期键和重复键被移除', () => {
   const preference = normalizeSortControl('catalog', { order: ['size', 'size', 'removed'], hidden: ['rating', 'removed'] });
-  expect(preference.order).toEqual(['performer', 'studio', 'tags', 'size', 'rating', 'o', 'plays', 'dur', 'new', 'played', 'release']);
+  expect(preference.order).toEqual(['performer', 'studio', 'tags', 'size', 'rating', 'o', 'plays', 'dur', 'new', 'played', 'release', 'name']);
   expect(preference.hidden).toEqual(['rating']);
   expect(normalizeSortControl('follow', null)).toEqual({ order: ['source', 'tags', 'new', 'hot', 'dur'], hidden: [] });
 });

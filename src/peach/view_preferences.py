@@ -9,15 +9,20 @@ _CHOICES = {
     "catalogView": {"cards", "list"},
     "followLayout": {"default", "table"},
     "photoLayout": {"fixed", "masonry"},
-    "defaultSort": {"seed", "rating", "o", "plays", "dur", "size", "new", "played", "release"},
+    "defaultSort": {"seed", "rating", "o", "plays", "dur", "size", "new", "played", "release", "name"},
     "defaultSortDirection": {"", "asc", "desc"},
     "theme": {"system", "light", "dark"},
     "accent": set("red orange amber lime emerald teal sky blue indigo violet fuchsia rose".split()),
 }
+_LIBRARY_DEFAULT_CHOICES = {
+    "defaultView": {"", "catalog", "folders"},
+    "defaultSort": {""} | _CHOICES["defaultSort"],
+    "defaultSortDirection": {"", "asc", "desc"},
+}
 _SWITCHES = {"feedNewRows", "homeTiers", "homePreviewOnly", "autoChineseSubtitles"}
 _BOUNDS = {"batchSize": (1, 200), "feedLimit": (1, 100), "followPageSize": (1, 200), "homeShortsLimit": (6, 60)}
 _QUEUE_KEYS = {"junk-files": {"size", "new"}, "quality-goals": {"size", "dur", "new"}, "duplicates": {"size"}}
-_MAPS = {"queueSort", "pageSizes"}
+_MAPS = {"queueSort", "pageSizes", "libraryDefaults"}
 _GLOW_RANGES = {"strength": 100, "noise": 100, "speed": 300, "soften": 100, "size": 100}
 _SPOTS = {"spot1", "spot2", "spot3"}
 _ID = re.compile(r"[a-zA-Z0-9_-]{1,80}")
@@ -45,6 +50,26 @@ def _valid_queue(page, value):
         and isinstance(value["dir"], str) and value["dir"] in ("", "asc", "desc")))
 
 
+def _valid_library_default(value):
+    return value is None or (
+        isinstance(value, dict) and not (set(value) - _LIBRARY_DEFAULT_CHOICES.keys())
+        and all(isinstance(choice, str) and choice in _LIBRARY_DEFAULT_CHOICES[field]
+                for field, choice in value.items()))
+
+
+def _clean_library_defaults(mapping):
+    cleaned = {}
+    for library_id, entry in mapping.items():
+        if not isinstance(entry, dict):
+            continue
+        fields = {field: choice for field, choice in entry.items() if choice}
+        if fields.get("defaultSort") in (None, "", "seed"):
+            fields.pop("defaultSortDirection", None)
+        if fields:
+            cleaned[library_id] = fields
+    return cleaned
+
+
 def _valid(key, value):
     if key in _CHOICES:
         return isinstance(value, str) and value in _CHOICES[key]
@@ -57,6 +82,10 @@ def _valid(key, value):
     if key == "pageSizes":
         return isinstance(value, dict) and len(value) <= 128 and all(
             isinstance(table, str) and _ID.fullmatch(table) and _count(size, 1, 200) for table, size in value.items())
+    if key == "libraryDefaults":
+        return isinstance(value, dict) and len(value) <= 128 and all(
+            isinstance(library_id, str) and _ID.fullmatch(library_id) is not None and _valid_library_default(entry)
+            for library_id, entry in value.items())
     if key == "recentTags":
         return isinstance(value, list) and len(value) <= 12 and all(
             isinstance(tag, str) and 0 < len(tag) <= 512 for tag in value)
@@ -64,7 +93,12 @@ def _valid(key, value):
 
 
 def stored(raw):
-    return {key: value for key, value in raw.items() if _valid(key, value)} if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: (_clean_library_defaults(value) if key == "libraryDefaults" else value)
+        for key, value in raw.items() if _valid(key, value)
+    }
 
 
 def patch(raw):
@@ -83,7 +117,8 @@ def merge(current, changes):
     explicit = {key: value for key, value in changes.items() if key != "legacy"}
     result = {**legacy, **current, **explicit}
     for key in _MAPS & result.keys():
-        result[key] = {**legacy.get(key, {}), **current.get(key, {}), **explicit.get(key, {})}
-    if len(result.get("pageSizes", {})) > 128:
+        merged = {**legacy.get(key, {}), **current.get(key, {}), **explicit.get(key, {})}
+        result[key] = _clean_library_defaults(merged) if key == "libraryDefaults" else merged
+    if len(result.get("pageSizes", {})) > 128 or len(result.get("libraryDefaults", {})) > 128:
         raise UserValueError("api.settings.browsePreferencesInvalid")
     return result
