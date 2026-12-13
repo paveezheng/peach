@@ -216,4 +216,23 @@ describe('续页', () => {
     expect(names).toEqual(['新一', '新二']);
     expect(moreTops).toHaveBeenCalledTimes(3);
   });
+
+  it('无关属性重渲染不会重复解绑与重绑横向滚动监听', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(200);
+    vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(1000);
+    const wireScroller = vi.fn();
+    const wireDrag = vi.fn();
+    const tiers = { key: 'stable', performers: [{ name: '艺人甲', ringHtml: '' }], studios: [] };
+    const base = props({ tiers, helpers: { wireDrag, wireScroller } });
+    const { host, rerender } = await mountRoot(<CatalogFilterPage {...base} count={{ total: 10, shown: 10 }} />);
+    const scroller = host.querySelector<HTMLElement>('[data-catalog-tier="performers"]')!;
+    const addSpy = vi.spyOn(scroller, 'addEventListener');
+    const removeSpy = vi.spyOn(scroller, 'removeEventListener');
+
+    await rerender(<CatalogFilterPage {...base} count={{ total: 20, shown: 20 }} refreshing />);
+    await rerender(<CatalogFilterPage {...base} count={{ total: 30, shown: 30 }} refreshing={false} />);
+
+    expect(addSpy).not.toHaveBeenCalledWith('scroll', expect.any(Function), expect.anything());
+    expect(removeSpy).not.toHaveBeenCalledWith('scroll', expect.any(Function));
+  });
 });

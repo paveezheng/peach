@@ -16,7 +16,7 @@ describe('播放器皮肤', () => {
     let moduleRequested!: Promise<unknown>;
     const gate = new Promise<void>(resolve => { release = resolve });
     const opened = await visit(browser, `/assets/${requiredEnv('PEACH_E2E_ITEM')}`, VIEWPORTS[0]!, async page => {
-      const modulePath = '**/vendor/videojs/*/video-player.js';
+      const modulePath = '**/dist/peach-app.videojs-core-*.js';
       moduleRequested = page.waitForRequest(modulePath);
       await page.route(modulePath, async route => { await gate; await route.continue() });
     });

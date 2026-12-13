@@ -99,10 +99,22 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
        这一层用 contain 加黑底：大图版式的容器是 0.75 的竖比例，16:9 的接触印相格子
        在里面居中、上下留黑，和本地视频的 `.hv` 同一个口径。 */
     if (!it.has_thumb) return;        // 没有接触印相就没有可扫的格子
-    let t: ReturnType<typeof setInterval> | undefined, i = 4, layer: HTMLImageElement | null = null, loading = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let t: ReturnType<typeof setInterval> | undefined;
+    let i = 4, layer: HTMLImageElement | null = null, preload: HTMLImageElement | null = null, loading = false;
+    const cancelPreload = () => {
+      if (!preload) return;
+      preload.onload = null; preload.onerror = null;
+      preload.removeAttribute('src'); preload.src = '';
+      preload = null;
+    };
     const start = () => {
-      if (disabled() || config.selecting() || config.censored()) return;
-      if (!layer) {
+      if (disabled() || config.selecting() || config.censored() || scrolling()) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (disabled() || config.selecting() || config.censored() || scrolling() || layer) return;
+        releaseHoverPreviews(document, el);   // 同一时间只保留一个预览，避免远端滑过打满 HTTP/1.1 连接池
         layer = document.createElement('img');
         layer.className = 'ui-hvframes'; layer.alt = '';
         const pending = layer;
@@ -112,21 +124,34 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
           pending.hidden = false; armLong();
           clearInterval(t);
           t = setInterval(() => {
-            if (layer !== pending || loading) return;
-            const next = (i + 1) % 9, pre = new Image(); loading = true;
-            pre.onload = () => { if (layer === pending) { layer.src = pre.src; i = next; } loading = false; };
-            pre.onerror = () => { loading = false; };
+            if (layer !== pending || loading || scrolling()) return;
+            const next = (i + 1) % 9, pre = new Image();
+            preload = pre; loading = true;
+            pre.onload = () => {
+              if (preload === pre) preload = null;
+              if (layer === pending) { layer.src = pre.src; i = next; }
+              loading = false;
+            };
+            pre.onerror = () => {
+              if (preload === pre) preload = null;
+              loading = false;
+            };
             pre.src = `/poster?id=${it.id}&c=${next}`;
           }, 430);
         }, { once: true });
         pending.addEventListener('error', () => { if (layer === pending) stop() });
         layer.src = `/poster?id=${it.id}&c=${i}`;
         pic.appendChild(layer);
-      }
+      }, 340);                         // 340ms 防抖，与本地视频一致，滑过网格不发请求
     };
     const stop = () => {
-      clearLong(); clearInterval(t); t = undefined; loading = false;
-      if (layer) { layer.remove(); layer = null; } i = 4;
+      clearLong();
+      clearTimeout(timer); timer = undefined;
+      clearInterval(t); t = undefined;
+      loading = false;
+      cancelPreload();
+      if (layer) { layer.removeAttribute('src'); layer.src = ''; layer.remove(); layer = null; }
+      i = 4;
     };
     watchHover(start, stop);
     return;

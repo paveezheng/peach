@@ -35,7 +35,11 @@ const stopped = (error: unknown) => (error as { name?: unknown } | null)?.name =
  *  它带着页面自己的 `signal`，页面中止时这一趟以中止收场，壳就自己再发一次。 */
 export async function loadMediaSources(signal?: AbortSignal): Promise<MediaSourcesData> {
   signal?.throwIfAborted();
-  const fetchOnce = () => queryClient.fetchQuery({ queryKey: MEDIA_SOURCES_KEY, queryFn: () => fetchMediaSources(signal) });
+  const fetchOnce = () => queryClient.fetchQuery({
+    queryKey: MEDIA_SOURCES_KEY,
+    queryFn: () => fetchMediaSources(signal),
+    staleTime: 0,
+  });
   try {
     const data = await fetchOnce();
     signal?.throwIfAborted();

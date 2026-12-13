@@ -146,15 +146,16 @@ function Tiers(props: CatalogFilterProps) {
   const performers = useRef<HTMLDivElement>(null);
   const studios = useRef<HTMLDivElement>(null);
   const more = useCallback((kind: TierKind) => () => actions.moreTops(kind), [actions]);
-  /* 占位那几排没有下一页可要。 */
-  const performerPage = usePaged(performers, tiers.performers, tiers.key, ROW_FIRST,
-    empty ? undefined : more('performers'));
-  const studioPage = usePaged(studios, tiers.studios, tiers.key, ROW_FIRST, empty ? undefined : more('studios'));
-  const tierError = performerPage.error || studioPage.error;
   /* 取回之前照本机上次的结构画占位，壳骨架同一份记录。 */
   const shape = useMemo(() => loading ? rememberedTiers() : null, [loading]);
   const hasPerformers = shape ? shape.performers : props.empty || tiers.performers.length > 0;
   const hasStudios = shape ? shape.studios : props.empty || tiers.studios.length > 0;
+  /* 占位那几排没有下一页可要。 */
+  const performerPage = usePaged(performers, tiers.performers, tiers.key, ROW_FIRST,
+    empty ? undefined : more('performers'), hasPerformers);
+  const studioPage = usePaged(studios, tiers.studios, tiers.key, ROW_FIRST,
+    empty ? undefined : more('studios'), hasStudios);
+  const tierError = performerPage.error || studioPage.error;
   useEffect(() => {
     if (!loading) rememberTiers({ performers: hasPerformers, studios: hasStudios });
   }, [loading, hasPerformers, hasStudios]);
@@ -307,7 +308,7 @@ interface Page<T> { key: string; limit: number; fetched: T[]; drained: boolean; 
  *  还填不满一行，而没溢出就滚不动，滚不动就再没有第二次 `scroll` 来接着续。手上这份用完再经
  *  `more` 要下一页，要回空的就是到底了。`key` 变了从头摆。 */
 function usePaged<T>(row: RefObject<HTMLElement | null>, items: T[], key: string, first: number,
-  more?: () => Promise<unknown[]>) {
+  more?: () => Promise<unknown[]>, attached = true) {
   const initial = (): Page<T> => ({ key, limit: first, fetched: [], drained: !more, error: '' });
   const [page, setPage] = useState(initial);
   const current = page.key === key ? page : initial();
@@ -348,11 +349,14 @@ function usePaged<T>(row: RefObject<HTMLElement | null>, items: T[], key: string
     if (!frame.current) frame.current = requestAnimationFrame(() => { frame.current = 0; fill() });
   }, [fill]);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
-  useLayoutEffect(schedule);
+  useLayoutEffect(() => {
+    if (attached) schedule();
+  }, [schedule, attached, current.key, current.limit, all.length, current.drained, current.error]);
   useEffect(() => {
+    if (!attached) return undefined;
     const el = row.current;
     el?.addEventListener('scroll', schedule, { passive: true });
     return () => el?.removeEventListener('scroll', schedule);
-  });
+  }, [row, schedule, attached]);
   return { items: all.slice(0, current.limit), error: current.error, retry: () => fill(true) };
 }

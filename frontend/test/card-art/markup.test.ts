@@ -267,7 +267,7 @@ describe('coverImage：官方封面', () => {
       .toBe('/cover?code=SSIS-001&thumb=2&v=18f3a');
   });
 
-  it('一倍屏的卡片起步取 800 那一档，更密的屏起步取 1600 那一档；换图属性跟着同一档', () => {
+  it('1x 与 2x 屏的卡片起步取 800 那一档，3x 超高密屏起步取 1600 那一档；换图属性跟着同一档', () => {
     const shown = (dpr: number) => {
       vi.stubGlobal('devicePixelRatio', dpr);
       try {
@@ -277,7 +277,8 @@ describe('coverImage：官方封面', () => {
     };
     expect(shown(1)).toEqual(['/cover?code=SSIS-001&thumb=2', '/cover?code=SSIS-001&thumb=2']);
     expect(shown(1.5)).toEqual(['/cover?code=SSIS-001&thumb=2', '/cover?code=SSIS-001&thumb=2']);
-    expect(shown(2)).toEqual(['/cover?code=SSIS-001&thumb=1', '/cover?code=SSIS-001&thumb=1']);
+    expect(shown(2)).toEqual(['/cover?code=SSIS-001&thumb=2', '/cover?code=SSIS-001&thumb=2']);
+    expect(shown(3)).toEqual(['/cover?code=SSIS-001&thumb=1', '/cover?code=SSIS-001&thumb=1']);
     expect(coverUrl({ code: 'SSIS-001' }, true)).toBe('/cover?code=SSIS-001&thumb=1');
     expect(coverUrl({ code: 'SSIS-001' }, 2)).toBe('/cover?code=SSIS-001&thumb=2');
   });

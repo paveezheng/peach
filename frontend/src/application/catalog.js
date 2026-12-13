@@ -9,7 +9,7 @@ import { censorOn, preferencesState, refreshAll, replaceCatalogAddress, sidebarF
 import { $, STATE_ROUTES, api, isCatalogPath, leadingGraphemes } from '../core';
 import { barsContext, detailReturnBarsContext, notifyShell, pageOpens, selectMode, selected, state, writeShell } from './../shell/index';
 import { receiptsState } from './receipts.js';
-import { fetchBars, fetchTopsPage } from './../catalog-bars';
+import { fetchBars, fetchFacets, fetchTopsPage } from './../catalog-bars';
 import { confirmModal, dissolveValue, fitSkeleton, wireHorizontalScroller } from '../ui-kit';
 import { navigationState, paintSidebar, syncNavigation } from './navigation.js';
 import { disposeStage, mediaState, openEditions, openItem, openMix, openParts, openTok } from './media.js';
@@ -135,7 +135,7 @@ export async function rateCatalogItem(it,star,onChange,signal){
   }catch(error){if(!signal?.aborted)receiptsState.actionFailure(tr('shell:ratingAction.label'),error);throw error}
 }
 
-export async function getBarsData(context){
+function facetsScope(context){
   // JAV 模式的顶部三层与筛选面板要跟着收窄，否则会列出只出现在创作者作品里的
   // 女优和厂牌，点进去却是空的。口径进键，换了口径就是另一份。
   const facetParams=new URLSearchParams();
@@ -152,8 +152,12 @@ export async function getBarsData(context){
       if(filters[key])facetParams.set(key,filters[key]);
     });
   }
+  return facetParams.toString();
+}
+
+export async function getBarsData(context){
   // 顶部三层跟着「换一批」的同一个种子走，刷新后才真的换人。
-  return fetchBars(facetParams.toString(),catalogState.topsQueryParams(context).toString());
+  return fetchBars(facetsScope(context),catalogState.topsQueryParams(context).toString());
 }
 
 function sidebarColumns(context,filters){
@@ -183,7 +187,7 @@ export function applyFilterStateInPlace(filters){
 
 export async function refreshFacetCounts(context){
   const seq=++catalogState.facetCountsSeq;
-  const [facetData]=await getBarsData(context);
+  const facetData=await fetchFacets(facetsScope(context));
   if(seq!==catalogState.facetCountsSeq)return;
   if(context.type==='home')mediaState.facets=facetData;
   // 名单里没有的那几枚由岛记 0；「展开全部」也照这一份摊开。

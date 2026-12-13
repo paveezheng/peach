@@ -1,0 +1,4 @@
+(function(){try{var e=typeof globalThis<`u`?globalThis:typeof window<`u`?window:typeof global<`u`?global:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`470372ad-f131-4b83-a026-ca3f4e130391`,e._sentryDebugIdIdentifier=`sentry-dbid-470372ad-f131-4b83-a026-ca3f4e130391`)}catch{}})();
+import{ShellActionsContext as e,__toESM as t,require_react as n}from"./peach-app.js";
+var r=t(n(),1);function i(){let t=(0,r.useContext)(e);return{checked:e=>t?.receipt(e),checkFailed:(e,n)=>t?.failure(e,Error(n))}}export{i as useCheckReceipt};
+//# debugId=470372ad-f131-4b83-a026-ca3f4e130391

@@ -51,7 +51,9 @@ const readKeys = (key: string) => {
 const timeAt = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 const issueId = (issue: BackgroundIssue) => `${issue.key}:${issue.since || issue.noticed_at}`;
 
-export function NotificationCenter({ actions, trigger }: { actions: ShellActions; trigger: HTMLButtonElement }) {
+export function NotificationCenter({ actions, trigger, deferPolling = false }: {
+  actions: ShellActions; trigger: HTMLButtonElement; deferPolling?: boolean;
+}) {
   const triggerRef = useRef(trigger);
   const popoverRef = useRef<HTMLDivElement>(null);
   const panelId = useId();
@@ -64,6 +66,7 @@ export function NotificationCenter({ actions, trigger }: { actions: ShellActions
   const title = t('shell:notifications.title');
   const issues = useQuery({ queryKey: BACKGROUND_ISSUES_KEY,
     queryFn: ({ signal }) => fetchBackgroundIssues(signal),
+    enabled: !deferPolling || open,
     refetchInterval: backgroundIssuesInterval });
   const rows = issues.data?.issues || [];
 

@@ -202,7 +202,7 @@ describe('Video.js 10 播放链', () => {
       const { page, problems } = opened;
       try {
         await page.locator('#stage .video-js .vjs-peach-bezel').waitFor({ state: 'attached' });
-        const media = page.locator('#stage hlsjs-video');
+        const media = page.locator('#stage media-container > video.vjs-tech');
         assert.equal(await media.count(), 1);
         if (!viewport.mobile) {
           await page.locator('#stage .vjs-volume-panel').hover();

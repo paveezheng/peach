@@ -24,6 +24,7 @@ describe('媒体库目录范围', () => {
             return fetch(input, init);
           };
         });
+        await page.route('**/api/bootstrap', route => route.fulfill({ json: {} }));
         await page.route('**/api/libraries', route => route.fulfill({ json: {
           libraries: [{ id: 'first', name: '媒体库甲' }, { id: 'second', name: '媒体库乙' }],
         } }));

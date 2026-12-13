@@ -1,7 +1,7 @@
 /* composition 域控制器：本域状态与动作，启动由 Application 的生命周期统一安装。 */
 import { loadingState, renderInitialSurfaceLoading } from './loading.js';
 import { clearHomeFeed, feedState, installEntityShapeBootstrap, isFeedNewPath, loadEntityShapes, prepareHomeFeed } from './feed.js';
-import { buildManageBar, closeStats, enterManagementSurface, loadSyncedSettings, mountManageHeader, mountSidebar, openManage, openSettings, paintCatalogPageTitle, paintListTitle, scheduleStickySurfaces, showHomeSurfaces, showManagementBody, syncHeaderActions } from './layout.js';
+import { applyRemoteSettings, buildManageBar, closeStats, enterManagementSurface, loadSyncedSettings, mountManageHeader, mountSidebar, openManage, openSettings, paintCatalogPageTitle, paintListTitle, probeConfigurable, scheduleStickySurfaces, showHomeSurfaces, showManagementBody, syncHeaderActions } from './layout.js';
 import { disposeStage, mediaState, openItem, openJavMovie, openPlaylist, openQueue, openTok } from './media.js';
 import { currentBarsContext, entityState, openEntity, revealForIsland, routeEntityPage, showEntityMissing } from './entity.js';
 import { applyFilterStateInPlace, buildBars, catalogState, clearCatalogGrid, gridTaken, loadCatalog, onlineDefaultLoc, paintCatalogGrid, refreshFacetCounts, syncCatalogFilterScreen, toggleTag } from './catalog.js';
@@ -12,7 +12,9 @@ import { receiptsState } from './receipts.js';
 import { reopenPostSetupTutorial } from './tutorial.js';
 import { runtimeConfigurable, selectMode, state, writeShell } from './../shell/index';
 import { indexPath, indexState, onlineAuthorRingHtml, openFollowAuthorFromIndex, openFollowTagFromIndex, routeFollowManage, showIndexContainer, showIndexTags } from './index.js';
-import { censorOn, loadSourceStatus, preferencesState, wireAllDrag } from './preferences.js';
+import { applySourceStatus, censorOn, loadSourceStatus, preferencesState, wireAllDrag } from './preferences.js';
+import { loadBootstrap, resetBootstrapState } from '../query';
+import { scheduleIdle } from '../idle';
 import { mountBatchDock, runCatalogBatchFor, selectCardRectangle, setSelectMode } from './selection.js';
 import { releaseHoverPreviews } from './../card-art/hover';
 import { bootEntry, peachHistory } from './../history/index';
@@ -197,7 +199,11 @@ compositionState.shellActions = {
         });
         void loading.then(()=>{
           if(effects.isActive&&peachHistory.navigation.seq===seq){
-            loadingState.entityShapesReady??=loadEntityShapes();
+            scheduleIdle(()=>{
+              if(effects.isActive&&peachHistory.navigation.seq===seq){
+                loadingState.entityShapesReady??=loadEntityShapes();
+              }
+            },{signal:effects.signal,timeout:1000,delay:250});
           }
         });
       }else void buildBars().catch(error=>console.error('目录横条装载失败',error));
@@ -230,16 +236,27 @@ applicationEffects.own(peachHistory.listen(navigation=>{
   // 历史通知内先同步页面代次，再由路由元素的微任务领取取数代次。
   if(compositionState.routing&&!navigation.claimed)syncRouteChrome();
 }));
+effects.own(resetBootstrapState);
 loadRouter(compositionState.shellActions).catch(error=>console.error('客户端导航装载失败',error));
 mountManageHeader();
 mountBatchDock();
 buildManageBar();
-Promise.all([loadSourceStatus(),loadSyncedSettings()])
+(async()=>{
+  const boot=await loadBootstrap(effects.signal);
+  if(!effects.isActive)return;
+  const fallback=[];
+  if(boot?.sources&&Array.isArray(boot.sources.sources))applySourceStatus(boot.sources);
+  else fallback.push(loadSourceStatus());
+  if(boot?.settings&&typeof boot.settings==='object'&&!Array.isArray(boot.settings))applyRemoteSettings(boot.settings);
+  else fallback.push(loadSyncedSettings());
+  if(fallback.length)await Promise.all(fallback);
+})()
   .then(()=>{
     if(!effects.isActive)return;
     syncNavigation();wireAllDrag();
     // 路由树里按匹配打开的页面等这一下才开始打开：壳的状态到这时才齐。
     compositionState.routing=true;writeShell({pageOpens:1});syncRouteChrome();
     scheduleStickySurfaces();
+    scheduleIdle(()=>{if(effects.isActive)probeConfigurable()}, {signal:effects.signal,timeout:1000,delay:350});
   }).catch(error=>{if(effects.isActive)console.error('应用启动失败',error)});
 }

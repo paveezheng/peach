@@ -17,6 +17,7 @@ import { Button as AriaButton } from 'react-aria-components';
 
 import { subscribeTheme, themeIsDark, wireGlowButton } from '@peach/appearance';
 import { api, esc, icon } from '@peach/legacy/core';
+import { awaitPendingBootstrap, LIBRARIES_KEY, queryClient } from '@peach/query';
 import { MEDIA_SOURCE_ICONS, wireAnchoredMenu } from '@peach/legacy/ui';
 import { Button } from '@/components/base/buttons/button';
 
@@ -118,7 +119,16 @@ export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: S
 
   useEffect(() => {
     const abort = new AbortController();
-    (api('/api/libraries', { signal: abort.signal }) as Promise<{ libraries: LibraryRow[] }>).then(data => {
+    void (async () => {
+      await awaitPendingBootstrap();
+      if (abort.signal.aborted) return;
+      const cached = queryClient.getQueryData<{ libraries: LibraryRow[] }>(LIBRARIES_KEY);
+      const data = cached && Array.isArray(cached.libraries)
+        ? cached
+        : await queryClient.fetchQuery({
+            queryKey: LIBRARIES_KEY,
+            queryFn: () => api('/api/libraries', { signal: abort.signal }) as Promise<{ libraries: LibraryRow[] }>,
+          });
       if (abort.signal.aborted) return;
       publishLibraries(data.libraries);
       const selected = currentLibrary();
@@ -131,7 +141,7 @@ export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: S
         return;
       }
       setLibraries(data.libraries);
-    }).catch(() => { if (!abort.signal.aborted) chrome.libraryMenu.hidden = true });
+    })().catch(() => { if (!abort.signal.aborted) chrome.libraryMenu.hidden = true });
     return () => abort.abort();
   }, [chrome]);
 

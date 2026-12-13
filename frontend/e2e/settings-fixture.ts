@@ -42,6 +42,7 @@ export async function stubServer(page: Page): Promise<Server> {
       server.posts.push({ path, body: sent });
       return handled.fulfill({ json: merge(sent) });
     });
+  await page.route((url) => url.pathname === '/api/bootstrap', (handled) => handled.fulfill({ json: {} }));
   await route('/api/settings', (sent) => {
     Object.assign(server.settings, sent);
     return { ok: true, ...server.settings };

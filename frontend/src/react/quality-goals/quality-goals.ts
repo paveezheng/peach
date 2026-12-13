@@ -57,6 +57,7 @@ export async function prefetchQualityGoals(signal: AbortSignal): Promise<void> {
   await queryClient.fetchQuery({
     queryKey: QUALITY_GOALS_KEY,
     queryFn: () => fetchQualityGoals(signal),
+    staleTime: 0,
   });
 }
 

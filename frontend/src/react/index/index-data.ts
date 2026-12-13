@@ -204,6 +204,7 @@ export interface IndexQuery {
   queryFn(context: { pageParam: number; signal?: AbortSignal }): Promise<IndexPage<AnyItem>>;
   initialPageParam: number;
   getNextPageParam(last: IndexPage<AnyItem>, pages: IndexPage<AnyItem>[]): number | undefined;
+  staleTime?: number;
 }
 
 /** 四份数据共用一副分页：下一页的 offset 就是已经取到的条数。 */
@@ -221,10 +222,10 @@ export function indexQuery(source: IndexSource, pageSize: number = PAGE_SIZE.tag
       return { ...base, queryKey: key(indexKey('tags', source.q, source.category)),
         queryFn: ({ pageParam, signal }) => apiGet(indexUrl('tags', source.q, source.category, limit, pageParam, sort), signal) };
     case 'online-authors':
-      return { ...base, queryKey: key(onlineAuthorsKey(source.q)),
+      return { ...base, staleTime: 0, queryKey: key(onlineAuthorsKey(source.q)),
         queryFn: ({ pageParam, signal }) => fetchOnlineAuthors(source.q, limit, pageParam, signal, sort) };
     case 'online-tags':
-      return { ...base, queryKey: key(onlineTagsKey(source.q, source.category)),
+      return { ...base, staleTime: 0, queryKey: key(onlineTagsKey(source.q, source.category)),
         queryFn: ({ pageParam, signal }) => fetchOnlineTags(source.q, source.category, limit, pageParam, signal, sort) };
   }
 }

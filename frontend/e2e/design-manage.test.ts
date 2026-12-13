@@ -152,6 +152,7 @@ describe('设计决定：数据管理、索引页与资料页头', () => {
     it(`资源同步的错误整行对齐，说明和检查按钮不移位（${viewport.name}）`, { timeout: 60_000 }, async () => {
       let unavailable = false;
       const opened = await visit(browser, '/data-cleanup/resource-sync', viewport, async page => {
+        await page.route('**/api/bootstrap', route => route.fulfill({ json: {} }));
         await page.route('**/api/sources', route => route.fulfill({ json: { sources: [{
           location: 'local', online: true, roots: ['D:\\Media'], label: '本地',
         }] } }));

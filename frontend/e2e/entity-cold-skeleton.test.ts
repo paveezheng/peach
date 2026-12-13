@@ -32,6 +32,7 @@ describe('实体页冷启动等待态', () => {
           }).observe(document, { childList: true, subtree: true });
         }, { theme, view });
         const page = await context.newPage();
+        await page.route('**/api/bootstrap', route => route.fulfill({ json: {} }));
         await page.route('**/api/settings', route => route.fulfill({
           json: { browsePreferences: { theme, catalogView: view }, tableLayouts: {} },
         }));
