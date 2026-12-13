@@ -41,6 +41,7 @@ import { NetworkBanner } from '../network-banner';
 import { TutorialCenter } from '../onboarding/tutorial-center';
 import { ClientUpdateBanner } from '../client-updates';
 import { ReleaseNotice } from '../release-notice';
+import { useDeferredBootReady } from '../use-deferred-boot';
 import { showToast } from '../toaster';
 import { SettingsMatch } from './pages/settings';
 import { CatalogChrome } from './pages/catalog';
@@ -232,6 +233,7 @@ function RouteGroups({ children }: { children?: ReactNode }) {
 /** 整棵路由树。`children` 画在页面组 `path="*"` 的元素里面，只给测试用：跟着它挂一次就说明元素没被重挂。 */
 export function RouterRoot({ children, actions = null, background, processing = false }:
   { children?: ReactNode; actions?: ShellActions | null; background?: ReactNode; processing?: boolean }) {
+  const deferredResidents = useDeferredBootReady(Boolean(processing && actions));
   return (
     <Providers>
       {background}
@@ -241,11 +243,11 @@ export function RouterRoot({ children, actions = null, background, processing = 
           <CatalogChrome />
           <MediaDirectoryBrowser />
           <QueueRequests />
-          {processing && actions ? <LibraryProcessingDock toast={actions.toast} /> : null}
-          {processing && actions ? <NetworkBanner /> : null}
-          {processing && actions ? <ClientUpdateBanner navigate={actions.navigate} /> : null}
+          {deferredResidents && actions ? <LibraryProcessingDock toast={actions.toast} /> : null}
+          {deferredResidents && actions ? <NetworkBanner /> : null}
+          {deferredResidents && actions ? <ClientUpdateBanner navigate={actions.navigate} /> : null}
           {processing && actions ? <TutorialCenter actions={actions} /> : null}
-          {processing && actions ? <ReleaseNotice navigate={actions.navigate} /> : null}
+          {deferredResidents && actions ? <ReleaseNotice navigate={actions.navigate} /> : null}
           <RouteGroups>{children}</RouteGroups>
         </PeachRouter>
       </ShellActionsContext.Provider>

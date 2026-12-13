@@ -43,6 +43,7 @@ describe('悬停放大设置', () => {
     leave(el);
     settings.hoverDelaySeconds = 3;
     enter(el);
+    vi.advanceTimersByTime(340);
     expect(el.hasAttribute('data-previewing')).toBe(false);
     el.querySelector('img.ui-hvframes')!.dispatchEvent(new Event('load'));
     expect(el.hasAttribute('data-previewing')).toBe(true);
@@ -62,8 +63,10 @@ describe('悬停放大设置', () => {
     const artist = el.querySelector('[data-media-who]')!;
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
     enter(artist);
+    vi.advanceTimersByTime(340);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
     enter(picture, artist);
+    vi.advanceTimersByTime(340);
     expect(el.querySelector('img.ui-hvframes')).not.toBeNull();
     enter(artist, picture);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
@@ -74,6 +77,7 @@ describe('悬停放大设置', () => {
     const el = card();
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
     enter(el);
+    vi.advanceTimersByTime(340);
     el.querySelector('img.ui-hvframes')!.dispatchEvent(new Event('load'));
     settings.hoverDelaySeconds = 0;
     vi.advanceTimersByTime(3000);
@@ -87,10 +91,51 @@ describe('远端源只扫接触印相', () => {
       const el = card();
       wireHover(el, { id: 7, location, cost: 'metered', has_thumb: true });
       enter(el);
+      vi.advanceTimersByTime(340);
       expect(el.querySelector('video')).toBeNull();
       expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=7&c=4');
       leave(el);
     }
+  });
+
+  it('停满 340 ms 才起扫视图，快速划过、滚动中不起；同一时间只保留一张卡，离开清空在途加载', () => {
+    const preloads: HTMLImageElement[] = [];
+    const RealImage = globalThis.Image;
+    vi.stubGlobal('Image', class { constructor() { const img = new RealImage(); preloads.push(img); return img; } });
+    const scrolling = window as unknown as { __scrolling?: boolean };
+    const first = card();
+    const second = card();
+    wireHover(first, { id: 1, location: '115', has_thumb: true });
+    wireHover(second, { id: 2, location: '115', has_thumb: true });
+    // 快速滑过不发请求
+    enter(first);
+    vi.advanceTimersByTime(339);
+    expect(first.querySelector('img.ui-hvframes')).toBeNull();
+    leave(first);
+    vi.advanceTimersByTime(500);
+    expect(first.querySelector('img.ui-hvframes')).toBeNull();
+    // 滚动中不起
+    scrolling.__scrolling = true;
+    enter(first);
+    vi.advanceTimersByTime(340);
+    expect(first.querySelector('img.ui-hvframes')).toBeNull();
+    scrolling.__scrolling = false;
+    // 悬停 340ms 后启动，且移到第二张卡时收掉第一张卡（单活）并清空在途预载
+    enter(first);
+    vi.advanceTimersByTime(340);
+    const layer = first.querySelector<HTMLImageElement>('img.ui-hvframes')!;
+    expect(layer.getAttribute('src')).toBe('/poster?id=1&c=4');
+    layer.dispatchEvent(new Event('load'));
+    vi.advanceTimersByTime(430);
+    expect(preloads).toHaveLength(1);
+    enter(second);
+    vi.advanceTimersByTime(340);
+    expect(first.querySelector('img.ui-hvframes')).toBeNull();
+    expect(layer.getAttribute('src')).toBe('');
+    expect(preloads[0]!.getAttribute('src')).toBe('');
+    expect(second.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=2&c=4');
+    delete scrolling.__scrolling;
+    vi.unstubAllGlobals();
   });
 
   it('叠一层扫视图，不碰封面那张图；移开就撤掉', () => {
@@ -99,6 +144,7 @@ describe('远端源只扫接触印相', () => {
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
     expect(el.dataset.hoverMode).toBe('frames');
     enter(el);
+    vi.advanceTimersByTime(340);
     const layer = el.querySelector<HTMLImageElement>('img.ui-hvframes');
     expect(layer?.getAttribute('src')).toBe('/poster?id=7&c=4');
     expect(layer?.hidden).toBe(true);
@@ -116,6 +162,7 @@ describe('远端源只扫接触印相', () => {
     const el = card();
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
     enter(el);
+    vi.advanceTimersByTime(340);
     const layer = el.querySelector<HTMLImageElement>('img.ui-hvframes')!;
     vi.advanceTimersByTime(430);
     expect(preloads).toHaveLength(0);
@@ -139,6 +186,7 @@ describe('远端源只扫接触印相', () => {
     const el = card();
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: false });
     enter(el);
+    vi.advanceTimersByTime(340);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
   });
 
@@ -148,6 +196,7 @@ describe('远端源只扫接触印相', () => {
     el.querySelector('[data-media-pic]')!.innerHTML = '<img class="cover" src="/cover?id=7">';
     wireHover(el, { id: 7, location: '115', has_thumb: true });
     enter(el);
+    vi.advanceTimersByTime(340);
     el.querySelector('img.ui-hvframes')!.dispatchEvent(new Event('error'));
     vi.advanceTimersByTime(5000);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
@@ -155,6 +204,7 @@ describe('远端源只扫接触印相', () => {
     expect(el.hasAttribute('data-longhover')).toBe(false);
     expect(el.querySelector('img.cover')?.getAttribute('src')).toBe('/cover?id=7');
     leave(el); enter(el);
+    vi.advanceTimersByTime(340);
     expect(el.querySelector('img.ui-hvframes')).not.toBeNull();
   });
 
@@ -163,6 +213,7 @@ describe('远端源只扫接触印相', () => {
     const el = card();
     wireHover(el, { id: 7, location: '115', has_thumb: true });
     enter(el);
+    vi.advanceTimersByTime(340);
     const old = el.querySelector('img.ui-hvframes')!;
     wireHover(el, { id: 8, location: '115', has_thumb: false });
     old.dispatchEvent(new Event('load'));
@@ -171,6 +222,7 @@ describe('远端源只扫接触印相', () => {
     expect(el.hasAttribute('data-longhover')).toBe(false);
     wireHover(el, { id: 9, location: '115', has_thumb: true });
     enter(el);
+    vi.advanceTimersByTime(340);
     expect(el.querySelectorAll('img.ui-hvframes')).toHaveLength(1);
     expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=9&c=4');
   });
@@ -180,10 +232,12 @@ describe('远端源只扫接触印相', () => {
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
     settings.selecting = true;
     enter(el);
+    vi.advanceTimersByTime(340);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
     settings.selecting = false;
     settings.censored = true;
     enter(el);
+    vi.advanceTimersByTime(340);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
   });
 });
@@ -278,7 +332,12 @@ describe('收掉预览', () => {
     wireHover(kept, { id: 1, location: 'pikpak', has_thumb: true });
     wireHover(dropped, { id: 2, location: 'pikpak', has_thumb: true });
     enter(kept);
-    enter(dropped);
+    vi.advanceTimersByTime(340);
+    expect(kept.querySelector('img.ui-hvframes')).not.toBeNull();
+    // 直接给 dropped 挂一层预览以测试 releaseHoverPreviews 保留 except
+    const extra = document.createElement('img');
+    extra.className = 'ui-hvframes';
+    dropped.querySelector('[data-media-pic]')!.append(extra);
     releaseHoverPreviews(document, kept);
     expect(kept.querySelector('img.ui-hvframes')).not.toBeNull();
     expect(dropped.querySelector('img.ui-hvframes')).toBeNull();

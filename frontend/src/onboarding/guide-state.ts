@@ -1,4 +1,5 @@
 import { apiGet, apiSend } from '../api';
+import { awaitPendingBootstrap, consumeBootstrapTutorialProgress, queryClient, TUTORIAL_PROGRESS_KEY } from '../query';
 import type { GuideChapter } from './guide-catalog';
 
 export interface ChapterProgress { next: number; read: string[]; skipped: string[] }
@@ -16,11 +17,18 @@ export function guideResumePosition(progress: GuideProgress, chapter: GuideChapt
 export type GuideAction = { action: 'dismiss' | 'reopen' | 'complete' }
   | { action: 'position'; chapter: string; next: number }
   | { action: 'step'; chapter: string; step: string; next: number; skipped: boolean };
-export function readGuideProgress(): Promise<GuideProgress> {
-  return apiGet<GuideProgress>('/api/tutorial-progress');
+export async function readGuideProgress(): Promise<GuideProgress> {
+  await awaitPendingBootstrap();
+  const seeded = consumeBootstrapTutorialProgress();
+  if (seeded) return seeded;
+  const progress = await apiGet<GuideProgress>('/api/tutorial-progress');
+  queryClient.setQueryData(TUTORIAL_PROGRESS_KEY, progress);
+  return progress;
 }
-export function saveGuideProgress(campaign: string, action: GuideAction): Promise<GuideProgress> {
-  return apiSend<GuideProgress>('/api/tutorial-progress', { campaign, ...action });
+export async function saveGuideProgress(campaign: string, action: GuideAction): Promise<GuideProgress> {
+  const saved = await apiSend<GuideProgress>('/api/tutorial-progress', { campaign, ...action });
+  queryClient.setQueryData(TUTORIAL_PROGRESS_KEY, saved);
+  return saved;
 }
 export function recordGuideStep(progress: GuideProgress, chapter: string, step: string, next: number, skipped: boolean): GuideProgress {
   const current = progress.chapters[chapter] || { next: 0, read: [], skipped: [] };

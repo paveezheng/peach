@@ -1,9 +1,10 @@
 import type { ReactNode } from 'react';
 import { RiFolderLine, RiPlayFill, RiSearchLine } from '@remixicon/react';
-import macbook from '../../../../../resources/setup/macbook.png';
-import iphone from '../../../../../resources/setup/iphone.png';
 import { PeachSilhouette } from './peach-silhouette';
 import { t } from '../../../i18n';
+
+const MACBOOK_IMAGE = '/setup-assets/macbook.webp';
+const IPHONE_IMAGE = '/setup-assets/iphone.webp';
 
 type SceneStep = number | 'restore' | 'done';
 
@@ -31,8 +32,8 @@ export function SetupScene({ step }: { step: SceneStep }) {
       {step === 0 ? <PeachSilhouette variant="welcome" />
         : step === 3 || step === 'done' ? <img data-setup-original-mark="" src="/peach-logo.png" alt="" width={148} height={148} />
         : step === 2 ? <div data-setup-devices="">
-        <div data-setup-macbook=""><img src={macbook} alt="" /><div data-setup-device-screen=""><LibraryPreview /></div></div>
-        <div data-setup-iphone=""><img src={iphone} alt="" /><div data-setup-device-screen=""><LibraryPreview /></div></div>
+        <div data-setup-macbook=""><img src={MACBOOK_IMAGE} alt="" width={1200} height={790} decoding="async" /><div data-setup-device-screen=""><LibraryPreview /></div></div>
+        <div data-setup-iphone=""><img src={IPHONE_IMAGE} alt="" width={440} height={900} decoding="async" /><div data-setup-device-screen=""><LibraryPreview /></div></div>
       </div> : <div data-setup-library-scene="">
         <LibraryPreview />
         <div data-setup-scene-badge=""><RiFolderLine /><span>{t('shell:setupScene.libraryBadge')}</span></div>

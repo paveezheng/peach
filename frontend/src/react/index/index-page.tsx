@@ -163,6 +163,7 @@ export function IndexPage(props: IndexProps) {
     getNextPageParam: kind === 'tags' ? () => undefined : query.getNextPageParam,
     enabled: !(managing && kind === 'tags'),
     placeholderData: keepPreviousData,
+    ...(query.staleTime !== undefined ? { staleTime: query.staleTime } : {}),
   });
   const items = flatItems(result.data);
   const pending = result.isPending || result.isPlaceholderData;

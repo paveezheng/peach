@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import {
-  dropBars, facetsKey, fetchBars, fetchTopsPage, loadTops, topsKey, topsPageKey,
+  dropBars, facetsKey, fetchBars, fetchFacets, fetchTopsPage, loadTops, topsKey, topsPageKey,
 } from '../src/catalog-bars';
 import { queryClient } from '../src/query';
 
@@ -25,13 +25,13 @@ const answer = (tops: unknown) => (url: string) => (url.startsWith('/api/facets'
 beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(0) });
 afterEach(() => { queryClient.clear(); vi.useRealTimers(); vi.unstubAllGlobals() });
 
-it('两份各存在自己的键下：facets 按口径，tops 按请求方传的参数与口径', async () => {
+it('两份各存在自己的键下：facets 按口径，tops 只按请求方传的参数', async () => {
   serve(answer(FULL));
   await fetchBars('state=flagged', 'n=60&seed=s&state=flagged');
   expect(queryClient.getQueryData(facetsKey('state=flagged'))).toEqual(FACETS);
-  expect(queryClient.getQueryData(topsKey('n=60&seed=s&state=flagged', 'state=flagged'))).toEqual(FULL);
+  expect(queryClient.getQueryData(topsKey('n=60&seed=s&state=flagged'))).toEqual(FULL);
   expect(facetsKey('a').slice(0, 2)).toEqual(['facets', 'a']);
-  expect(topsKey('p', 'a').slice(0, 3)).toEqual(['tops', 'p', 'a']);
+  expect(topsKey('p').slice(0, 3)).toEqual(['tops', 'bar', 'p']);
 });
 
 it('状态页两排都空时退回全库口径再取一次，键仍按请求方传的那一份', async () => {
@@ -39,7 +39,7 @@ it('状态页两排都空时退回全库口径再取一次，键仍按请求方�
   const [, tops] = await fetchBars('state=flagged', 'n=60&seed=s&state=flagged');
   expect(net.urls()).toEqual(['/api/facets?state=flagged', '/api/tops?n=60&seed=s&state=flagged', '/api/tops?n=60&seed=s']);
   expect(tops).toEqual(FULL);
-  expect(queryClient.getQueryData(topsKey('n=60&seed=s&state=flagged', 'state=flagged'))).toEqual(FULL);
+  expect(queryClient.getQueryData(topsKey('n=60&seed=s&state=flagged'))).toEqual(FULL);
 });
 
 it('没有状态页参数、或者收窄后仍有人时不回退', async () => {
@@ -62,11 +62,17 @@ it('同一份口径跨长时间往返复用，主动刷新后重取', async () =
   expect(net.fetcher).toHaveBeenCalledTimes(4);
 });
 
-it('口径变了两份都重取：tops 的参数没变也跟着取', async () => {
+it('筛选口径变了只重取 facets，tops 参数未变时直接复用缓存不重复请求', async () => {
   const net = serve(answer(FULL));
   await fetchBars('', 'n=60&seed=s');
   await fetchBars('tag=a', 'n=60&seed=s');
-  expect(net.urls().slice(2)).toEqual(['/api/facets?tag=a', '/api/tops?n=60&seed=s']);
+  expect(net.urls()).toEqual(['/api/facets', '/api/tops?n=60&seed=s', '/api/facets?tag=a']);
+});
+
+it('fetchFacets 仅请求 /api/facets，不触发多余的 /api/tops', async () => {
+  const net = serve(answer(FULL));
+  expect(await fetchFacets('tag=a&loc=local')).toEqual(FACETS);
+  expect(net.urls()).toEqual(['/api/facets?tag=a&loc=local']);
 });
 
 it('同时要同一份只发一次请求', async () => {
@@ -108,7 +114,7 @@ it('两排同时翻到同一页只发一次请求，与第一页的键分开', a
   expect(studios).toBe(performers);
   expect(net.urls()).toEqual(['/api/tops?n=60&page=1']);
   expect(queryClient.getQueryData(topsPageKey('n=60&page=1'))).toEqual(FULL);
-  expect(topsPageKey('p')).not.toEqual(topsKey('p', ''));
+  expect(topsPageKey('p')).not.toEqual(topsKey('p'));
 });
 
 it('续页复用，dropBars 之后重取，状态页空页照样退回全库口径', async () => {

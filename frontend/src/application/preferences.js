@@ -35,21 +35,25 @@ import { applicationEffects } from './effects';
 import { syncPhotoWalls } from './entity.js';
 export const preferencesState = { sourceOnline: undefined, sourceProblems: undefined, sourceOffline: undefined, OFFLINE_HINT: undefined, OFFLINE_REASON: undefined, offlineReason: undefined, settingsStore: undefined, appSettings: undefined, saveSettings: undefined, catalogLoadWaiters: undefined, nextCatalogLoad: undefined, handOff: undefined, settingsEffects: undefined, syncGlassOptics: undefined, placeSidebarHead: undefined, sidebarChrome: null, SRCICON: undefined, srcBadge: undefined, CENSOR_KEY: undefined };
 
+export function applySourceStatus(d){
+  const roots=(d?.sources||[]).flatMap(s=>s.roots||[]).filter(r=>r.root_id);
+  preferencesState.sourceOnline=Object.fromEntries([...(d?.sources||[]).map(s=>[s.location,s.online]),...roots.map(r=>[r.root_id,r.online])]);
+  preferencesState.sourceProblems=Object.fromEntries([...(d?.sources||[]).map(s=>[s.location,s.message||'']),...roots.map(r=>[r.root_id,r.message||''])]);
+  document.body.classList.toggle('offline-source',Object.values(preferencesState.sourceOnline).includes(false));
+  dropOfflineFromDefaultLoc();
+  return preferencesState.sourceOnline;
+}
+
 export async function loadSourceStatus(throwOnError=false){
   const effects=applicationEffects;
   try{
     const d=await loadMediaSources(effects.signal);
     if(!effects.isActive)return preferencesState.sourceOnline;
-    const roots=(d.sources||[]).flatMap(s=>s.roots||[]).filter(r=>r.root_id);
-    preferencesState.sourceOnline=Object.fromEntries([...(d.sources||[]).map(s=>[s.location,s.online]),...roots.map(r=>[r.root_id,r.online])]);
-    preferencesState.sourceProblems=Object.fromEntries([...(d.sources||[]).map(s=>[s.location,s.message||'']),...roots.map(r=>[r.root_id,r.message||''])]);
+    return applySourceStatus(d);
   }catch(error){
     if(throwOnError)throw error;
     return preferencesState.sourceOnline;
   }
-  document.body.classList.toggle('offline-source',Object.values(preferencesState.sourceOnline).includes(false));
-  dropOfflineFromDefaultLoc();
-  return preferencesState.sourceOnline;
 }
 
 export function replaceCatalogAddress(){

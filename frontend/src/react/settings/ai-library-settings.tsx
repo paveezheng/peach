@@ -26,42 +26,13 @@ import { AIProviderPicker } from './ai-provider-picker';
 import { CUSTOM_TASKS_KEY, CUSTOM_TASKS_URL, customTaskCopy, useCustomTasks, type FixedTask } from './ai-custom-tasks';
 import { chatgptAuthorizationIssue } from './chatgpt-authorization';
 import { AI_CONNECTIONS_KEY, aiModelLabel, aiSearchModelsKey, preferredAIConnection, useAIModels, type AIEffort, type AITask, type ModelChoices } from './use-ai-models';
+import {
+  AI_CONNECTIONS_URL, aiConnectionLabel, type AIConnection, type AIConnections, type OAuthStatus, type TaskProfile,
+} from './ai-connections';
 
-export const AI_CONNECTIONS_URL = '/api/ai-library/connections';
-export { AI_CONNECTIONS_KEY } from './use-ai-models';
+export { AI_CONNECTIONS_KEY, AI_CONNECTIONS_URL, aiConnectionLabel, type AIConnection, type AIConnections, type TaskProfile } from './ai-connections';
 
-export interface AIConnection extends ModelChoices {
-  id: string;
-  label: string;
-  model: string;
-  configured: boolean;
-  host?: string;
-  base_url?: string;
-  default_base_url?: string;
-  key_url?: string;
-  status?: OAuthStatus;
-  transfer_only?: boolean;
-  manage?: boolean;
-  manage_nas?: boolean;
-  pairable?: boolean;
-  open_mode?: boolean;
-  share_with_lan?: boolean;
-  sharing_off?: boolean;
-  error?: string;
-  email?: string;
-  custom?: boolean;
-  protocol?: 'openai' | 'anthropic';
-  manual_model?: boolean;
-  suggested_models?: Record<AITask, string[]>;
-}
-export interface TaskProfile { provider: string; model: string; effort: AIEffort }
-export interface AIConnections {
-  providers: AIConnection[];
-  task_profiles?: Partial<Record<AITask, Partial<TaskProfile>>>;
-  settings_editable: boolean;
-}
 type ConnectionFormValue = Omit<AIConnection, keyof ModelChoices>;
-type OAuthStatus = 'disconnected' | 'pending' | 'connected' | 'permission_required' | 'error';
 
 const OAUTH_URL = '/api/ai-library/openai/oauth';
 const VERIFY_URL = AI_CONNECTIONS_URL + '/verify';
@@ -73,12 +44,6 @@ const BUILT_IN_PROVIDERS = [
 const OAUTH_TONES: Record<OAuthStatus, StatusTone> = {
   disconnected: 'neutral', pending: 'progress', connected: 'success', permission_required: 'warning', error: 'error',
 };
-
-export function aiConnectionLabel(row: Pick<AIConnection, 'id' | 'label'>) {
-  if (row.id === 'openai') return t('settings:aiLibrary.openaiKeyLabel');
-  if (row.id === 'openai-oauth') return t('settings:aiLibrary.openaiOAuthLabel');
-  return row.label;
-}
 
 export function AILibrarySettings({ active, receipt }: { active: boolean; receipt(message: string): void }) {
   const [adding, setAdding] = useState(false);

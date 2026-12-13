@@ -82,7 +82,7 @@ describe('各页骨架的显示门槛与绘制边界', () => {
           const url = new URL(route.request().url());
           const overlay = /^\/(assets|posts|works)\//.test(path);
           const pending = overlay ? ['/api/item', '/api/follow', '/api/jav/detail'].includes(url.pathname)
-            : !['/api/settings', '/api/entity/shapes'].includes(url.pathname);
+            : !['/api/bootstrap', '/api/settings', '/api/entity/shapes'].includes(url.pathname);
           if (route.request().method() === 'GET' && pending) await held;
           // 来源资料会让服务去问外站；骨架量完才放行，这一问由桩回答。
           if (url.pathname === '/api/jav/detail') {

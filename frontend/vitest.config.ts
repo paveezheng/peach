@@ -14,6 +14,7 @@ export default mergeConfig(base, defineConfig({
       allow: [
         fileURLToPath(new URL('./', import.meta.url)),
         fileURLToPath(new URL('../resources/assistant-demo-covers/', import.meta.url)),
+        fileURLToPath(new URL('../web/vendor/videojs/', import.meta.url)),
       ],
     },
   },

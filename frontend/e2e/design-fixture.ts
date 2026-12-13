@@ -524,7 +524,7 @@ export async function stubFollowManage(page: Page, { counts, extra = [] }: Follo
 export async function holdApi(page: Page): Promise<() => void> {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  await page.route((url) => url.pathname.startsWith('/api/') && url.pathname !== '/api/settings', async (route) => {
+  await page.route((url) => url.pathname.startsWith('/api/') && url.pathname !== '/api/settings' && url.pathname !== '/api/bootstrap', async (route) => {
     await gate;
     await route.fallback().catch(() => {});
   });

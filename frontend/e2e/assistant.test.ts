@@ -386,6 +386,7 @@ describe('AI 助手和模型设置', () => {
     let plans = 0;
     let queries = 0;
     const opened = await visit(browser, '/ai', DESKTOP, async page => {
+      await page.route('**/api/bootstrap', route => route.fulfill({ json: {} }));
       await page.route('**/api/libraries', route => route.fulfill({ json: { libraries: [{ id: 'fixture-library', name: 'Fixture library' }] } }));
       await page.route('**/api/ai-library/connections', route => route.fulfill({ json: { providers: [
         { id: 'openai', label: 'OpenAI', model: 'fixture-model', configured: true, efforts, default_efforts: defaultEfforts },

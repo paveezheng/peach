@@ -3,8 +3,8 @@
  *
  * 两个键，参数串都由壳按当前语境算好递进来，查询函数不读壳的变量：
  * - `['facets', 口径串, 代次]`：口径是 JAV、资料页或详情的范围、状态页与那一组筛选。
- * - `['tops', 参数串, 口径串, 代次]`：参数串是请求方传的那一份（条数、种子、JAV、状态页），回退到全库口径
- *   之后键也不变。键里另带口径串：两份是一对，口径一变两份一起重取，侧栏刷新计数时上面那两排也照样取一次。
+ * - `['tops', 'bar', 参数串, 代次]`：参数串是请求方传的那一份（条数、种子、JAV、状态页），回退到全库口径
+ *   之后键也不变。`/api/tops` 接口不吃侧栏筛选口径，键里不带 `scope`，切换筛选时直接复用缓存。
  * - `['tops', 参数串, 代次]`：续页（参数串带 `page`）。回包只由参数串决定，两排同时要同一页只发一次。
  *
  * 同一标签页内复用同一份口径，同时要同一份只发一次请求。写操作与主动换一批由壳调 `dropBars()`：
@@ -19,8 +19,8 @@ export const BARS_STALE_MS = Infinity;
 let revision = 0;
 
 export const facetsKey = (scope: string, generation = revision) => ['facets', scope, generation] as const;
-export const topsKey = (params: string, scope: string, generation = revision) =>
-  ['tops', params, scope, generation] as const;
+export const topsKey = (params: string, generation = revision) =>
+  ['tops', 'bar', params, generation] as const;
 export const topsPageKey = (params: string, generation = revision) => ['tops', params, generation] as const;
 
 export interface TopsData { performers: unknown[]; studios: unknown[]; [field: string]: unknown }
@@ -39,16 +39,21 @@ export async function loadTops(params: string | URLSearchParams): Promise<TopsDa
   return await api(`/api/tops?${wide}`) as TopsData;
 }
 
+/** 仅刷新侧栏/标签计数（`/api/facets`），不触发顶部榜单 `/api/tops`。 */
+export function fetchFacets(scope: string): Promise<FacetsData> {
+  return queryClient.fetchQuery({
+    queryKey: facetsKey(scope),
+    queryFn: () => api(`/api/facets${scope ? `?${scope}` : ''}`) as Promise<FacetsData>,
+    staleTime: BARS_STALE_MS,
+  });
+}
+
 /** 两份一起取，各自命中各自的缓存；壳等两份都到了再一次画完。 */
 export function fetchBars(scope: string, topsParams: string): Promise<[FacetsData, TopsData]> {
   return Promise.all([
+    fetchFacets(scope),
     queryClient.fetchQuery({
-      queryKey: facetsKey(scope),
-      queryFn: () => api(`/api/facets${scope ? `?${scope}` : ''}`) as Promise<FacetsData>,
-      staleTime: BARS_STALE_MS,
-    }),
-    queryClient.fetchQuery({
-      queryKey: topsKey(topsParams, scope),
+      queryKey: topsKey(topsParams),
       queryFn: () => loadTops(topsParams),
       staleTime: BARS_STALE_MS,
     }),

@@ -164,7 +164,7 @@ export const setTaskSpeed = (id: number, speed: ProcessingSpeed) =>
 
 /** 首屏：取完数才画。中止时 `fetchQuery` 把 `AbortError` 抛回给挂载方，它据此放弃这一次。 */
 export async function prefetchTasks(signal: AbortSignal): Promise<void> {
-  await queryClient.fetchQuery({ queryKey: TASKS_KEY, queryFn: () => fetchTasks(signal) });
+  await queryClient.fetchQuery({ queryKey: TASKS_KEY, queryFn: () => fetchTasks(signal), staleTime: 0 });
 }
 
 export async function prefetchActivity(signal: AbortSignal): Promise<void> {

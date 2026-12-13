@@ -34,6 +34,7 @@ describe('首页加载结构',()=>{
     page.on('console',message=>{if(message.type()==='error')problems.push(message.text())});
     page.setDefaultTimeout(8000);
     const scopes:string[]=[];
+    await page.route('**/api/bootstrap',route=>route.fulfill({json:{}}));
     await page.route('**/api/sources',route=>route.fulfill({json:{ok:true,sources:[{location:'local',online:true},{location:'115',online:false}]}}));
     await page.route(/\/api\/facets\?/,async route=>{
      scopes.push(new URL(route.request().url()).searchParams.get('loc')||'');

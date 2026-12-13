@@ -21,7 +21,7 @@ import { MenuChevron } from '../components/menu-chevron';
 import { MenuDialog } from '../components/menu-dialog';
 import { TableDateBound } from '../components/table-date-bound';
 import { outsideTableDateBound } from '../components/table-column-range';
-import type { AIConnection, TaskProfile } from '../settings/ai-library-settings';
+import type { AIConnection, TaskProfile } from '../settings/ai-connections';
 import { modelIsVisible, readAIModelVisibility, useAIModelVisibility, visibleAIModels } from '../settings/ai-model-visibility';
 import { aiMethodLabel, aiProviderId, groupAIProviders } from '../settings/ai-provider-picker';
 import { Help } from '../settings/section';

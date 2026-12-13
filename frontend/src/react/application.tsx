@@ -15,6 +15,7 @@ import type { ShellActions } from './router/shell-actions';
 import { ResultUpdates } from './result-updates';
 import { NotificationCenter } from './notification-center';
 import { InterfaceLocale } from './interface-locale';
+import { useDeferredBootReady } from './use-deferred-boot';
 
 interface ApplicationResources { effects: ApplicationEffects; owners: number }
 let resources: ApplicationResources | null = null;
@@ -59,11 +60,12 @@ export function Application() {
       queueMicrotask(() => finalizeResources(current));
     };
   }, []);
+  const deferredReady = useDeferredBootReady(Boolean(actions));
   const notificationHost = document.getElementById('notificationCenter');
   return <RouterRoot actions={actions} processing background={actions ? <>
-    <ResultUpdates openItem={actions.openItem} navigate={actions.navigate} />
+    <ResultUpdates openItem={actions.openItem} navigate={actions.navigate} deferPolling={!deferredReady} />
     {notificationHost instanceof HTMLButtonElement
-      ? createPortal(<NotificationCenter actions={actions} trigger={notificationHost} />, notificationHost) : null}
+      ? createPortal(<NotificationCenter actions={actions} trigger={notificationHost} deferPolling={!deferredReady} />, notificationHost) : null}
   </> : null} />;
 }
 const roots = new WeakMap<Element, Root>();
