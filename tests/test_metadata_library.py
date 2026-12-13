@@ -5123,3 +5123,487 @@ class ProcessingLockTests(unittest.TestCase):
         self.assertIsInstance(background[0], ProcessingBusy)
         self.assertIsInstance(user[0], dict)
         self.assertNotEqual(user[0].get('outcome'), 'interrupted')
+
+
+class LocalLandscapeCoverTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    @staticmethod
+    def _jpeg_bytes(size, color='teal'):
+        buf = io.BytesIO()
+        Image.new('RGB', size, color).save(buf, format='JPEG')
+        return buf.getvalue()
+
+    def _save_image(self, path, size, color='teal'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new('RGB', size, color).save(path, format='JPEG')
+        return path
+
+    def test_nfo_reads_local_fanart_and_prefers_local_paths_over_remote_urls(self):
+        folder = self.root / 'work'
+        folder.mkdir()
+        video = folder / 'ABW-101.mp4'
+        video.touch()
+        self._save_image(folder / 'custom-fanart.jpg', (800, 538), 'navy')
+        self._save_image(folder / 'custom-poster.jpg', (378, 538), 'crimson')
+        self._save_image(self.root / 'outside.jpg', (800, 538), 'gray')
+
+        nfo = folder / 'ABW-101.nfo'
+        nfo.write_text(
+            '<movie><id>ABW-101</id><art><poster>custom-poster.jpg</poster>'
+            '<fanart>custom-fanart.jpg</fanart></art></movie>',
+            encoding='utf-8',
+        )
+        payload, _ = read_nfo(nfo)
+        self.assertEqual(payload['local_art'], 'custom-poster.jpg')
+        self.assertEqual(payload['local_fanart'], 'custom-fanart.jpg')
+        self.assertEqual(local_art(video, payload), folder / 'custom-poster.jpg')
+        self.assertEqual(local_art(video, payload, key='local_fanart'), folder / 'custom-fanart.jpg')
+
+        nfo.write_text(
+            '<movie><id>ABW-101</id><thumb aspect="poster">custom-poster.jpg</thumb>'
+            '<fanart><thumb>https://example.com/remote.jpg</thumb>'
+            '<thumb>custom-fanart.jpg</thumb></fanart></movie>',
+            encoding='utf-8',
+        )
+        payload, _ = read_nfo(nfo)
+        self.assertEqual(payload['local_fanart'], 'custom-fanart.jpg')
+
+        nfo.write_text(
+            '<movie><id>ABW-101</id><thumb aspect="landscape">custom-fanart.jpg</thumb>'
+            '<thumb aspect="poster">custom-poster.jpg</thumb></movie>',
+            encoding='utf-8',
+        )
+        payload, _ = read_nfo(nfo)
+        self.assertEqual(payload['local_art'], 'custom-poster.jpg')
+        self.assertEqual(payload['local_fanart'], 'custom-fanart.jpg')
+
+        self.assertIsNone(local_art(video, {'local_fanart': '../outside.jpg'}, key='local_fanart'))
+        self.assertIsNone(local_art(video, {'local_fanart': 'https://example.com/a.jpg'}, key='local_fanart'))
+
+    def test_sidecar_index_discovers_fanart_with_multi_video_isolation_and_numbered_exclusion(self):
+        from peach.library_nfo import SidecarIndex, directory_files, fanarts
+
+        single = self.root / 'single'
+        single.mkdir()
+        video = single / 'ABW-101.mp4'
+        for name in ('ABW-101.mp4', 'ABW-101-fanart.jpg', 'landscape.jpg', 'thumb.jpg', 'poster.jpg'):
+            (single / name).touch()
+        self.assertEqual(sidecars(video)[1], [single / 'poster.jpg'])
+        self.assertEqual(fanarts(video), [single / 'ABW-101-fanart.jpg', single / 'landscape.jpg', single / 'thumb.jpg'])
+
+        multipart = self.root / 'multipart'
+        multipart.mkdir()
+        for name in ('ABW-102-CD1.mp4', 'ABW-102-CD2.mp4', 'ABW-102-fanart.jpg', 'fanart.jpg', 'poster.jpg'):
+            (multipart / name).touch()
+        mp_index = SidecarIndex(directory_files(multipart))
+        for part in ('ABW-102-CD1.mp4', 'ABW-102-CD2.mp4'):
+            self.assertEqual(mp_index.for_video(multipart / part)[1], [multipart / 'poster.jpg'])
+            self.assertEqual(mp_index.fanarts_for_video(multipart / part),
+                             [multipart / 'ABW-102-fanart.jpg', multipart / 'fanart.jpg'])
+
+        mixed = self.root / 'mixed'
+        mixed.mkdir()
+        for name in ('ABC-123.mp4', 'ABC-124.mp4', 'ABC-123-fanart.jpg', 'fanart.jpg', 'landscape.jpg',
+                     'thumb.jpg', 'poster.jpg'):
+            (mixed / name).touch()
+        mixed_index = SidecarIndex(directory_files(mixed))
+        self.assertEqual(mixed_index.fanarts_for_video(mixed / 'ABC-123.mp4'), [mixed / 'ABC-123-fanart.jpg'])
+        self.assertEqual(mixed_index.fanarts_for_video(mixed / 'ABC-124.mp4'), [])
+        self.assertEqual(mixed_index.for_video(mixed / 'ABC-124.mp4')[1], [])
+
+        gallery = self.root / 'gallery'
+        gallery.mkdir()
+        for name in ('TG@BOT- (1).mp4', 'TG@BOT- (1).jpg', 'TG@BOT- (2).jpg', 'TG@BOT- (3).jpg'):
+            (gallery / name).touch()
+        self.assertEqual(sidecars(gallery / 'TG@BOT- (1).mp4')[1], [])
+        self.assertEqual(fanarts(gallery / 'TG@BOT- (1).mp4'), [])
+
+    def test_jav_local_import_installs_horizontal_primary_and_vertical_front_and_serves_both(self):
+        import asyncio
+        import httpx
+        from fastapi import FastAPI
+        from peach import jav_poster_crop, routes_auth, routes_media
+        from peach.library_processing import _queue_local_poster, _read_local_posters, cover_settled
+        from peach.web_contract import WebContract
+
+        media = self.root / 'abw101'
+        media.mkdir()
+        video = media / 'ABW-101.mp4'
+        video.write_bytes(b'video')
+        self._save_image(media / 'fanart.jpg', (800, 538), 'navy')
+        self._save_image(media / 'poster.jpg', (378, 538), 'crimson')
+
+        covers = self.root / 'covers'
+        jobs = []
+        _queue_local_poster(
+            video, 'ABW-101', covers,
+            enqueue=lambda source, key, target: jobs.append((dict(id=1, name=video.name), source, key, target)),
+        )
+        self.assertEqual(len(jobs), 1)
+        state = dict(speed_mode='standard', covers=0)
+        failed = _read_local_posters(jobs, state, update=lambda **_: None,
+                                     issue=lambda *_a, **_kw: self.fail('本地配图应可读取'))
+        self.assertEqual((failed, state['covers']), (set(), 1))
+
+        target = covers / 'ABW-101.jpg'
+        front = jav_poster_crop.front_path(target)
+        self.assertTrue(target.is_file())
+        self.assertTrue(front.is_file())
+        with Image.open(target) as primary_img, Image.open(front) as front_img:
+            self.assertEqual(primary_img.size, (800, 538))
+            self.assertEqual(front_img.size, (378, 538))
+        sidecar = jav_poster_crop.read_sidecar(target)
+        self.assertEqual(jav_poster_crop.front_size(sidecar), (378, 538))
+        self.assertTrue(cover_settled(target))
+
+        db = fresh_ledger(self.root)
+        contract = WebContract(db, candidate_root=self.root / 'generated', cover_root=covers)
+        frame = contract.cover_frame('ABW-101')
+        self.assertIsNotNone(frame)
+        self.assertTrue(frame.get('front'))
+
+        app = FastAPI()
+        app.include_router(routes_media.router)
+        app.state.web_contract = contract
+        app.dependency_overrides[routes_auth.require_auth] = lambda: {}
+
+        async def fetch_both():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
+                return await client.get('/cover?code=ABW-101'), await client.get('/cover?code=ABW-101&front=1')
+
+        primary_resp, front_resp = asyncio.run(fetch_both())
+        self.assertEqual(primary_resp.status_code, 200)
+        self.assertEqual(front_resp.status_code, 200)
+        with Image.open(io.BytesIO(primary_resp.content)) as p_img, \
+                Image.open(io.BytesIO(front_resp.content)) as f_img:
+            self.assertEqual(p_img.size, (800, 538))
+            self.assertEqual(f_img.size, (378, 538))
+
+    def test_jav_local_import_classifies_misnamed_bare_stem_and_nfo_artwork_by_dimensions(self):
+        from peach import jav_poster_crop
+        from peach.library_processing import _queue_local_poster, _read_local_posters
+
+        covers = self.root / 'covers'
+
+        # 1. Misnamed files: fanart.jpg is vertical, poster.jpg is horizontal.
+        misnamed = self.root / 'misnamed'
+        misnamed.mkdir()
+        v1 = misnamed / 'ABW-201.mp4'
+        v1.write_bytes(b'video')
+        self._save_image(misnamed / 'fanart.jpg', (600, 900), 'crimson')
+        self._save_image(misnamed / 'poster.jpg', (800, 538), 'navy')
+
+        # 2. Bare stem horizontal + -poster vertical without any -fanart file.
+        bare = self.root / 'bare'
+        bare.mkdir()
+        v2 = bare / 'ABW-202.mp4'
+        v2.write_bytes(b'video')
+        self._save_image(bare / 'ABW-202-poster.jpg', (378, 538), 'crimson')
+        self._save_image(bare / 'ABW-202.jpg', (800, 538), 'navy')
+
+        # 3. NFO local_fanart + local_art custom filenames.
+        nfo_dir = self.root / 'nfo_dir'
+        nfo_dir.mkdir()
+        v3 = nfo_dir / 'ABW-203.mp4'
+        v3.write_bytes(b'video')
+        self._save_image(nfo_dir / 'wide_art.jpg', (800, 538), 'navy')
+        self._save_image(nfo_dir / 'tall_art.jpg', (400, 600), 'crimson')
+        nfo_payload = {'local_fanart': 'wide_art.jpg', 'local_art': 'tall_art.jpg'}
+
+        jobs = []
+        for idx, (vid, code, payload) in enumerate((
+            (v1, 'ABW-201', None),
+            (v2, 'ABW-202', None),
+            (v3, 'ABW-203', nfo_payload),
+        ), 1):
+            _queue_local_poster(
+                vid, code, covers, payload=payload,
+                enqueue=lambda source, key, target, i=idx, v=vid: jobs.append((dict(id=i, name=v.name), source, key, target)),
+            )
+        state = dict(speed_mode='standard', covers=0)
+        failed = _read_local_posters(jobs, state, update=lambda **_: None,
+                                     issue=lambda *_a, **_kw: self.fail('本地配图应可读取'))
+        self.assertEqual((failed, state['covers']), (set(), 3))
+
+        for code, expected_front in (('ABW-201', (600, 900)), ('ABW-202', (378, 538)), ('ABW-203', (400, 600))):
+            target = covers / f'{code}.jpg'
+            front = jav_poster_crop.front_path(target)
+            with Image.open(target) as p_img, Image.open(front) as f_img:
+                self.assertEqual(p_img.size, (800, 538))
+                self.assertEqual(f_img.size, expected_front)
+
+    def test_jav_local_import_horizontal_only_vertical_only_and_local_vertical_self_heal(self):
+        from peach import jav_poster_crop
+        from peach.library_processing import _queue_local_poster, _read_local_posters, cover_settled
+
+        covers = self.root / 'covers'
+
+        # Horizontal only -> primary installed, no front.
+        h_only = self.root / 'h_only'
+        h_only.mkdir()
+        vh = h_only / 'ABW-301.mp4'
+        vh.write_bytes(b'video')
+        self._save_image(h_only / 'fanart.jpg', (800, 538), 'navy')
+
+        # Vertical only (<700px) -> immediate fallback in primary, unsettled.
+        v_small = self.root / 'v_small'
+        v_small.mkdir()
+        vs = v_small / 'ABW-302.mp4'
+        vs.write_bytes(b'video')
+        self._save_image(v_small / 'poster.jpg', (400, 600), 'crimson')
+
+        # Vertical only (>=700px) -> immediate fallback in primary, unsettled.
+        v_tall = self.root / 'v_tall'
+        v_tall.mkdir()
+        vt = v_tall / 'ABW-303.mp4'
+        vt.write_bytes(b'video')
+        self._save_image(v_tall / 'poster.jpg', (600, 900), 'crimson')
+
+        jobs = []
+        for idx, (vid, code) in enumerate(((vh, 'ABW-301'), (vs, 'ABW-302'), (vt, 'ABW-303')), 1):
+            _queue_local_poster(
+                vid, code, covers,
+                enqueue=lambda source, key, target, i=idx, v=vid: jobs.append((dict(id=i, name=v.name), source, key, target)),
+            )
+        state = dict(speed_mode='standard', covers=0)
+        self.assertEqual(_read_local_posters(jobs, state, update=lambda **_: None,
+                                             issue=lambda *_a, **_kw: self.fail('应成功读取')), set())
+        self.assertEqual(state['covers'], 3)
+
+        self.assertTrue(cover_settled(covers / 'ABW-301.jpg'))
+        self.assertFalse(jav_poster_crop.front_path(covers / 'ABW-301.jpg').exists())
+        self.assertFalse(cover_settled(covers / 'ABW-302.jpg'))
+        self.assertFalse(jav_poster_crop.front_path(covers / 'ABW-302.jpg').exists())
+        self.assertFalse(cover_settled(covers / 'ABW-303.jpg'))
+        self.assertFalse(jav_poster_crop.front_path(covers / 'ABW-303.jpg').exists())
+
+        # Adding fanart.jpg later allows local self-heal of ABW-303 without touching online sources.
+        self._save_image(v_tall / 'fanart.jpg', (800, 538), 'navy')
+        heal_jobs = []
+        _queue_local_poster(
+            vt, 'ABW-303', covers,
+            enqueue=lambda source, key, target: heal_jobs.append((dict(id=3, name=vt.name), source, key, target)),
+        )
+        self.assertEqual(len(heal_jobs), 1)
+        self.assertEqual(_read_local_posters(heal_jobs, state, update=lambda **_: None,
+                                             issue=lambda *_a, **_kw: self.fail('应成功自愈')), set())
+        with Image.open(covers / 'ABW-303.jpg') as p_img, \
+                Image.open(jav_poster_crop.front_path(covers / 'ABW-303.jpg')) as f_img:
+            self.assertEqual(p_img.size, (800, 538))
+            self.assertEqual(f_img.size, (600, 900))
+        self.assertTrue(cover_settled(covers / 'ABW-303.jpg'))
+
+    def test_non_jav_movie_keeps_vertical_poster_and_is_settled(self):
+        from peach.library_processing import _queue_local_poster, _read_local_posters, cover_settled
+
+        movie_dir = self.root / 'movie'
+        movie_dir.mkdir()
+        video = movie_dir / 'MyMovie.mp4'
+        video.write_bytes(b'video')
+        self._save_image(movie_dir / 'poster.jpg', (600, 900), 'crimson')
+        self._save_image(movie_dir / 'fanart.jpg', (1280, 720), 'navy')
+
+        generated = self.root / 'generated' / 'posters'
+        jobs = []
+        _queue_local_poster(
+            video, '1_4', generated,
+            enqueue=lambda source, key, target: jobs.append((dict(id=1, name=video.name), source, key, target)),
+            generated=True,
+        )
+        self.assertEqual(len(jobs), 1)
+        state = dict(speed_mode='standard', covers=0)
+        self.assertEqual(_read_local_posters(jobs, state, update=lambda **_: None,
+                                             issue=lambda *_a, **_kw: self.fail('应成功读取'),
+                                             generated_root=generated), set())
+        with Image.open(generated / '1_4.jpg') as img:
+            self.assertEqual(img.size, (600, 900))
+        self.assertTrue(cover_settled(generated / '1_4.jpg'))
+
+        named = self._save_image(self.root / 'covers' / 'MyMovie.jpg', (600, 900), 'crimson')
+        self.assertTrue(cover_settled(named))
+
+    def test_cover_settled_protects_fc2_user_cover_manual_crop_and_completed_review(self):
+        from peach import cover_review, jav_poster_crop
+        from peach.cover_artwork import USER_COVER_SOURCE, install_cover
+        from peach.library_processing import LibraryMetadataProvider, cover_settled
+
+        covers = self.root / 'covers'
+        covers.mkdir()
+
+        # FC2 vertical seller cover >= MIN_WIDTH is settled.
+        fc2 = self._save_image(covers / 'FC2-PPV-123456.jpg', (600, 900), 'teal')
+        self.assertTrue(cover_settled(fc2))
+
+        # User-uploaded vertical cover for standard JAV is settled and never overwritten.
+        user_cover = covers / 'ABW-401.jpg'
+        install_cover(user_cover, 'ABW-401', self._jpeg_bytes((600, 900), 'teal'), (600, 900),
+                      evidence={'source': USER_COVER_SOURCE, 'width': 600, 'height': 900})
+        self.assertTrue(cover_settled(user_cover))
+
+        # Manual crop box on local vertical cover is settled.
+        manual_cover = self._save_image(covers / 'ABW-402.jpg', (600, 900), 'teal')
+        jav_poster_crop.write_sidecar(
+            manual_cover, jav_poster_crop.manual_record(600, 900, {'x0': 10, 'y0': 10, 'x1': 590, 'y1': 890}),
+        )
+        self.assertTrue(cover_settled(manual_cover))
+
+        provider = LibraryMetadataProvider.__new__(LibraryMetadataProvider)
+        provider.transport = Mock()
+        provider._official_candidates = Mock(return_value=())
+        with patch('peach.jav_cover_fetch.best_cover') as best:
+            self.assertFalse(provider.cover('FC2-PPV-123456', covers))
+            self.assertFalse(provider.cover('ABW-401', covers))
+            self.assertFalse(provider.cover('ABW-402', covers))
+        best.assert_not_called()
+
+        # Completed cover_review for the same local vertical image settles deterministically.
+        reviewed = self._save_image(covers / 'ABW-403.jpg', (600, 900), 'teal')
+        self.assertFalse(cover_settled(reviewed))
+        with cover_review._locked(reviewed) as locked:
+            doc, save = locked
+            doc['complete'] = True
+            save()
+        self.assertTrue(cover_settled(reviewed))
+
+    def test_online_horizontal_sleeve_upgrades_local_vertical_fallback_and_preserves_front(self):
+        from peach import jav_poster_crop
+        from peach.jav_cover_fetch import Candidate
+        from peach.library_processing import (
+            CoverKept, LibraryMetadataProvider, _MissCache, _RemoteSession, cover_settled,
+        )
+
+        covers = self.root / 'covers'
+        covers.mkdir()
+
+        def make_provider():
+            provider = LibraryMetadataProvider.__new__(LibraryMetadataProvider)
+            provider.transport = Mock()
+            provider._official_candidates = Mock(return_value=())
+            provider.community = Mock(side_effect=NotFound('errors.libraryProcessing.communitySaidNo'))
+            provider.community_problems = Mock(return_value=[])
+            return provider
+
+        # 1. Local vertical 600x900 (540,000 px) upgraded by online horizontal 800x538 (430,400 px).
+        target = self._save_image(covers / 'ABW-501.jpg', (600, 900), 'crimson')
+        self.assertFalse(cover_settled(target))
+        sleeve_bytes = self._jpeg_bytes((800, 538), 'navy')
+        official = (Candidate('pics.dmm.co.jp', 'https://pics.dmm.co.jp/mono/movie/adult/118abw501/118abw501pl.jpg'),
+                    (800, 538), sleeve_bytes)
+        provider = make_provider()
+        with patch('peach.jav_cover_fetch.best_cover', return_value=official), \
+                patch('peach.jav_cover_fetch.dmm_portrait', return_value=None):
+            self.assertTrue(provider.cover('ABW-501', covers))
+        with Image.open(target) as p_img, Image.open(jav_poster_crop.front_path(target)) as f_img:
+            self.assertEqual(p_img.size, (800, 538))
+            self.assertEqual(f_img.size, (600, 900))
+        self.assertEqual(jav_poster_crop.front_size(jav_poster_crop.read_sidecar(target)), (600, 900))
+        self.assertTrue(cover_settled(target))
+        with patch('peach.jav_cover_fetch.best_cover') as best:
+            self.assertFalse(provider.cover('ABW-501', covers))
+        best.assert_not_called()
+
+        # 2. Local vertical 200x300 (too blurry compared to 800x538) is upgraded without installing blurry front.
+        tiny = self._save_image(covers / 'ABW-502.jpg', (200, 300), 'crimson')
+        provider = make_provider()
+        with patch('peach.jav_cover_fetch.best_cover', return_value=official), \
+                patch('peach.jav_cover_fetch.dmm_portrait', return_value=None):
+            self.assertTrue(provider.cover('ABW-502', covers))
+        with Image.open(tiny) as p_img:
+            self.assertEqual(p_img.size, (800, 538))
+        self.assertFalse(jav_poster_crop.front_path(tiny).exists())
+
+        # 3. Online small horizontal (400x270 < MIN_WIDTH) does NOT downgrade local 600x900 vertical fallback.
+        kept = self._save_image(covers / 'ABW-503.jpg', (600, 900), 'crimson')
+        before = kept.read_bytes()
+        small_h = (Candidate('pics.dmm.co.jp', 'https://pics.dmm.co.jp/small.jpg'),
+                   (400, 270), self._jpeg_bytes((400, 270), 'gray'))
+        provider = make_provider()
+        with patch('peach.jav_cover_fetch.best_cover', return_value=small_h), \
+                self.assertRaises(CoverKept):
+            provider.cover('ABW-503', covers)
+        self.assertEqual(kept.read_bytes(), before)
+
+        # 4. Online NotFound on local vertical fallback records miss via CoverKept and does not loop.
+        missed = self._save_image(covers / 'ABW-504.jpg', (600, 900), 'crimson')
+        provider = make_provider()
+        with patch('peach.jav_cover_fetch.best_cover', side_effect=NotFound('errors.javCoverFetch.officialNoImage')), \
+                self.assertRaises(CoverKept):
+            provider.cover('ABW-504', covers)
+
+        config = PeachConfig(self.root, self.root / 'config.toml', present=True, locations={})
+        misses = _MissCache(self.root / 'state' / 'misses.json')
+        stub = Mock()
+        stub.cover.side_effect = CoverKept('errors.libraryProcessing.coverNotImproved', {'width': 600, 'height': 900})
+        stub.cover_problems = []
+        session = _RemoteSession(config, lambda: stub, misses, retrying=False)
+        row = dict(id=1, name='ABW-504.mp4', path='ABW-504.mp4', code='ABW-504', studio='', creator='',
+                   release_date='', performers='', region='')
+        issues = []
+        self.assertEqual(session._cover(row, 'ABW-504', covers, update=lambda **_: None,
+                                        issue=lambda *a, **kw: issues.append((a, kw))), 0)
+        self.assertEqual(stub.cover.call_count, 1)
+        self.assertEqual(issues, [])
+        self.assertFalse(session.asks(row, 'ABW-504', [], covers, fetch_cover=True))
+        self.assertEqual(session._cover(row, 'ABW-504', covers, update=lambda **_: None,
+                                        issue=lambda *a, **kw: issues.append((a, kw))), 0)
+        self.assertEqual(stub.cover.call_count, 1)
+        self.assertEqual(missed.read_bytes()[:2], b'\xff\xd8')
+
+        # 5. Taller DMM independent portrait (800x1200) wins over preserved local vertical (600x900).
+        from peach.jav_poster_crop import POSTER, PortraitMatch
+        dmm_target = self._save_image(covers / 'ABW-505.jpg', (600, 900), 'crimson')
+        dmm_portrait_bytes = self._jpeg_bytes((800, 1200), 'purple')
+        provider = make_provider()
+        with patch('peach.jav_cover_fetch.best_cover', return_value=official), \
+                patch('peach.jav_cover_fetch.dmm_portrait', return_value=dmm_portrait_bytes), \
+                patch('peach.jav_poster_crop.portrait_match', return_value=PortraitMatch(POSTER, 0.1, 0, 100)):
+            self.assertTrue(provider.cover('ABW-505', covers))
+        with Image.open(dmm_target) as p_img, Image.open(jav_poster_crop.front_path(dmm_target)) as f_img:
+            self.assertEqual(p_img.size, (800, 538))
+            self.assertEqual(f_img.size, (800, 1200))
+
+    def test_directory_index_and_local_metadata_cache_round_trip_landscape_and_poster_candidates(self):
+        from peach import jav_poster_crop
+        from peach.library_processing import (
+            _DirectoryIndex, _deserialize_poster_source, _read_local_metadata, _read_local_posters,
+            _serialize_poster_source,
+        )
+
+        media = self.root / 'media'
+        media.mkdir()
+        video = media / 'ABW-601.mp4'
+        video.write_bytes(b'video')
+        (media / 'ABW-601.nfo').write_text(
+            '<movie><id>ABW-601</id><title>测试作品</title><art><poster>p.jpg</poster>'
+            '<fanart>f.jpg</fanart></art></movie>',
+            encoding='utf-8',
+        )
+        self._save_image(media / 'f.jpg', (800, 538), 'navy')
+        self._save_image(media / 'p.jpg', (378, 538), 'crimson')
+
+        db = fresh_ledger(self.root)
+        config = PeachConfig(self.root, self.root / 'config.toml', present=True, locations={'local': (str(media),)})
+        covers = self.root / 'covers'
+        listing = _DirectoryIndex()
+        row = dict(id=1, name=video.name, path=str(video), code='ABW-601')
+        poster_jobs = []
+        state = dict(identified=0, covers=0, speed_mode='standard')
+        with patch('peach.library_processing.translate_ledger_path', side_effect=Path):
+            result = _read_local_metadata(config, db, row, covers, listing, state, lambda **_: None,
+                                          lambda *_a, **_kw: self.fail('不应产生问题'), poster_jobs)
+            self.assertIsNotNone(result)
+            self.assertEqual(len(poster_jobs), 1)
+            source = poster_jobs[0][1]
+            self.assertIsInstance(source, dict)
+            restored = _deserialize_poster_source(_serialize_poster_source(source))
+            self.assertEqual(restored, source)
+        self.assertEqual(_read_local_posters(poster_jobs, state, update=lambda **_: None,
+                                             issue=lambda *_a, **_kw: self.fail('应成功安装')), set())
+        with Image.open(covers / 'ABW-601.jpg') as p_img, \
+                Image.open(jav_poster_crop.front_path(covers / 'ABW-601.jpg')) as f_img:
+            self.assertEqual(p_img.size, (800, 538))
+            self.assertEqual(f_img.size, (378, 538))

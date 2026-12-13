@@ -9,7 +9,7 @@ from .scan import VIDEO
 from .user_messages import UserValueError
 
 
-NFO_PARSER_VERSION = 1
+NFO_PARSER_VERSION = 2
 
 
 def directory_files(directory: Path) -> dict[str, Path]:
@@ -56,21 +56,36 @@ class SidecarIndex:
         self.shared = {}
         self.video_codes = None
 
-    def _shared_movie(self, code):
+    def _single_release(self, code):
         if self.single:
-            return self.files.get('movie.nfo')
-        if not code or 'movie.nfo' not in self.files:
-            return None
+            return True
+        if not code:
+            return False
         if self.video_codes is None:
             self.video_codes = [release_code_from_filename(path.name) for path in self.videos]
         if code not in self.shared:
             self.shared[code] = all(same_release_code(code, value) for value in self.video_codes)
-        return self.files.get('movie.nfo') if self.shared[code] else None
+        return self.shared[code]
+
+    def _shared_movie(self, code):
+        return self.files.get('movie.nfo') if 'movie.nfo' in self.files and self._single_release(code) else None
+
+    def _match_images(self, names: list[str]) -> list[Path]:
+        seen = set()
+        found = []
+        for name in names:
+            base = name.casefold()
+            for extension in POSTER_EXTENSIONS:
+                key = base + extension
+                if key in self.files and key not in seen:
+                    seen.add(key)
+                    found.append(self.files[key])
+        return found
 
     def for_video(self, video: Path):
+        code = release_code_from_filename(video.name)
         nfo = self.files.get((video.stem + '.nfo').casefold())
         if nfo is None and self.nfos:
-            code = release_code_from_filename(video.name)
             matching = [path for path, value in self.nfos if code and same_release_code(code, value)]
             if len(matching) == 1:
                 nfo = matching[0]
@@ -81,17 +96,31 @@ class SidecarIndex:
         numbered = bool(match and self.numbered.get(match.group(1, 3), set()) - {match.group(2)})
         if not numbered:
             names.append(video.stem)
-        if self.single:
+        if self._single_release(code):
             names.extend(['poster', 'folder', 'cover'])
-        posters = [self.files[name.casefold() + extension] for name in names
-                   for extension in POSTER_EXTENSIONS if name.casefold() + extension in self.files]
+        posters = self._match_images(names)
         return nfo, posters
+
+    def fanarts_for_video(self, video: Path) -> list[Path]:
+        code = release_code_from_filename(video.name)
+        names = [video.stem + '-fanart', video.stem + '-landscape', video.stem + '-thumb']
+        if self._single_release(code):
+            if code and code.casefold() != video.stem.casefold():
+                names.extend([code + '-fanart', code + '-landscape', code + '-thumb'])
+            names.extend(['fanart', 'landscape', 'thumb'])
+        return self._match_images(names)
 
 
 def sidecars(video: Path, files: dict[str, Path] | None = None):
     """`video` 旁边的 NFO 与海报候选；`files` 是调用方已列好的同目录索引，省掉再列一遍。"""
     files = directory_files(video.parent) if files is None else files
     return SidecarIndex(files).for_video(video)
+
+
+def fanarts(video: Path, files: dict[str, Path] | None = None) -> list[Path]:
+    """`video` 旁边的横版配套图候选（fanart / landscape / thumb）；复用同目录安全边界。"""
+    files = directory_files(video.parent) if files is None else files
+    return SidecarIndex(files).fanarts_for_video(video)
 
 
 def _nfo_root(raw: bytes):
@@ -136,6 +165,18 @@ def read_nfo(path: Path):
     def text(*keys):
         return next(((root.findtext(key) or '').strip() for key in keys
                      if (root.findtext(key) or '').strip()), '')
+    def art_text(*keys):
+        first = ''
+        for key in keys:
+            for node in root.findall(key):
+                value = (node.text or '').strip()
+                if not value:
+                    continue
+                if '://' not in value:
+                    return value
+                if not first:
+                    first = value
+        return first
     identifiers = [node.text for node in root.findall('uniqueid')
                    if node.get('type', '').lower() in {'javboss', 'jav', 'javid', 'dvdid', 'num'}]
     identifiers.extend([text('num'), text('sorttitle')])
@@ -156,13 +197,15 @@ def read_nfo(path: Path):
         actresses=[{'japanese_name': (node.findtext('name') or '').strip()}
                    for node in root.findall('actor')], genres=genres, local_tags=genres,
         nfo_kind=root.tag, source_generator=text('generator'),
-        local_art=text('art/poster', 'thumb[@aspect="poster"]', 'thumb'))
+        local_art=art_text('art/poster', 'thumb[@aspect="poster"]', 'poster', 'thumb'),
+        local_fanart=art_text('art/fanart', 'art/landscape', 'fanart/thumb',
+                              'thumb[@aspect="landscape"]', 'thumb[@aspect="fanart"]', 'fanart'))
     return payload, raw
 
 
-def local_art(video: Path, payload: dict):
+def local_art(video: Path, payload: dict, key: str = 'local_art'):
     """仅读取影片所在目录内的本地图片，远端引用保留在原文。"""
-    value = payload.get('local_art', '')
+    value = payload.get(key, '')
     if not value or '://' in value:
         return None
     path = (video.parent / value).resolve()

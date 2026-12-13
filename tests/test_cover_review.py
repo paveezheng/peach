@@ -125,3 +125,16 @@ class CoverReviewTests(unittest.TestCase):
         with Image.open(self.target) as whole, Image.open(crop.front_path(self.target)) as front:
             self.assertEqual(whole.size, (800, 541))
             self.assertEqual(front.size, (800, 1200))
+
+    def test_local_vertical_fallback_upgrades_to_full_width_landscape_but_not_low_res_thumb(self):
+        vertical = Image.new('RGB', (600, 900), 'crimson')
+        vertical.save(self.target, 'JPEG')
+        low_res = Image.new('RGB', (400, 270), 'navy')
+        low_buf = io.BytesIO()
+        low_res.save(low_buf, 'JPEG')
+        self.assertFalse(cover_review.preferred(low_res, vertical, self.full, ''))
+        self.assertFalse(cover_review.install_better(self.target, self.full, low_buf.getvalue(), low_res))
+        self.assertTrue(cover_review.install_better(self.target, self.full, *jacket(800)))
+        with Image.open(self.target) as whole, Image.open(crop.front_path(self.target)) as front:
+            self.assertEqual(whole.size, (800, 541))
+            self.assertEqual(front.size, (600, 900))

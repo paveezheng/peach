@@ -251,8 +251,10 @@ def preferred(image, old, candidate, old_url):
         if max(diff) < 22:
             return a[0] < b[0]
     if (image.width < image.height) != (old.width < old.height):
-        # 横版和独立竖版分开保存，避免把已有横封换成竖图。
-        return image.width >= image.height
+        # 横版和独立竖版分开保存，避免把已有横封换成竖图；但也不拿低清横图替掉高清本地竖图占位。
+        if image.width >= image.height:
+            return not (not old_url and old.height >= fetch.MIN_WIDTH and image.width < fetch.MIN_WIDTH)
+        return False
     if candidate.kind != fetch.PREVIEW_IMAGE and old_candidate.kind == fetch.PREVIEW_IMAGE:
         return True
     if fetch.is_package_image(old_url) and old.width > old.height:
@@ -265,7 +267,7 @@ def preferred(image, old, candidate, old_url):
     return image.width * image.height > old.width * old.height
 
 
-def _best_front(target, old, image):
+def _best_front(target, old, image, *, replacing=True):
     """两版正封一致时保留分辨率更高的那一版；独立竖图保留完整画面。"""
     from . import jav_poster_crop as crop
     if old is None or crop.is_manual(crop.read_sidecar(target)):
@@ -275,7 +277,7 @@ def _best_front(target, old, image):
             return None
         front = image
     elif old.width < old.height and image.width >= image.height:
-        if old.height < image.height:
+        if not replacing or old.height < image.height:
             return None
         front = old
     else:
@@ -409,7 +411,7 @@ def install_better(target, candidate, data, image, *, verified_by=(), previous_u
         from .library_processing import _corrects_kept_cover
         wrong = _corrects_kept_cover(target, candidate, data, verified_by)
     better = wrong or preferred(image, old, candidate, old_url)
-    front = None if wrong else _best_front(target, old, image)
+    front = None if wrong else _best_front(target, old, image, replacing=better)
     front_path = crop.front_path(target)
     kept_front = front_path.read_bytes() if front_path.exists() and not wrong else None
     if not better and (not front or front == kept_front):

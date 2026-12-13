@@ -165,6 +165,20 @@ class MediaIoTests(unittest.TestCase):
         self.assertEqual([(entry.name, entry.stat().st_size) for entry in entries], [(source.name, len(raw))])
         self.assertEqual(media_io.directory_files(self.root), {source.name: source})
 
+    def test_worker_resolves_local_fanart_and_rejects_escape_and_remote_urls(self):
+        folder = self.root / 'work'
+        folder.mkdir()
+        video = folder / 'ABW-101.mp4'
+        video.write_bytes(b'video')
+        fanart = folder / 'ABW-101-fanart.jpg'
+        fanart.write_bytes(b'img')
+        (self.root / 'outside.jpg').write_bytes(b'outside')
+        self.assertEqual(media_io.local_art(video, {'local_fanart': 'ABW-101-fanart.jpg'}, key='local_fanart'),
+                         fanart)
+        self.assertIsNone(media_io.local_art(video, {'local_fanart': '../outside.jpg'}, key='local_fanart'))
+        self.assertIsNone(media_io.local_art(video, {'local_fanart': 'https://example.com/fanart.jpg'},
+                                             key='local_fanart'))
+
     def test_native_file_identity_survives_the_reader_process_boundary(self):
         source = self.root/'影片.mp4'
         source.write_bytes(b'video')

@@ -451,6 +451,25 @@ class CoverKept(NotFound):
     也不算问题项。"""
 
 
+def _is_local_jav_vertical_fallback(path, size, evidence=None):
+    """标准 JAV 番号的本机竖图占位：无在线来源记录，且不是 FC2 或非 JAV 作品。"""
+    if size is None or size[0] >= size[1]:
+        return False
+    target = Path(path)
+    code = target.stem
+    if not is_jav_code(code) or code.upper().startswith('FC2'):
+        return False
+    if evidence is None:
+        try:
+            evidence = json.loads(target.with_suffix('.scraping.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            evidence = {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    from .cover_artwork import USER_COVER_SOURCE
+    return not evidence.get('source_url') and evidence.get('source') != USER_COVER_SOURCE
+
+
 def cover_settled(path):
     """自动采集的旧图按本地线索决定是否仍需搜站，新装首图按补查进度判断。
 
@@ -475,6 +494,8 @@ def cover_settled(path):
     if origin_of(str(evidence.get('source_url') or '')) in ('javdb', 'javbus'):
         return False
     if not evidence.get('source_url') or str(Path(path).stem).upper().startswith('FC2'):
+        if _is_local_jav_vertical_fallback(Path(path), size, evidence):
+            return bool(cover_review.review_result(Path(path)))
         return max(size) >= MIN_WIDTH
     return max(size) >= 1600
 
@@ -1034,35 +1055,54 @@ class LibraryMetadataProvider:
                 problems.append((describe_failure(error), source_paused(error)))
         kept_usable = _kept_cover_suffices(target, kept, problems)
         if chosen is None:
-            if kept_usable:
+            if kept_usable or (not problems and _is_local_jav_vertical_fallback(target, kept)):
                 raise CoverKept('errors.libraryProcessing.coverNotImproved', {'width': kept[0], 'height': kept[1]})
             raise _unreached(problems) if problems else NotFound('errors.libraryProcessing.noCover')
         candidate, size, data = chosen
-        # 官方图可替换社区转存图；同类来源按像素面积升级。
+        # 官方图可替换社区转存图；在线横版封套可替换本机竖图占位；同类来源按像素面积升级。
         from .community_catalog import origin_of
-        official_replacement = False
-        if official is not None and chosen is official:
-            try:
-                prior = json.loads(target.with_suffix('.scraping.json').read_text(encoding='utf-8'))
-                official_replacement = origin_of(str(prior.get('source_url') or '')) in ('javdb', 'javbus')
-            except (OSError, ValueError):
-                pass
-        improves = kept is None or (size[0] > kept[0] if code.upper().startswith('FC2')
-                                    else size[0] * size[1] > kept[0] * kept[1] * 1.01)
+        try:
+            prior = json.loads(target.with_suffix('.scraping.json').read_text(encoding='utf-8'))
+            prior = prior if isinstance(prior, dict) else {}
+        except (OSError, ValueError):
+            prior = {}
+        official_replacement = (official is not None and chosen is official
+                                and origin_of(str(prior.get('source_url') or '')) in ('javdb', 'javbus'))
+        local_vertical_upgrade = (_is_local_jav_vertical_fallback(target, kept, prior)
+                                  and size[0] > size[1] and size[0] >= MIN_WIDTH)
+        improves = kept is None or local_vertical_upgrade or (
+            size[0] > kept[0] if code.upper().startswith('FC2')
+            else size[0] * size[1] > kept[0] * kept[1] * 1.01)
         if (not improves and not official_replacement
                 and not _corrects_kept_cover(target, candidate, data, verified_by)):
             if problems and not kept_usable:
                 # 有来源这一趟没问成（冷却、配额、超时），它那里可能有原图：本机还没有能用的封面时不能记成一周不问。
                 raise _unreached(problems)
             raise CoverKept('errors.libraryProcessing.coverNotImproved', {'width': size[0], 'height': size[1]})
-        from .cover_artwork import install_cover
+        from .cover_artwork import FRONT_MIN_HEIGHT_RATIO, install_cover
+        from . import jav_poster_crop
         from .jav_cover_fetch import dmm_portrait, is_javdb_image
+        separate_front = None
+        if local_vertical_upgrade and kept[1] >= size[1] * FRONT_MIN_HEIGHT_RATIO:
+            try:
+                separate_front = target.read_bytes()
+            except OSError:
+                separate_front = None
+        elif kept is not None and not prior.get('source_url'):
+            front_file = jav_poster_crop.front_path(target)
+            front_dim = measure_image_file(front_file)
+            if front_dim and front_dim[0] < front_dim[1] and front_dim[1] >= size[1] * FRONT_MIN_HEIGHT_RATIO:
+                try:
+                    separate_front = front_file.read_bytes()
+                except OSError:
+                    separate_front = None
         title = artwork_title(snapshots)
         portrait = dmm_portrait(self.transport, candidate.url, deadline=_extended(deadline, self.excused - mark))
         install_cover(target, code, data, size, evidence=dict(source=candidate.source, title=title,
             source_url=candidate.url, width=size[0], height=size[1], verified_by=list(verified_by),
             raw_sha256=hashlib.sha256(data).hexdigest(), checked_at=time.time(),
-            **({'watermarked': True} if is_javdb_image(candidate.url, candidate.source) else {})), portrait=portrait)
+            **({'watermarked': True} if is_javdb_image(candidate.url, candidate.source) else {})),
+            portrait=portrait, separate_front=separate_front)
         return True
 
     def reset(self):
@@ -1334,30 +1374,140 @@ def snapshot(config, *, recovering_job=None):
     return decorate(state)
 
 
-def _queue_local_poster(video, code, cover_root, payload=None, posters=None, *, enqueue, generated=False):
-    """`posters` 是调用方已经从同目录索引里挑出的海报候选，给了就不再列目录。"""
+def _dedupe_paths(paths):
+    seen = set()
+    result = []
+    for path in paths:
+        if path is None:
+            continue
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def _serialize_poster_source(source):
+    if isinstance(source, dict):
+        return {key: [str(path) for path in paths] for key, paths in source.items()}
+    return str(source)
+
+
+def _deserialize_poster_source(raw):
+    if isinstance(raw, dict):
+        return {key: [translate_ledger_path(path) for path in paths] for key, paths in raw.items()}
+    return translate_ledger_path(raw)
+
+
+def _queue_local_poster(video, code, cover_root, payload=None, posters=None, fanarts=None, *,
+                        enqueue, generated=False):
+    """`posters`／`fanarts` 是调用方已经从同目录索引里挑出的本地配图候选，给了就不再列目录。"""
+    from . import jav_poster_crop
+    from .cover_artwork import is_user_cover
+
     target = cover_root / (code + '.jpg')
-    if target.is_file() and (not generated or artifact_rules.current(
-            target, upgrade_rules.LOCAL_POSTERS, source_required=True)):
-        return
+    jav_cover = not generated and bool(code) and is_jav_code(code)
+    upgrading_vertical = False
+    if target.is_file():
+        if not generated:
+            size = measure_image_file(target)
+            if (jav_cover and not is_user_cover(target)
+                    and not jav_poster_crop.is_manual(jav_poster_crop.read_sidecar(target))
+                    and _is_local_jav_vertical_fallback(target, size)):
+                upgrading_vertical = True
+            else:
+                return
+        elif artifact_rules.current(target, upgrade_rules.LOCAL_POSTERS, source_required=True):
+            return
     if posters is None:
-        _, posters = sidecars(video)
+        if jav_cover and fanarts is None:
+            index = SidecarIndex(directory_files(video.parent))
+            _, posters = index.for_video(video)
+            fanarts = index.fanarts_for_video(video)
+        else:
+            _, posters = sidecars(video)
     posters = list(posters)
     reference = local_art(video, payload or {})
     if reference:
         posters.insert(0, reference)
-    if not posters:
+    if not jav_cover:
+        if not posters:
+            return
+        enqueue(posters[0], code, target)
         return
-    enqueue(posters[0], code, target)
+    landscape = list(fanarts or ())
+    fanart_reference = local_art(video, payload or {}, key='local_fanart')
+    if fanart_reference:
+        landscape.insert(0, fanart_reference)
+    landscape = _dedupe_paths(landscape)
+    posters = _dedupe_paths(posters)
+    if not landscape and not posters:
+        return
+    if upgrading_vertical and not landscape:
+        return
+    enqueue({'landscape': landscape, 'poster': posters}, code, target)
+
+
+def _read_local_artwork(source, derived, reader):
+    """读取单张本地海报，或按实际尺寸为 JAV 选出横版主封面与竖版正封。"""
+    if not isinstance(source, dict):
+        stamp = artifact_rules.fingerprint(source) if derived else None
+        data, size = reader(source, isolated=True)
+        return data, size, None, stamp
+    landscape = portrait = square = None
+    seen = set()
+    first_error = None
+
+    def probe(path):
+        nonlocal landscape, portrait, square, first_error
+        key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            data, size = reader(path, isolated=True)
+        except (InterruptedError, subprocess.TimeoutExpired):
+            raise
+        except (OSError, ValueError) as error:
+            if first_error is None:
+                first_error = error
+            return
+        width, height = size
+        if width > height:
+            if landscape is None:
+                landscape = (data, size)
+        elif height > width:
+            if portrait is None:
+                portrait = (data, size)
+        elif square is None:
+            square = (data, size)
+
+    for path in source.get('landscape') or ():
+        probe(path)
+        if landscape is not None:
+            break
+    for path in source.get('poster') or ():
+        if landscape is not None and portrait is not None:
+            break
+        probe(path)
+    if landscape is not None:
+        return landscape[0], landscape[1], (portrait[0] if portrait is not None else None), None
+    if square is not None:
+        return square[0], square[1], None, None
+    if portrait is not None:
+        return portrait[0], portrait[1], None, None
+    if first_error is not None:
+        raise first_error
+    raise ValueError('errors.localPoster.unreadable')
 
 
 def _read_local_posters(jobs, state, *, update, issue, generated_root=None):
     """按档位领取配套图片，空闲后补位；主线程保存结果并经过安全停点。"""
-    from .cover_artwork import install_cover
+    from . import jav_poster_crop
+    from .cover_artwork import FRONT_MIN_HEIGHT_RATIO, install_cover, is_user_cover
     from .local_poster import read_jpeg, TIMEOUT_SECONDS
     def read(source, derived):
-        stamp = artifact_rules.fingerprint(source) if derived else None
-        return (*read_jpeg(source, isolated=True), stamp)
+        return _read_local_artwork(source, derived, read_jpeg)
     failed = set()
     done = submitted = 0
     futures = {}
@@ -1379,7 +1529,7 @@ def _read_local_posters(jobs, state, *, update, issue, generated_root=None):
             for future in completed:
                 row, code, target, source, _ = futures.pop(future)
                 try:
-                    data, size, stamp = future.result()
+                    data, size, front_data, stamp = future.result()
                     derived = generated_root is not None and target.parent == generated_root
                     if derived and stamp != artifact_rules.fingerprint(source):
                         raise OSError('companion image changed while being read')
@@ -1392,8 +1542,20 @@ def _read_local_posters(jobs, state, *, update, issue, generated_root=None):
                                      else 'errors.libraryProcessing.companionImageUnreadable')
                     issue(row, message, action='reading_local_cover', retryable=True)
                 else:
-                    if not target.is_file() or derived:
-                        install_cover(target, code, data, size)
+                    should_install = not target.is_file() or derived
+                    if (not should_install and isinstance(source, dict) and size[0] > size[1]
+                            and not is_user_cover(target)
+                            and not jav_poster_crop.is_manual(jav_poster_crop.read_sidecar(target))):
+                        existing_size = measure_image_file(target)
+                        if _is_local_jav_vertical_fallback(target, existing_size):
+                            should_install = True
+                            if front_data is None and existing_size[1] >= size[1] * FRONT_MIN_HEIGHT_RATIO:
+                                try:
+                                    front_data = target.read_bytes()
+                                except OSError:
+                                    pass
+                    if should_install:
+                        install_cover(target, code, data, size, separate_front=front_data)
                         if derived and not artifact_rules.remember(
                                 target, upgrade_rules.LOCAL_POSTERS, source=source, source_fingerprint=stamp):
                             raise UserOSError('errors.libraryProcessing.companionImageChangedOnSave')
@@ -1812,11 +1974,17 @@ class _DirectoryIndex:
                 raise
         return found
 
-    def sidecars(self, video):
+    def _index(self, video):
         key = str(video.parent)
         if key not in self._sidecars:
             self._sidecars[key] = SidecarIndex(self.files(video.parent))
-        return self._sidecars[key].for_video(video)
+        return self._sidecars[key]
+
+    def sidecars(self, video):
+        return self._index(video).for_video(video)
+
+    def fanarts(self, video):
+        return self._index(video).fanarts_for_video(video)
 
     def contains_video(self, video):
         """确认目录快照中的缺失。覆盖期间列出的目录可能暂时没有正片。"""
@@ -2097,9 +2265,11 @@ class _RemoteSession:
         if not _scrapes_as_jav(row, code):
             return False
         chain = self._chain(code, *_studio_evidence(row))
-        return (self._asks_metadata(chain, code, missing, answered)
-                or bool(fetch_cover and _asks_cover(code, *_studio_evidence(row))
-                        and not cover_settled(cover_root / (code + '.jpg'))))
+        target = cover_root / (code + '.jpg')
+        cover_needed = (fetch_cover and _asks_cover(code, *_studio_evidence(row))
+                        and not cover_settled(target)
+                        and not (self._fresh_miss('cover', code, chain) and measure_image_file(target) is not None))
+        return self._asks_metadata(chain, code, missing, answered) or bool(cover_needed)
 
     def western_sources(self, row):
         identity = western_artwork.scene_identity(row)
@@ -3523,11 +3693,13 @@ def _candidate_baseline(database, row, code, verify_existing):
     return {**row, **{COLUMN_OF.get(value['field'], value['field']): value['current_value'] for value in values}}
 
 
-def _queue_companion_poster(config, row, video, code, cover_root, payload, posters, poster_jobs, issue):
-    """把这部片旁边的海报排进待读名单；封面已经装上的不排。"""
+def _queue_companion_poster(config, row, video, code, cover_root, payload, posters, poster_jobs, issue,
+                            fanarts=None):
+    """把这部片旁边的配套图排进待读名单；封面已经定稿的不排。"""
     try:
         poster_root = cover_root if code else config.directory('generated') / 'posters'
         _queue_local_poster(video, code or f"{row['id']}_4", poster_root, payload, posters=posters,
+                            fanarts=fanarts,
                             enqueue=lambda source, key, target: poster_jobs.append((row, source, key, target)),
                             generated=not code)
     except InterruptedError:
@@ -3535,6 +3707,15 @@ def _queue_companion_poster(config, row, video, code, cover_root, payload, poste
     except (OSError, ValueError):
         issue(row, phrase('errors.libraryProcessing.companionImageUnreadable'), action='reading_local_cover',
               retryable=True)
+
+
+def _listing_fanarts(listing, video):
+    getter = getattr(listing, 'fanarts', None)
+    if callable(getter):
+        found = getter(video)
+        if isinstance(found, (list, tuple)):
+            return found
+    return ()
 
 
 def _read_local_metadata(config, db_path, row, cover_root, listing, state, update, issue, poster_jobs,
@@ -3559,6 +3740,7 @@ def _read_local_metadata(config, db_path, row, cover_root, listing, state, updat
     payload = None
     entries = []
     nfo, posters = listing.sidecars(video)
+    fanarts = _listing_fanarts(listing, video)
     if nfo:
         try:
             payload, raw = read_nfo(nfo)
@@ -3574,7 +3756,8 @@ def _read_local_metadata(config, db_path, row, cover_root, listing, state, updat
         with closing(sqlite3.connect(db_path, timeout=30)) as connection, connection:
             write_owned_fields(connection, [row['id']], {'code': code}, SCAN_FILENAME, require_empty=True)
         state['identified'] += 1
-    _queue_companion_poster(config, row, video, code, cover_root, payload, posters, poster_jobs, issue)
+    _queue_companion_poster(config, row, video, code, cover_root, payload, posters, poster_jobs, issue,
+                            fanarts=fanarts)
     if payload:
         evidence_path = config.directory('sources') / 'library-metadata' / (hashlib.sha256(raw).hexdigest() + '.nfo')
         evidence_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3793,9 +3976,11 @@ class _LocalEvidenceCache:
             return None
         try:
             _, posters = self.listing.sidecars(video)
+            fanarts = _listing_fanarts(self.listing, video)
         except OSError:
             return None
-        _queue_companion_poster(self.config, row, video, code, self.cover_root, payload, posters, poster_jobs, issue)
+        _queue_companion_poster(self.config, row, video, code, self.cover_root, payload, posters, poster_jobs, issue,
+                                fanarts=fanarts)
         self.state['local_metadata'][key] = str(item_path)
         self.reused += 1
         return code, verify, payload, entries
@@ -3809,7 +3994,7 @@ class _LocalEvidenceCache:
             cached = None
         if cached is not None and self._current_parser(row, cached, cached['local'][1]):
             code, verify, payload, entries = cached['local']
-            poster_jobs.extend((row, translate_ledger_path(source), name, Path(target))
+            poster_jobs.extend((row, _deserialize_poster_source(source), name, Path(target))
                                for source, name, target in cached['posters'])
             return code, verify, payload, [(source, document, translate_ledger_path(path)) for source, document, path in entries]
         offset, issues_before = len(poster_jobs), self.state['issue_count']
@@ -3822,7 +4007,8 @@ class _LocalEvidenceCache:
             code, verify, payload, entries = local
             record = dict(nfo_parser=NFO_PARSER_VERSION, filename_code_rule=upgrade_rules.FILENAME_CODES,
                           local=[code, verify, payload, [(source, document, str(path)) for source, document, path in entries]],
-                          posters=[(str(source), name, str(target)) for _, source, name, target in poster_jobs[offset:]])
+                          posters=[(_serialize_poster_source(source), name, str(target))
+                                   for _, source, name, target in poster_jobs[offset:]])
             encoded = json.dumps(record, ensure_ascii=False)
             digest = hashlib.sha256(encoded.encode()).hexdigest()
             item_path = self.items_root / f"{row['id']}-{digest}.json"
