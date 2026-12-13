@@ -154,9 +154,9 @@ export async function prefetchStats(signal: AbortSignal, search = ''): Promise<v
   const route = coverageRoute(search);
   if (route) {
     const query = statsItemsQuery(route);
-    await queryClient.fetchQuery({ queryKey: query.queryKey, queryFn: () => query.queryFn({ signal }) });
+    await queryClient.fetchQuery({ queryKey: query.queryKey, queryFn: () => query.queryFn({ signal }), staleTime: 0 });
   } else {
-    await queryClient.fetchQuery({ queryKey: STATS_KEY, queryFn: () => fetchStats(signal) });
+    await queryClient.fetchQuery({ queryKey: STATS_KEY, queryFn: () => fetchStats(signal), staleTime: 0 });
   }
 }
 

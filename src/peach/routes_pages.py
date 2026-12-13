@@ -194,7 +194,8 @@ def _ledger_migrating(request: Request) -> bool:
     return bool(migration is not None and migration.running)
 
 
-def asset_response(request: Request, path: Path, media: str, *, immutable: bool = False) -> Response:
+def asset_response(request: Request, path: Path, media: str, *, immutable: bool = False,
+                   cache_control: str | None = None) -> Response:
     """页面资产与图标用 ETag 复验，`/board.css`、`/dist/`、图标共用。
 
     `/app.css` 拼多份分区，ETag 口径见 `stylesheet_response()`，其余照这里。
@@ -229,7 +230,10 @@ def asset_response(request: Request, path: Path, media: str, *, immutable: bool 
     if media.startswith(_COMPRESSIBLE_MEDIA):
         response.headers["Vary"] = "Accept-Encoding"
     response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, max-age=31536000, immutable" if immutable else "no-cache"
+    if cache_control is not None:
+        response.headers["Cache-Control"] = cache_control
+    else:
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable" if immutable else "no-cache"
     return response
 
 
@@ -953,6 +957,26 @@ def favicon_ico(request: Request):
 @router.api_route("/peach-logo.png", methods=["GET", "HEAD"])
 def peach_logo(request: Request):
     return asset_response(request, PROJECT_ROOT / "resources" / "peach-logo.png", "image/png")
+
+
+_SETUP_ASSETS = {
+    "macbook.webp": "image/webp",
+    "iphone.webp": "image/webp",
+    "macbook.png": "image/png",
+    "iphone.png": "image/png",
+}
+
+
+@router.api_route("/setup-assets/{name}", methods=["GET", "HEAD"])
+def setup_asset(request: Request, name: str):
+    """首启与登录页外置的设备示意大图（免会话，仅白名单文件名）。"""
+    media = _SETUP_ASSETS.get(name)
+    if media is None:
+        return PlainTextResponse("missing", status_code=404)
+    path = PROJECT_ROOT / "resources" / "setup" / name
+    if not path.is_file():
+        return PlainTextResponse("missing", status_code=404)
+    return asset_response(request, path, media, cache_control="public, max-age=86400")
 
 
 @router.api_route("/peach-logo-64.png", methods=["GET", "HEAD"])

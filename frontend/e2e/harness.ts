@@ -199,6 +199,17 @@ export async function isolateBrowseSettings(page: Page, initial: Record<string, 
   const context = page.context();
   const browse = { ...initial };
   const tables: Record<string, TableLayout> = {};
+  await page.route(url => url.pathname === '/api/bootstrap', async route => {
+    const response = await route.fetch();
+    if (response.status() === 404) return route.fulfill({ json: {} });
+    if (!response.ok()) return route.fulfill({ response });
+    const data = await response.json() as Record<string, unknown>;
+    const settings = data.settings && typeof data.settings === 'object' ? data.settings as Record<string, unknown> : {};
+    return route.fulfill({
+      response,
+      json: { ...data, settings: { ...settings, browsePreferences: browse, tableLayouts: tables } },
+    });
+  });
   await page.route(url => url.pathname === '/api/settings', async route => {
     const request = route.request();
     const { browsePreferences, tableLayouts, ...shared } = (request.postDataJSON() ?? {}) as {

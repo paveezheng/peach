@@ -169,12 +169,17 @@ export function mountSidebar(){
   loadSidebar(sidebarHost()).then(sidebar=>sidebar.render(layoutState.sidebarProps)).catch(()=>{});
 }
 
+export function applyRemoteSettings(remote){
+  if(!remote||typeof remote!=='object')return;
+  applySyncedSettings(remote,(effect,keys)=>preferencesState.settingsEffects[effect]?.(keys));
+}
+
 export async function loadSyncedSettings(){
   const effects=applicationEffects;
   let remote=null;
   try{remote=await queryClient.fetchQuery({queryKey:PROFILE_SETTINGS_KEY,queryFn:({signal})=>api('/api/settings',{signal})})}catch{return}
   if(!effects.isActive)return;
-  applySyncedSettings(remote,(effect,keys)=>preferencesState.settingsEffects[effect]?.(keys));
+  applyRemoteSettings(remote);
 }
 
 export function manageSection(){
@@ -184,7 +189,8 @@ export function manageSection(){
 
 export function buildManageBar(){
   const current=manageSection();
-  probeConfigurable();
+  // 管理区立即探测是否可配置，首页目录等非管理路由留到首屏落定后的空闲期再探。
+  if(current)probeConfigurable();
   // 管理区是行政界面，不该顶着首页的人物/厂牌横条和标签筛选。
   // 隐藏 tagbar 的同时同步 count 栏的吸顶偏移：它默认按「顶栏+筛选条」留位，
   // 筛选条不在时那个偏移会留出一条 58px 的缝，滚动内容从缝里穿出来。

@@ -91,11 +91,13 @@ export function announceIngests(seen: { epoch: string; last: number } | null,
 export const resultUpdatesInterval = withBackoff<ResultUpdatesData>((data) =>
   (data?.busy ? RESULT_BUSY_POLL_MS : RESULT_IDLE_POLL_MS));
 
-export function ResultUpdates({ openItem, navigate }: Pick<ShellActions, 'openItem'> & Partial<Pick<ShellActions, 'navigate'>>) {
+export function ResultUpdates({ openItem, navigate, deferPolling = false }:
+  Pick<ShellActions, 'openItem'> & Partial<Pick<ShellActions, 'navigate'>> & { deferPolling?: boolean }) {
   const preferences = appSettingsStore();
   useSyncExternalStore(preferences.subscribe, preferences.version);
   const browser = preferences.value.browserNotices && browserNoticePermission() === 'granted';
   const query = useQuery({ queryKey: RESULT_UPDATES_KEY, queryFn: ({ signal }) => fetchResultUpdates(signal, browser),
+    enabled: !deferPolling,
     refetchInterval: resultUpdatesInterval, refetchIntervalInBackground: browser });
   const previous = useRef<Record<string, string> | undefined>(undefined);
   const announced = useRef<{ epoch: string; last: number } | null>(null);

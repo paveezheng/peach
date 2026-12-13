@@ -3,11 +3,16 @@
  * 首屏预取与组件读取同一缓存，避免挂载后重复请求或写入只更新部分读者。 */
 import { QueryClient } from '@tanstack/query-core';
 
+/** 默认缓存新鲜期：同一分钟内路由往返复用缓存，写操作与 `ResultUpdates` 失效后仍立即重取。 */
+export const DEFAULT_STALE_TIME = 60_000;
+/** 非活跃查询的默认内存保留时长，避免长期浏览后缓存无限增长。 */
+export const DEFAULT_GC_TIME = 10 * 60_000;
+
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      /* 同一浏览器标签页保留已访问内容；主动刷新和写操作失效仍会取新数据。 */
-      gcTime: Infinity,
+      staleTime: DEFAULT_STALE_TIME,
+      gcTime: DEFAULT_GC_TIME,
       /* 请求都打本机的 `/api/...`。浏览器的 online 标记说的是外网，断了外网它就翻 false，
          Query 默认会把本机请求也挂起成 paused——页面于是停在旧数据上，什么都不说。 */
       networkMode: 'always',

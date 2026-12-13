@@ -435,8 +435,9 @@ export function TastePage(props: TasteProps) {
   const taste = useQuery({
     queryKey: tasteKey(range),
     queryFn: ({ signal }) => fetchTaste(range, signal),
-    /* 已知设备仍可管理；切换范围时统计区单独等待新数据。 */
+    /* 已知设备仍可管理；切换范围时统计区单独等待新数据，每次换范围都确认最新聚合结果。 */
     placeholderData: keepPreviousData,
+    staleTime: 0,
     refetchInterval: tasteRefetchInterval,
   });
   const { job, running, outcome, start: refresh } = useBackgroundJob<TasteJob>({

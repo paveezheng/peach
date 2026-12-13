@@ -2,9 +2,9 @@
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 
-import { queryClient } from '@peach/query';
+import { DEFAULT_GC_TIME, DEFAULT_STALE_TIME, queryClient } from '@peach/query';
 
 import { queryClient as sharedQueryClient } from '../../src/query/client';
 import { Providers } from '../../src/react/providers';
@@ -33,10 +33,11 @@ it('壳写进去的那一份，岛里按同一个键直接读到', () => {
   queryClient.removeQueries({ queryKey: ['probe'] });
 });
 
-it('默认选项不重试，挂载只重取已失效查询，离线也照发', () => {
+it('默认选项不重试、提供新鲜期与有限内存回收，挂载只重取已失效查询，离线也照发', async () => {
   const queries = queryClient.getDefaultOptions().queries!;
   expect(queries).toMatchObject({
-    networkMode: 'always', retry: 0, refetchOnWindowFocus: false, retryOnMount: false, gcTime: Infinity,
+    networkMode: 'always', retry: 0, refetchOnWindowFocus: false, retryOnMount: false,
+    staleTime: DEFAULT_STALE_TIME, gcTime: DEFAULT_GC_TIME,
   });
   const query = queryClient.getQueryCache().build(queryClient, { queryKey: ['mount-policy'] as readonly unknown[] });
   const refetch = queries.refetchOnMount;
@@ -46,4 +47,14 @@ it('默认选项不重试，挂载只重取已失效查询，离线也照发', (
   query.invalidate();
   expect(refetch(query)).toBe(true);
   queryClient.removeQueries({ queryKey: ['mount-policy'] });
+
+  let reads = 0;
+  const load = vi.fn(async () => ++reads);
+  expect(await queryClient.fetchQuery({ queryKey: ['cache-reuse'], queryFn: load })).toBe(1);
+  expect(await queryClient.fetchQuery({ queryKey: ['cache-reuse'], queryFn: load })).toBe(1);
+  expect(load).toHaveBeenCalledTimes(1);
+  await queryClient.invalidateQueries({ queryKey: ['cache-reuse'] });
+  expect(await queryClient.fetchQuery({ queryKey: ['cache-reuse'], queryFn: load })).toBe(2);
+  expect(load).toHaveBeenCalledTimes(2);
+  queryClient.removeQueries({ queryKey: ['cache-reuse'] });
 });

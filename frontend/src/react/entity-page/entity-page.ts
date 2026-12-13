@@ -17,7 +17,7 @@ import type { EntityBodyActions, EntityBodyHelpers, EntityCodeSet, EntityLocalPh
 import type { EntityComboItem, EntitySortKey, EntityView, SegmentOption } from '../entity-filter/entity-filter';
 import type { FollowFeedActions, FollowFeedHelpers } from '../follow-feed/follow-feed';
 import type { EntityHeroData, HeroCostar } from '../entity-hero/entity-hero';
-import { feedNewKey, feedNewOptions, type FeedRowHtml } from '../feed-new/feed-new';
+import { feedNewOptions, type FeedRowHtml } from '../feed-new/feed-new';
 import type { IndexPerson, PeopleLayout } from '../index/index-data';
 import { queryClient } from '../query';
 import { pendingRefetch } from '../components/pending-work';
@@ -299,12 +299,9 @@ export const photosOptions = (kind: string, name: string, set: number, seed: str
 export const codeSetsOf = (page: PhotoPage | null | undefined): EntityCodeSet[] =>
   page && !page.error ? (page.sets || []).filter((set) => set.kind === 'code') : [];
 
-/** 身份资料就绪后显示页头，作品、照片与新作独立预取；历史返回复用原查询。 */
+/** 身份资料就绪后显示页头，作品、照片与新作独立预取；新鲜期内往返直接复用缓存，写操作与版本推送按需失效。 */
 export async function prefetchEntityPage(props: EntityPageProps): Promise<void> {
   const { kind, name } = props;
-  if (!props.restoreNavigation) for (const head of ['entity', 'entity-items', 'entity-photos'] as const) {
-    queryClient.removeQueries({ queryKey: [head, kind, name] });
-  }
   if (props.resolvedEntity?.id) queryClient.setQueryData(entityKey(kind, name), props.resolvedEntity);
   void queryClient.prefetchQuery(itemsOptions(props));
   void queryClient.prefetchInfiniteQuery(photosOptions(kind, name, 0, ''));
@@ -313,7 +310,6 @@ export async function prefetchEntityPage(props: EntityPageProps): Promise<void> 
   }
   const entity = await queryClient.fetchQuery(entityOptions(kind, name));
   if (!entity || entity.error || !entity.id) return;
-  if (!props.restoreNavigation) queryClient.removeQueries({ queryKey: feedNewKey(Number(entity.id)) });
   /* 设置关掉了新作行就不预取。 */
   if (appSettingsStore().value.feedNewRows === false) return;
   void queryClient.prefetchQuery(feedNewOptions(Number(entity.id), props.helpers.feedRowHtml));

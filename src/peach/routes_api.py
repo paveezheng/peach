@@ -463,6 +463,18 @@ def media_library_list(request: Request, args: dict[str, str] = Depends(require_
                           for row in media_libraries.libraries(config)]}
 
 
+@router.get("/api/bootstrap")
+def bootstrap(request: Request, args: dict[str, str] = Depends(require_auth)):
+    """首屏初始化聚合：一次返回来源可达性、账本设置、媒体库清单与新手教程进度。"""
+    contract = request.app.state.web_contract
+    return _json({
+        "sources": source_health(request, args),
+        "settings": web_contract.dispatch_api_get(contract, "/api/settings", {}),
+        "libraries": media_library_list(request, args),
+        "tutorial_progress": web_contract.dispatch_api_get(contract, "/api/tutorial-progress", {}),
+    })
+
+
 def _own_data_path(raw: str) -> Path | None:
     """把前端递回来的路径收回到 Peach 自己的数据目录里，越界的一律返回 `None`。
 

@@ -25,6 +25,7 @@ function catalogParts() {
 async function freshTutorial(page: Page) {
   const state = { version: 1, campaign: 'browser-tutorial', invited: false, completed: false,
     chapters: {} as Record<string, { next: number; read: string[]; skipped: string[] }> };
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: {} }));
   await page.route('**/api/tutorial-progress', async route => {
     if (route.request().method() === 'POST') {
       const action = route.request().postDataJSON();

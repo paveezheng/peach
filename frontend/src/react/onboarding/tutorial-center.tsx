@@ -234,8 +234,13 @@ export function TutorialCenter({ actions }: { actions: ShellActions }) {
       if (requested) { setTab(requested.kind); startRequest.current(requested, false) }
       else setOpen(true);
     })() });
+    let lastFocusRefresh = 0;
     const onFocus = () => {
-      if (document.visibilityState === 'visible' && !session.current && !pendingWrites.current) void refresh();
+      if (document.visibilityState !== 'visible' || session.current || pendingWrites.current) return;
+      const now = Date.now();
+      if (now - lastFocusRefresh < 500) return;
+      lastFocusRefresh = now;
+      void refresh();
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
