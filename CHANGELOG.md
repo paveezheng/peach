@@ -16,6 +16,10 @@ Entries are written for users to scan: one sentence each, saying where something
 
 ## [Unreleased]
 
+### Fixed / 修复
+
+- **Settings**: Error notices for AI model loading and certificate QR refresh keep full width instead of collapsing into a narrow vertical strip. / **配置**：AI 模型读取与证书二维码刷新的错误提示保持正常宽度，不再被挤成竖条。
+
 ## [0.65.0] - 2026-12-06
 
 ### Added / 新增
