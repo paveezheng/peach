@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import sqlite3
+import threading
 import unicodedata
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -36,17 +40,76 @@ def normalize_entity_name(name: str) -> str:
     return strip_zero_width(name).strip().casefold()
 
 
+_MALE_PERFORMER_CACHE_LOCK = threading.Lock()
+_MALE_PERFORMER_CACHE: OrderedDict[tuple, frozenset[int]] = OrderedDict()
+_MALE_PERFORMER_CACHE_MAX = 32
+
+
+def ledger_revision_key(connection: Connection, tables: tuple[str, ...]) -> tuple | None:
+    """只读且落盘的账本连接按 `(文件身份, 表修订号)` 生成安全缓存键；内存库或事务内返回 None。"""
+    if connection.in_transaction:
+        return None
+    try:
+        db_file = next(
+            (str(row[2]) for row in connection.execute("PRAGMA database_list") if row[1] == "main"),
+            "",
+        )
+    except sqlite3.Error:
+        return None
+    if not db_file:
+        return None
+    try:
+        stat = os.stat(db_file)
+    except OSError:
+        return None
+    marks = ",".join("?" for _ in tables)
+    try:
+        revisions = {
+            str(row[0]): int(row[1])
+            for row in connection.execute(
+                f"SELECT tbl, n FROM ledger_revision WHERE tbl IN ({marks})", tables,
+            )
+        }
+    except sqlite3.Error:
+        return None
+    if len(revisions) != len(tables):
+        return None
+    return (db_file, stat.st_dev, stat.st_ino, tuple(revisions[table] for table in tables))
+
+
 def male_performer_ids(connection: Connection) -> set[int]:
     """明确登记为男优的人物只保留资料，不参与展示和偏好。"""
+    cache_key = ledger_revision_key(connection, ("entity",))
+    if cache_key is not None:
+        with _MALE_PERFORMER_CACHE_LOCK:
+            cached = _MALE_PERFORMER_CACHE.get(cache_key)
+            if cached is not None:
+                _MALE_PERFORMER_CACHE.move_to_end(cache_key)
+                return set(cached)
     from .javdb_public import actor_gender
-    found = set()
-    for row in connection.execute("SELECT * FROM entity WHERE kind='performer'"):
+    found: set[int] = set()
+    try:
+        rows = connection.execute(
+            "SELECT id, metadata_json FROM entity "
+            "WHERE kind='performer' AND metadata_json IS NOT NULL "
+            "AND metadata_json<>'' AND metadata_json<>'{}'"
+        )
+    except sqlite3.OperationalError:
+        return found
+    for entity_id, raw in rows:
         try:
-            metadata = json.loads(dict(row).get('metadata_json') or '{}')
+            metadata = json.loads(raw)
         except (ValueError, TypeError):
             continue
         if isinstance(metadata, dict) and actor_gender(metadata) == 'male':
-            found.add(int(row['id']))
+            found.add(int(entity_id))
+    if cache_key is not None:
+        frozen = frozenset(found)
+        with _MALE_PERFORMER_CACHE_LOCK:
+            _MALE_PERFORMER_CACHE[cache_key] = frozen
+            _MALE_PERFORMER_CACHE.move_to_end(cache_key)
+            while len(_MALE_PERFORMER_CACHE) > _MALE_PERFORMER_CACHE_MAX:
+                _MALE_PERFORMER_CACHE.popitem(last=False)
     return found
 
 

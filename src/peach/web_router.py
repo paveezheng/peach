@@ -203,7 +203,7 @@ def _get_ads(contract, args):
 #: `/api/related` 确定不读的账本表：订阅新作、复核结论，以及在线播放心跳、播放记录与搜索历史
 #: 这几张高频写的表。其余表一律算进版本：推荐卡要的出镜者、关注卡、下载来源散在好几处，
 #: 漏一张，那张表变了之后就一直回旧结果。
-RELATED_UNREAD_TABLES = ("feed_source", "feed_item", "feed_discovery", "feed_discovery_entity",
+RELATED_UNREAD_TABLES = ("asset", "feed_source", "feed_item", "feed_discovery", "feed_discovery_entity",
                          "review_decision", "review_decision_history", "genre_decision",
                          "follow_playback", "activity_event", "search_history")
 
@@ -272,20 +272,35 @@ def _get_facets(contract, args):
     return contract.cached(f"facets{'-jav' if jav else ''}:{scope_key}:{library}", compute)
 
 
+#: `/api/suggest` 读到的账本表：编目、实体、别名、检索词、标签偏好、分类、下载与关注。
+#: 传给 `cached_lru(tables=...)` 后，后台心跳、起播计数、播放进度和订阅新作写入不再清空补全缓存。
+SUGGEST_TABLES = (
+    "asset_catalog", "asset_entity", "asset_tag", "asset_tag_preference",
+    "entity", "entity_alias", "entity_search_term", "entity_membership",
+    "entity_link", "entity_classification", "entity_external_ref",
+    "entity_identity_link", "download_task", "follow_source",
+)
+
+
 def _get_suggest(contract, args):
     """搜索栏每敲一下就来一次，所以走 LRU：键是用户输入，键空间不封闭。
 
-    键里带上 limit 与 kind——同一段输入要不同条数、不同种类就是不同结果。写路径调
-    `cache_bust()` 时它跟着一起作废，补全不会在新片入库后还给出旧的一批。
+    键里带上 limit 与 kind——同一段输入要不同条数、不同种类就是不同结果。按读到的账本表
+    版本与图片目录版本核验，新片入库、改名或装图会立即作废，后台无关写入则保留缓存。
     """
     query = str(args.get("q") or "").strip()[:64]
     limit = min(max(int(args.get("limit", str(SUGGEST_GROUP_LIMIT))), 1), SUGGEST_KIND_LIMIT)
     kinds = suggest_kinds(args.get("kind", ""))
     if not query:
         return q_suggest(contract, "")
+    inputs = (
+        tuple(contract.database.media_roots),
+        *(path_version(root) for root in (contract.cover_root, contract.avatar_root, contract.logo_root)),
+    )
     return contract.cached_lru(
         f"suggest:{limit}:{','.join(kinds)}:{query}",
-        lambda: q_suggest(contract, query, limit, kinds))
+        lambda: q_suggest(contract, query, limit, kinds),
+        tables=SUGGEST_TABLES, inputs=inputs)
 
 
 def _get_follow_suggest(contract, args):
@@ -329,13 +344,19 @@ def _get_review(contract, args):
     return payload
 
 
+ENTITY_SHAPE_FEED_TABLES = FEED_SHAPE_TABLES + ("asset_catalog", "profile", "genre_decision")
+
+
 def _get_entity_shapes(contract, args):
     # 每一页开头都要这一份（骨架照它留位），全部来自账本，账本不变就一直用同一份。后台采集每几秒
     # 写一次订阅表，只让新作那一小份跟着重算；其余部分按订阅表以外的表失效。
     rest = contract.cached_until_changed(
         "entity-shapes", lambda: entity_shape_rest(contract),
         tables=contract.ledger_tables_except(FEED_SHAPE_TABLES))
-    feed = contract.cached_until_changed("entity-shapes-feed", lambda: entity_shape_feed(contract))
+    feed = contract.cached_until_changed(
+        "entity-shapes-feed", lambda: entity_shape_feed(contract),
+        path_version(contract.cover_root),
+        tables=ENTITY_SHAPE_FEED_TABLES)
     return entity_shapes(rest, feed)
 
 
