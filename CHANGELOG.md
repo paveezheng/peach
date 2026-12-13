@@ -16,6 +16,10 @@ Entries are written for users to scan: one sentence each, saying where something
 
 ## [Unreleased]
 
+### Changed / 变更
+
+- **Interface**: Large JSON responses and bundled stylesheets reuse cached compressed bytes with balanced gzip compression, and uploads keep pages responsive. / **界面**：大体积接口响应与样式表复用预压缩缓存并平衡压缩级别，封面和历史上传不再阻塞页面响应。
+
 ## [0.65.0] - 2026-12-06
 
 ### Added / 新增

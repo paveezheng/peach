@@ -31,7 +31,8 @@ async def convert_subtitle(request: Request, name: str = ""):
         if len(data) > subtitle_search.MAX_BYTES:
             return JSONResponse(message_fields("api.subtitles.fileTooLarge", key="error"), status_code=413)
     try:
-        return _track(subtitle_search.convert(bytes(data), subtitles.subtitle_format(name)))
+        return _track(await run_in_threadpool(
+            subtitle_search.convert, bytes(data), subtitles.subtitle_format(name)))
     except (subtitle_search.SubtitleSearchError, subtitles.SubtitleUndecodable) as error:
         return _error(error)
 
@@ -123,7 +124,7 @@ def remembered_subtitles(request: Request, video: str, auto: str = ""):
 @router.put("/api/subtitles/memory")
 @router.put("/api/player/memory")
 async def remember_subtitles(request: Request, video: str, auto: str = ""):
-    memory = _memory(request, video)
+    memory = await run_in_threadpool(_memory, request, video)
     data = bytearray()
     async for chunk in request.stream():
         data.extend(chunk)

@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 import qrcode
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from filelock import FileLock, Timeout
 from itsdangerous import BadData, URLSafeTimedSerializer
@@ -226,7 +227,7 @@ async def client_error(request: Request):
     from . import error_reporting
     same_origin(request)
     if not local_client(request):
-        require_authenticated_client(request)
+        await run_in_threadpool(require_authenticated_client, request)
     body = bytearray()
     async for part in request.stream():
         body.extend(part)
@@ -245,7 +246,7 @@ async def client_error(request: Request):
             raise HTTPException(400, message_fields("api.configuration.clientErrorInvalid"))
         if not _client_diagnostic_slot(request, performance=True):
             return {'recorded': False}
-        recorded = error_reporting.local_event('browser-performance', **timing)
+        recorded = await run_in_threadpool(error_reporting.local_event, 'browser-performance', **timing)
         if recorded is None:
             raise HTTPException(503, message_fields("api.configuration.errorLogUnwritable"))
         return {'recorded': True}
@@ -261,15 +262,15 @@ async def client_error(request: Request):
     fields['user_agent'] = request.headers.get('user-agent', '')[:512]
     context = {'browser': diagnostic_context.browser(data.get('browser'), user_agent=fields['user_agent'])}
     if data.get('kind') == 'context':
-        return {'recorded': _record_browser_context(request, context)}
+        return {'recorded': await run_in_threadpool(_record_browser_context, request, context)}
     if not _client_diagnostic_slot(request):
         raise HTTPException(429, message_fields('api.configuration.clientErrorRateLimited'))
     if isinstance(data.get('playback'), dict):
         context['playback'] = diagnostic_context.playback(data['playback'])
-        recorded = error_reporting.local_event('browser', **fields, **context)
+        recorded = await run_in_threadpool(error_reporting.local_event, 'browser', **fields, **context)
     else:
-        recorded = error_reporting.event('browser', **fields)
-        error_reporting.local_event('browser-context', **context)
+        recorded = await run_in_threadpool(error_reporting.event, 'browser', **fields)
+        await run_in_threadpool(error_reporting.local_event, 'browser-context', **context)
     if recorded is None:
         raise HTTPException(503, message_fields("api.configuration.errorLogUnwritable"))
     return {"recorded": True}
@@ -1324,7 +1325,7 @@ async def include_cloud_display_dimensions(request: Request, _args=Depends(requi
         if await asyncio.to_thread(_installation_in_progress, request.app.state.settings.db_path):
             raise UserValueError('api.configuration.updateInstalling')
         await asyncio.to_thread(request.app.state.upgrade_repairs.include_cloud_display_dimensions)
-        return _repair_center(request)
+        return await asyncio.to_thread(_repair_center, request)
     except (ValueError, OSError, Timeout) as exc:
         raise HTTPException(409, error_detail(exc)) from exc
 
@@ -1354,7 +1355,7 @@ async def apply_confirmed_repair(item: str, request: Request, _args=Depends(requ
         if not service.available:
             raise UserValueError('api.configuration.primaryOnly')
         await asyncio.to_thread(service.apply_confirmed, item)
-        return _repair_center(request)
+        return await asyncio.to_thread(_repair_center, request)
     except (ValueError, OSError, Timeout) as exc:
         raise HTTPException(409, error_detail(exc)) from exc
 

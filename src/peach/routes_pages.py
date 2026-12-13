@@ -235,13 +235,21 @@ def asset_response(request: Request, path: Path, media: str, *, immutable: bool 
 
 #: 值得压缩的页面资产类型；图标等位图本身已压缩。
 _COMPRESSIBLE_MEDIA = ("text/", "image/svg+xml")
-#: 小于它的文件压缩后省不下几个字节，与 `GZipMiddleware` 的默认门槛相同。
+#: 小于它的文件压缩后省不下几个字节，与 `GZipMiddleware` 的压缩门槛一致。
 _GZIP_MINIMUM = 500
-#: 路径 → (修改时间, 字节数, 压缩体)。主包 3.8 MB，每次冷请求现压要一百多毫秒；同一版本只压一次。
+#: 静态资产预压缩等级：4 档在压缩率与低功耗 CPU 耗时之间取得平衡。
+_GZIP_LEVEL = 4
+#: 路径 → (修改时间, 字节数, 压缩体)。主包体积大，同一版本只压一次。
 #: 每个路径只留当前版本，换了版本就替换；路径数按最近使用限界，带哈希的分包每次构建都换名。
 _GZIPPED: OrderedDict[str, tuple[int, int, bytes]] = OrderedDict()
 _GZIPPED_PATHS = 64
 _GZIP_LOCK = threading.Lock()
+_GZIP_INFLIGHT: dict[tuple[str, int, int], threading.Event] = {}
+#: 合并样式表缓存：(web_dir, stamp) → [原始字节, gzip 字节 | None]。
+_STYLESHEET_CACHE: OrderedDict[tuple[str, str], list[bytes | None]] = OrderedDict()
+_STYLESHEET_LIMIT = 8
+_STYLESHEET_LOCK = threading.Lock()
+_STYLESHEET_INFLIGHT: dict[tuple[str, str], threading.Event] = {}
 
 
 def _accepts_gzip(header: str) -> bool:
@@ -261,20 +269,38 @@ def _accepts_gzip(header: str) -> bool:
 
 
 def _gzipped(path: Path, stat: os.stat_result) -> bytes:
-    """这一版文件的 gzip 压缩体。压缩在锁外做：并发的首个请求各压一次，结果相同。"""
+    """这一版文件的 gzip 压缩体；同一版本并发请求共用一次压缩。"""
     key = str(path)
-    with _GZIP_LOCK:
-        hit = _GZIPPED.get(key)
-        if hit and hit[:2] == (stat.st_mtime_ns, stat.st_size):
-            _GZIPPED.move_to_end(key)
-            return hit[2]
-    body = gzip.compress(path.read_bytes(), compresslevel=9, mtime=0)
-    with _GZIP_LOCK:
-        _GZIPPED[key] = (stat.st_mtime_ns, stat.st_size, body)
-        _GZIPPED.move_to_end(key)
-        while len(_GZIPPED) > _GZIPPED_PATHS:
-            _GZIPPED.popitem(last=False)
-    return body
+    version = (stat.st_mtime_ns, stat.st_size)
+    inflight_key = (key, version[0], version[1])
+    while True:
+        with _GZIP_LOCK:
+            hit = _GZIPPED.get(key)
+            if hit and hit[:2] == version:
+                _GZIPPED.move_to_end(key)
+                return hit[2]
+            waiter = _GZIP_INFLIGHT.get(inflight_key)
+            if waiter is None:
+                waiter = threading.Event()
+                _GZIP_INFLIGHT[inflight_key] = waiter
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            waiter.wait()
+            continue
+        try:
+            body = gzip.compress(path.read_bytes(), compresslevel=_GZIP_LEVEL, mtime=0)
+            with _GZIP_LOCK:
+                _GZIPPED[key] = (stat.st_mtime_ns, stat.st_size, body)
+                _GZIPPED.move_to_end(key)
+                while len(_GZIPPED) > _GZIPPED_PATHS:
+                    _GZIPPED.popitem(last=False)
+            return body
+        finally:
+            with _GZIP_LOCK:
+                _GZIP_INFLIGHT.pop(inflight_key, None)
+            waiter.set()
 
 
 #: 拆分后的样式表分区。层叠顺序就是文件名顺序，所以每份都带两位数前缀；
@@ -286,6 +312,56 @@ def css_parts(web: Path) -> list[Path]:
     """`web/css/` 下的样式分区，已按层叠顺序排好。"""
     return sorted(path for path in (web / "css").glob("*.css")
                   if CSS_PART_NAME.fullmatch(path.name))
+
+
+def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, compress: bool) -> bytes:
+    """按分区版本戳缓存合并后的 `/app.css` 原始字节与预压缩 gzip 字节。"""
+    key = (str(web), stamp)
+    while True:
+        with _STYLESHEET_LOCK:
+            entry = _STYLESHEET_CACHE.get(key)
+            if entry is not None:
+                _STYLESHEET_CACHE.move_to_end(key)
+                raw = entry[0]
+                packed = entry[1]
+                if not compress and raw is not None:
+                    return raw
+                if compress and packed is not None:
+                    return packed
+            waiter = _STYLESHEET_INFLIGHT.get(key)
+            if waiter is None:
+                waiter = threading.Event()
+                _STYLESHEET_INFLIGHT[key] = waiter
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            waiter.wait()
+            continue
+        try:
+            with _STYLESHEET_LOCK:
+                entry = _STYLESHEET_CACHE.get(key)
+                raw = entry[0] if entry is not None else None
+            if raw is None:
+                raw = b"".join(path.read_bytes() for path in parts)
+            packed = gzip.compress(raw, compresslevel=_GZIP_LEVEL, mtime=0) if compress else None
+            with _STYLESHEET_LOCK:
+                existing = _STYLESHEET_CACHE.get(key)
+                if existing is None:
+                    _STYLESHEET_CACHE[key] = [raw, packed]
+                else:
+                    if existing[0] is None:
+                        existing[0] = raw
+                    if packed is not None:
+                        existing[1] = packed
+                _STYLESHEET_CACHE.move_to_end(key)
+                while len(_STYLESHEET_CACHE) > _STYLESHEET_LIMIT:
+                    _STYLESHEET_CACHE.popitem(last=False)
+            return packed if compress and packed is not None else raw
+        finally:
+            with _STYLESHEET_LOCK:
+                _STYLESHEET_INFLIGHT.pop(key, None)
+            waiter.set()
 
 
 def stylesheet_response(request: Request, web: Path) -> Response:
@@ -301,16 +377,23 @@ def stylesheet_response(request: Request, web: Path) -> Response:
     parts = css_parts(web)
     if not parts:
         return PlainTextResponse("missing", status_code=404)
+    stats = [(path, path.stat()) for path in parts]
     stamp = "|".join(
         f"{path.name}:{stat.st_mtime_ns:x}:{stat.st_size:x}"
-        for path, stat in ((path, path.stat()) for path in parts)
+        for path, stat in stats
     )
-    etag = f'"peach-css-{hashlib.sha256(stamp.encode()).hexdigest()[:16]}"'
+    total_size = sum(stat.st_size for _, stat in stats)
+    compress = total_size >= _GZIP_MINIMUM and _accepts_gzip(request.headers.get("accept-encoding", ""))
+    etag = f'"peach-css-{hashlib.sha256(stamp.encode()).hexdigest()[:16]}{"-gz" if compress else ""}"'
     if request.headers.get("if-none-match") == etag:
         response: Response = Response(status_code=304)
     else:
-        response = Response(b"".join(path.read_bytes() for path in parts),
-                            media_type="text/css; charset=utf-8")
+        body = _stylesheet_bytes(web, parts, stamp, compress=compress)
+        headers = {"Content-Encoding": "gzip"} if compress else None
+        response = Response(b"" if request.method == "HEAD" else body,
+                            media_type="text/css; charset=utf-8", headers=headers)
+        response.headers["Content-Length"] = str(len(body))
+    response.headers["Vary"] = "Accept-Encoding"
     response.headers["ETag"] = etag
     response.headers["Cache-Control"] = "no-cache"
     return response

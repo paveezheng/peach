@@ -556,6 +556,17 @@ class WebContract:
             else:
                 self.foreground_generation = self.cache_generation
 
+    def is_cached_object(self, value: object) -> bool:
+        """对象当前是否正驻留在契约聚合或 LRU 缓存中，供 HTTP 层复用预序列化字节。"""
+        with self.cache_lock:
+            for entry in self.cache.values():
+                if entry[2] is value:
+                    return True
+            for entry in self.keyed_cache.values():
+                if entry[2] is value:
+                    return True
+            return False
+
     def read_connection(self):
         return self.database.read_connection()
 
