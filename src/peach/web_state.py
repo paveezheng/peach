@@ -725,7 +725,7 @@ class WebContract:
         version = path_version(root)
         with self.cache_lock:
             lock = self.aggregate_locks.setdefault(key, threading.RLock())
-            if version is not None and ttl == math.inf:
+            if version is not None:
                 self.revision_cache_keys.add(key)
         with lock:
             if version is None:
@@ -941,7 +941,7 @@ class WebContract:
         目录见 `_directory_index`。
         """
         return self._directory_index("logo-index", self.logo_root, self._scan_logo_root,
-                                     ttl=math.inf)
+                                     ttl=CACHE_TTL)
 
     def _scan_logo_root(self) -> Mapping[str, str]:
         """一次目录扫描收齐已装标识，并入随仓库分发的那批（ADR-0026）。
@@ -1001,7 +1001,7 @@ class WebContract:
         口味与复核按头像目录版本重算时拿到的也是这一份；刚写过的目录见 `_directory_index`。
         """
         return self._directory_index("avatar-root-index", self.avatar_root, self._scan_avatar_root,
-                                     ttl=math.inf)
+                                     ttl=CACHE_TTL)
 
     def _scan_avatar_root(self) -> AvatarRootIndex:
         """一次目录扫描同时收齐实体图、已裁头像与 `.face.json` 边车。目录不存在就是空集合。
