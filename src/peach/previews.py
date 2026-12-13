@@ -172,6 +172,9 @@ class PreviewService:
         #: 标识清晰度按 (路径, mtime, 字节数) 记住，换了文件自然算新键。大位每格一次
         #: 请求，不缓存就是一屏一百多次开图读头。
         self._logo_sharpness: dict[tuple[str, int, int], tuple[int, int]] = {}
+        self._logo_dir_lock = threading.Lock()
+        self._logo_dir_cache: tuple[int, dict[str, Path]] | None = None
+        self._logo_ct_cache: dict[tuple[str, int, int, int], str] = {}
 
     def poster(self, asset_id: int, cell: int = 4) -> Path:
         cell = max(0, min(8, cell))
@@ -259,6 +262,28 @@ class PreviewService:
                         path.unlink(missing_ok=True)
         return destination
 
+    def _logo_listing(self) -> dict[str, Path]:
+        """按 `logo_root` 目录 `mtime_ns` 缓存文件名映射，避免每次 `/logo` 重扫目录。"""
+        try:
+            mtime_ns = self.logo_root.stat().st_mtime_ns
+        except OSError:
+            return {}
+        with self._logo_dir_lock:
+            cached = self._logo_dir_cache
+            if cached is not None and cached[0] == mtime_ns:
+                return cached[1]
+        found: dict[str, Path] = {}
+        try:
+            with os.scandir(self.logo_root) as entries:
+                for entry in entries:
+                    if entry.is_file():
+                        found.setdefault(entry.name.lower(), Path(entry.path))
+        except OSError:
+            return {}
+        with self._logo_dir_lock:
+            self._logo_dir_cache = (mtime_ns, found)
+        return found
+
     def logo(self, studio: str, variant: str = "") -> tuple[Path, str]:
         """厂牌标识；`variant` 只在这个厂牌真的存了两份时才分岔。
 
@@ -271,7 +296,7 @@ class PreviewService:
         safe = logo_key(studio)
         if not safe:
             raise _unavailable("emptyStudio")
-        listing = list(self.logo_root.iterdir()) if self.logo_root.is_dir() else []
+        listing = self._logo_listing()
         if variant == LOGO_RING:
             variant = self._ring_variant(listing, safe)
         if variant == LOGO_LARGEST:
@@ -288,7 +313,7 @@ class PreviewService:
                 return path, self._logo_content_type(path)
         raise _unavailable("logoUnavailable")
 
-    def _largest_logo(self, listing: list[Path], safe: str) -> Path:
+    def _largest_logo(self, listing: dict[str, Path], safe: str) -> Path:
         """这个厂牌手上最清晰的那份（`LOGO_LARGEST`）。
 
         顺序即同分时的偏好：字标、方标、裸文件。`max` 取第一个最大值，所以三份一样
@@ -300,7 +325,7 @@ class PreviewService:
             raise _unavailable("logoUnavailable")
         return max(found, key=self._logo_clarity)
 
-    def _ring_variant(self, listing: list[Path], safe: str) -> str:
+    def _ring_variant(self, listing: dict[str, Path], safe: str) -> str:
         """圆框该取哪一份：方标够大取方标，不够或没有方标就取最清晰的那份。
 
         装进来的方标都烤成了方图（`images.bake_square`），面积开方就是边长。
@@ -309,7 +334,7 @@ class PreviewService:
         vector, area = self._logo_clarity(icon) if icon else (0, 0)
         return "icon" if vector or area >= RING_MIN_EDGE ** 2 else LOGO_LARGEST
 
-    def _logo_file(self, listing: list[Path], name: str) -> Path | None:
+    def _logo_file(self, listing: dict[str, Path] | list[Path], name: str) -> Path | None:
         """叫这个名字的标识；本机缓存找不到才回落到随仓库分发的那份（ADR-0026）。
 
         顺序不能颠倒：本机这份是用户自己重探或复核批准装下的，比发行版里的新。内置
@@ -317,11 +342,18 @@ class PreviewService:
 
         大小写不敏感，取不到返回 None。
         """
-        candidates = [self.logo_root / name]
-        candidates.extend(path for path in listing if path.name.lower() == name.lower())
-        for path in candidates:
-            if path.is_file():
-                return path
+        direct = self.logo_root / name
+        if direct.is_file():
+            return direct
+        lower = name.lower()
+        if isinstance(listing, dict):
+            candidate = listing.get(lower)
+            if candidate is not None and candidate.is_file():
+                return candidate
+        else:
+            for path in listing:
+                if path.name.lower() == lower and path.is_file():
+                    return path
         # 内置资源带真实扩展名（`Attackers.png`），缓存名是 `Attackers.img`，所以按主名找。
         stem = name[:-len(".img")] if name.endswith(".img") else name
         return brand_marks.find(stem, self.marks_root)
@@ -329,8 +361,21 @@ class PreviewService:
     def _logo_content_type(self, path: Path) -> str:
         """落盘时记在 `.ct` 边车里的类型；没有边车按 ico 处理，和加边车之前一致。"""
         sidecar = Path(str(path) + ".ct")
-        if sidecar.is_file():
-            detected = sidecar.read_text(encoding="utf-8").strip().split(";")[0]
+        try:
+            st = sidecar.stat()
+        except OSError:
+            st = None
+        if st is not None:
+            key = (str(sidecar), st.st_mtime_ns, st.st_size, st.st_ino)
+            detected = self._logo_ct_cache.get(key)
+            if detected is None:
+                try:
+                    detected = sidecar.read_text(encoding="utf-8").strip().split(";")[0]
+                except OSError:
+                    detected = ""
+                if len(self._logo_ct_cache) >= 512:
+                    self._logo_ct_cache.clear()
+                self._logo_ct_cache[key] = detected
             if detected:
                 return detected
         # 内置资源不带 `.ct`：扩展名是落盘时按字节嗅探定的，反查得到的类型和字节一致。

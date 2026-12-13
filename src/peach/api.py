@@ -1167,7 +1167,11 @@ def create_app(
     # 排除、跳过 206 与已编码响应、逐块流式压缩，还会把大块丢到工作线程去压，
     # 不占事件循环。只需要把它的排除名单补齐（见 COMPRESSION_EXCLUDED_TYPES）。
     app.add_middleware(
-        GZipMiddleware, exclude_content_types=COMPRESSION_EXCLUDED_TYPES,
+        GZipMiddleware,
+        minimum_size=1024,
+        compresslevel=4,
+        thread_minimum_size=32768,
+        exclude_content_types=COMPRESSION_EXCLUDED_TYPES,
     )
 
     # 健康检查常被 HEAD 探测（`curl -I`、各种 uptime 工具）。本仓库其他公开端点

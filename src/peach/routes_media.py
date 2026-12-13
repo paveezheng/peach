@@ -122,22 +122,62 @@ _FANBOX_IDENTITY_RE = re.compile(r"[A-Za-z0-9_-]{1,80}")
 LOGGER = logging.getLogger(__name__)
 
 
-def _image_response(request: Request, path: Path, media_type: str | None = None):
-    """固定图片 URL 使用私有缓存，并按文件 ETag 复验。"""
+_STATIC_VALIDATOR = StaticFiles()
+
+
+def _version_matches(request: Request | None, stat: os.stat_result, version: str | None = None) -> bool:
+    """查询参数 `?v=` 与当前文件（或派生源图）修改时间十六进制版本一致时允许强缓存。"""
+    if request is None or "query_string" not in getattr(request, "scope", ()):
+        return False
+    requested = (request.query_params.get("v") or "").strip()
+    if not requested:
+        return False
+    if requested == f"{stat.st_mtime_ns:x}":
+        return True
+    return bool(version) and requested == version
+
+
+def _conditional_file_response(
+    request: Request | None,
+    path: Path,
+    media_type: str | None = None,
+    *,
+    public: bool = False,
+    version: str | None = None,
+    security_headers: bool = True,
+    background: BackgroundTask | None = None,
+) -> Response:
+    stat = path.stat()
+    scope = "public" if public else "private"
+    cache_control = (
+        f"{scope}, max-age={MEDIA_CACHE_SECONDS}, immutable"
+        if _version_matches(request, stat, version)
+        else f"{scope}, no-cache"
+    )
+    response = FileResponse(path, media_type=media_type, stat_result=stat, background=background)
+    if security_headers:
+        response.headers.update(MEDIA_SECURITY_HEADERS)
+    response.headers["Cache-Control"] = cache_control
+    if request is not None and _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
+        headers = {
+            "ETag": response.headers["etag"],
+            "Cache-Control": cache_control,
+        }
+        if security_headers:
+            headers.update(MEDIA_SECURITY_HEADERS)
+        return Response(status_code=304, headers=headers, background=background)
+    return response
+
+
+def _image_response(request: Request, path: Path, media_type: str | None = None, *, version: str | None = None):
+    """固定图片 URL 使用私有缓存并按 ETag 复验；匹配 `?v=` 版本戳时可长期强缓存。"""
     from .smb_media import SmbResource
     if isinstance(path, SmbResource):
         from .smb_response import SmbResponse
         return SmbResponse(path, media_type=media_type)
-    response = FileResponse(path, media_type=media_type, stat_result=path.stat())
-    response.headers.update(MEDIA_SECURITY_HEADERS)
-    response.headers["Cache-Control"] = "private, no-cache"
-    if StaticFiles().is_not_modified(response.headers, request.headers):
-        return Response(status_code=304, headers={
-            **MEDIA_SECURITY_HEADERS,
-            "ETag": response.headers["etag"],
-            "Cache-Control": response.headers["cache-control"],
-        })
-    return response
+    return _conditional_file_response(
+        request, path, media_type=media_type, public=False, version=version, security_headers=True,
+    )
 
 
 def _attachment_disposition(title: str, url: str) -> str:
@@ -845,7 +885,7 @@ def timeline(request: Request, id: int, s: int = 0, source: str = '', args: dict
         etag = '"' + hashlib.sha256(data).hexdigest() + '"'
         headers = {'Cache-Control': 'private, no-cache', 'ETag': etag}
         response = Response(data, media_type='image/jpeg', headers=headers)
-        if StaticFiles().is_not_modified(response.headers, request.headers):
+        if _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
             return Response(status_code=304, headers=headers)
         return response
     path = timeline_sheets.sheet_path(contract.timeline_root, id, s)
@@ -869,6 +909,10 @@ def cover(request: Request, code: str = "", thumb: int = 0, front: int = 0,
     path = request.app.state.web_contract.cover_path(code)
     if path is None:
         return JSONResponse({"error": "no cover"}, status_code=404)
+    try:
+        source_version = f"{path.stat().st_mtime_ns:x}"
+    except OSError:
+        source_version = None
     key = path.stem
     if front:
         path = jav_poster_crop.front_path(path)
@@ -880,8 +924,8 @@ def cover(request: Request, code: str = "", thumb: int = 0, front: int = 0,
         service = state.cover_small_thumb_service if thumb == 2 else state.cover_thumb_service
         derived = service.thumbnail(key, path)
         if derived is not None:
-            return _image_response(request, derived, media_type=ENTITY_THUMB_TYPE)
-    return _image_response(request, path, media_type="image/jpeg")
+            return _image_response(request, derived, media_type=ENTITY_THUMB_TYPE, version=source_version)
+    return _image_response(request, path, media_type="image/jpeg", version=source_version)
 
 
 @router.post("/api/cover-crop")
@@ -1519,14 +1563,15 @@ def logo(request: Request, studio: str = "", variant: str = "",
         path, content_type = request.app.state.preview_service.logo(studio, variant)
     except PreviewUnavailable:
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    response = FileResponse(path, media_type=content_type)
-    # Logo 可以缓存，但文件会在人工批准或重新归一后原地替换。固定 URL 若缓存
-    # 一整天，浏览器会继续显示旧图；no-cache 会复用本地副本并用 ETag 重验。
-    response.headers["Cache-Control"] = "public, no-cache"
-    return response
+    # Logo 固定 URL 走 ETag 304 复验；携带与当前版本匹配的 `?v=` 时可强缓存。
+    version = request.app.state.web_contract.logo_version(studio)
+    return _conditional_file_response(
+        request, path, media_type=content_type, public=True, version=version, security_headers=False,
+    )
 
 
-def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True):
+def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True,
+                        request: Request | None = None):
     """站点圆标的取图、挑图、合成与缓存；调用方负责先把地址查出来。
 
     已有圆标先返回，过期刷新在响应发送后执行。
@@ -1601,9 +1646,9 @@ def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True
     if not cached.exists():
         # 取不到就让前端露出下面的地球图标，不要留一个空白圆。
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    result = FileResponse(cached, media_type="image/png", background=background)
-    result.headers["Cache-Control"] = "public, no-cache"
-    return result
+    return _conditional_file_response(
+        request, cached, media_type="image/png", public=True, security_headers=False, background=background,
+    )
 
 
 @router.api_route("/link-mark", methods=["GET", "HEAD"])
@@ -1623,7 +1668,8 @@ def link_mark(request: Request, id: int = 0, args: dict[str, str] = Depends(requ
     if row is None:
         return JSONResponse({"error": "no such link"}, status_code=404)
     return _site_mark_response(state, row["url"], GENERATED_DIR / "link-marks",
-                               allow_fetch=link_status.gone_mark(row["metadata_json"]) is None)
+                               allow_fetch=link_status.gone_mark(row["metadata_json"]) is None,
+                               request=request)
 
 
 @router.api_route("/site-mark", methods=["GET", "HEAD"])
@@ -1650,16 +1696,16 @@ def site_mark(request: Request, source: str = "", domain: str = "",
         # 来源身份使用已核对的原图，保留站点 favicon 的颜色和画布。
         icon = PROJECT_ROOT / "resources" / "site-marks" / f"{source}.png"
         if icon.is_file():
-            result = FileResponse(icon, media_type="image/png")
-            result.headers["Cache-Control"] = "public, no-cache"
-            return result
+            return _conditional_file_response(
+                request, icon, media_type="image/png", public=True, security_headers=False,
+            )
         target = spec["login"]
     else:
         host = domain.casefold().strip().removeprefix("www.").rstrip(".")
         if host not in taste_history.TASTE_DOMAIN_SUFFIXES:
             return JSONResponse({"error": "no such site"}, status_code=404)
         target = f"https://{host}/"
-    return _site_mark_response(request.app.state, target, GENERATED_DIR / "site-marks")
+    return _site_mark_response(request.app.state, target, GENERATED_DIR / "site-marks", request=request)
 
 
 @router.api_route("/entity-image", methods=["GET", "HEAD"])
@@ -1682,11 +1728,15 @@ def entity_image(request: Request, kind: str, id: int, thumb: int = 0,
             moved = request.url.include_query_params(id=target)
             return RedirectResponse(f"{moved.path}?{moved.query}", status_code=307)
         return JSONResponse({"error": "unavailable"}, status_code=404)
+    try:
+        source_version = f"{path.stat().st_mtime_ns:x}"
+    except OSError:
+        source_version = None
     if thumb:
         derived = state.entity_thumb_service.thumbnail(entity_image_key(kind, id), path)
         if derived is not None:
             path, content_type = derived, ENTITY_THUMB_TYPE
-    return _image_response(request, path, media_type=content_type)
+    return _image_response(request, path, media_type=content_type, version=source_version)
 
 
 def current_entity_id(contract, entity_id: int) -> int:

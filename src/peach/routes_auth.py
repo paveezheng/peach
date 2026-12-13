@@ -86,7 +86,7 @@ def _client(request: Request) -> dict:
 
 def valid_session(request: Request, policy: dict, *, require_password: bool = False) -> bool:
     return access.valid_session(policy, request.cookies.get(access.COOKIE, ""), sessions(request),
-                                require_password=require_password, **_client(request))
+                                require_password=require_password, client_info=lambda: _client(request))
 
 
 def _first_query_values(request: Request) -> dict[str, str]:
@@ -420,19 +420,21 @@ async def login_submit(request: Request):
     same_origin(request)
     next_path = safe_next(request.query_params.get("next", "/"))
     try:
-        _login_attempt(request)
+        await run_in_threadpool(_login_attempt, request)
         form = await _login_form(request)
     except HTTPException as exc:
         if not _wants_page(request):
             raise
-        mode, language = login_mode(request), _page_language(request)
+        mode = await run_in_threadpool(login_mode, request)
+        language = _page_language(request)
         return HTMLResponse(login_html(next_path, mode=mode, error=_page_error(exc.detail, language), language=language),
                             status_code=exc.status_code, headers=exc.headers)
     next_path = safe_next((form.get("next") or [next_path])[0])
-    mode, language = login_mode(request), _page_language(request)
+    mode = await run_in_threadpool(login_mode, request)
+    language = _page_language(request)
     token = request.app.state.settings.token
     supplied = (form.get("token") or [""])[0]
-    policy = access.load(request.app.state.settings.access_path)
+    policy = await run_in_threadpool(access.load, request.app.state.settings.access_path)
     # 忘了访问密码时可改用访问口令登录：口令本来就能经 `?t=` 与 X-Token 访问全部接口，这里不多放权限。
     with_token = (bool(token) and policy["mode"] == "password"
                   and hmac.compare_digest(supplied.encode(), token.encode()))
@@ -451,7 +453,7 @@ async def login_submit(request: Request):
         raise HTTPException(400, fields) from None
     response = RedirectResponse(next_path, status_code=303)
     try:
-        set_auth_cookie(response, request, days=days, login=True, with_token=with_token)
+        await run_in_threadpool(set_auth_cookie, response, request, days=days, login=True, with_token=with_token)
     except OSError:
         fields = message_fields("api.auth.sessionNotSaved")
         if _wants_page(request):

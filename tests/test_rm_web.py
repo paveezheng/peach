@@ -1192,6 +1192,7 @@ class WebDataTests(unittest.TestCase):
                 mock.patch.object(web_stats, "LOCATION_ROOT_DECLARATIONS", {"local": (tmp, tmp + "-2")}), \
                 mock.patch.object(web_stats, "translate_ledger_path", side_effect=lambda value: Path(value)), \
                 mock.patch.object(web_stats, "VOLUME_PROBE_SECONDS", 1), \
+                mock.patch.object(media_io, "is_local_non_fuse", return_value=False), \
                 mock.patch.object(media_io.subprocess, "run", side_effect=blocked):
             started = time.monotonic()
             rows = finishes_within(web_stats._storage_volumes, 30)
