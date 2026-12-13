@@ -49,6 +49,7 @@ from .web_catalog import (
     seeded_order,
     tag_is_not_a_performer_name,
     tag_not_hidden,
+    tag_not_hidden_sql,
     video_work_key,
 )
 from .web_state import WebContract
@@ -165,6 +166,17 @@ def _tag_scope_visibility(kind: str, entity_column: str, asset_column: str) -> s
         return ""
     normalized = f"(SELECT normalized_name FROM entity WHERE id={entity_column})"
     return " AND " + tag_not_hidden(asset_column, normalized)
+
+
+def _tag_scope_visibility_sql(connection, kind: str, entity_column: str, asset_column: str) -> tuple[str, list]:
+    """标签资料的资产范围遵守当前用户的隐藏选择（预取快速判据）。"""
+    if kind != "tag":
+        return "", []
+    normalized = f"(SELECT normalized_name FROM entity WHERE id={entity_column})"
+    clause, params = tag_not_hidden_sql(connection, asset_column, normalized)
+    if clause == "1":
+        return "", []
+    return " AND " + clause, list(params)
 
 
 #: 索引页地址 → `entity.kind`。有资料页就该有索引页：只靠女优页上那个名字进事务所页的话，
@@ -369,37 +381,40 @@ def q_entity(contract: WebContract, args):
         # 创作者在关注里的那一面（ADR-0096）：绑在名下的来源和同名等确认的那几组。
         d["follow"] = web_follow.entity_follow(contract, c, d["id"]) if kind == "creator" else None
         d["pending_work"] = pending_work(contract, c, kind, d["id"])
-        scope = scope_predicate(kind, "ae.entity_id") + _tag_scope_visibility(kind, "ae.entity_id", "a.id")
+        scope_vis_rep, scope_vis_rep_params = _tag_scope_visibility_sql(c, kind, "ae2.entity_id", "a2.id")
+        scope_vis_main, scope_vis_main_params = _tag_scope_visibility_sql(c, kind, "ae.entity_id", "a.id")
+        scope = scope_predicate(kind, "ae.entity_id") + scope_vis_main
         count, rep = c.execute(
             "SELECT count(DISTINCT " + video_work_key(contract, c) + "),"
             "(SELECT a2.id FROM asset_entity ae2 CROSS JOIN asset a2 ON a2.id=ae2.asset_id "
-            " WHERE " + scope_predicate(kind, "ae2.entity_id") +
-            _tag_scope_visibility(kind, "ae2.entity_id", "a2.id") +
+            " WHERE " + scope_predicate(kind, "ae2.entity_id") + scope_vis_rep +
             " AND a2.medium='video' AND a2.snapshot_path IS NOT NULL " +
             (" AND " + solo_performer_clause("a2.id", "ae2.entity_id") if kind == "performer" else "") +
             " ORDER BY a2.size DESC LIMIT 1) "
             "FROM asset_entity ae JOIN asset a ON a.id=ae.asset_id "
-            "WHERE " + scope + " AND " + COUNTED_VIDEO, (d["id"], d["id"]),
+            "WHERE " + scope + " AND " + COUNTED_VIDEO,
+            (d["id"], *scope_vis_rep_params, d["id"], *scope_vis_main_params),
         ).fetchone()
         d["asset_count"] = count
         d["representative_asset_id"] = rep
         if kind == "series":
             _attach_series_covers(contract, c, [d], "id")
         d["avatar_focus"] = contract.avatar_focus(kind, d["id"])
+        tag_scope_vis, tag_scope_vis_params = _tag_scope_visibility_sql(c, kind, "scope.entity_id", "a.id")
+        entity_tag_vis, entity_tag_vis_params = tag_not_hidden_sql(c, "scope.asset_id", "tag.normalized_name")
         d["tags"] = [dict(r) for r in c.execute(
             "SELECT tag.id,tag.canonical_name k,count(DISTINCT " + video_work_key(contract, c) + ") n "
             "FROM asset_entity scope "
             "JOIN asset_entity tagged ON tagged.asset_id=scope.asset_id "
             "JOIN entity tag ON tag.id=tagged.entity_id "
             "JOIN asset a ON a.id=scope.asset_id "
-            "WHERE " + scope_predicate(kind, "scope.entity_id") +
-            _tag_scope_visibility(kind, "scope.entity_id", "a.id") +
+            "WHERE " + scope_predicate(kind, "scope.entity_id") + tag_scope_vis +
             " AND " + COUNTED_VIDEO + " AND tag.kind='tag' "
             "AND " + tag_is_not_a_performer_name("tag.normalized_name") + " "
             f"AND tag.canonical_name NOT IN ({','.join('?' for _ in LENGTH_TAGS)}) "
-            "AND " + tag_not_hidden("scope.asset_id", "tag.normalized_name") + " "
+            f"AND {entity_tag_vis} "
             "GROUP BY tag.id,tag.canonical_name ORDER BY n DESC,tag.canonical_name LIMIT 36",
-            (d["id"], *sorted(LENGTH_TAGS)),
+            (d["id"], *tag_scope_vis_params, *sorted(LENGTH_TAGS), *entity_tag_vis_params),
         )]
         # 那排圆头像，事务所页问的是另一个问题。别的资料页问「谁和这条实体同台」，
         # 事务所页问「这家有哪些人」——共演者对它没有意义，它自己一部片都没拍。
@@ -823,7 +838,7 @@ def _attach_index_favorites(connection, rows: list[dict]) -> None:
 
 #: 索引页账本那一段读到的表：计数与代表作、分类、事务所成员与官网、片商旗下 label、
 #: 订阅状态，以及收藏（存在 `profile` 里，按别名与重定向解析成规范实体）。
-INDEX_TABLES = ("asset", "asset_entity", "asset_tag", "asset_tag_preference", "entity",
+INDEX_TABLES = ("asset_catalog", "asset_entity", "asset_tag", "asset_tag_preference", "entity",
                 "entity_alias", "entity_redirect", "entity_classification", "entity_external_ref",
                 "entity_identity_link", "entity_link", "entity_membership", "label_maker",
                 "feed_source", "follow_source", "profile")
@@ -901,25 +916,35 @@ def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort=""
             # 片商按合计排，旗下 label 的片都归它（ADR-0051 修订）；有上级的 label 不单列，
             # 从片商页的名册进去。搜索时照常列出所有叫这个名字的，找 label 不必先猜它归谁。
             # 从 entity 出发：自己一部片都没挂、片全在旗下的片商（妄想族）也要出现。
-            # 两个子查询都用 `CROSS JOIN` 钉住连接顺序，原因见 `scope_predicate`：交给规划器
-            # 的话，代表作那句每家片商都把全部有截图的视频回查一遍，一百多家叠起来要两秒多。
+            # 用 MATERIALIZED CTE 固定递归计数只算一次（原外层 WHERE n>0 会把子查询展平重算两遍），
+            # 且把昂贵的代表作 `rep` 推迟到 LIMIT/OFFSET 截断后的当前页再算。
             scope = scope_predicate("studio", "ae.entity_id", "e.id")
-            sql = ("SELECT * FROM (SELECT e.id entity_id,e.canonical_name k,"
-                   "json_extract(e.metadata_json,'$.user_created') IS 1 user_created,"
-                   "(SELECT count(DISTINCT " + video_work_key(contract, c) + ") FROM asset_entity ae"
-                   " CROSS JOIN asset a ON a.id=ae.asset_id WHERE " + COUNTED_VIDEO + " AND " + scope + ") n,"
-                   "(SELECT a2.id FROM asset_entity ae CROSS JOIN asset a2 ON a2.id=ae.asset_id "
-                   " WHERE " + scope + " AND a2.medium='video' AND a2.snapshot_path IS NOT NULL "
-                   " ORDER BY COALESCE(a2.play_count,0) DESC,COALESCE(a2.play_seconds,0) DESC,"
-                   " COALESCE(a2.width,0)*COALESCE(a2.height,0) DESC,a2.size DESC LIMIT 1) rep "
-                   "FROM entity e WHERE e.kind='studio' AND " + hidden_clause + " ")
+            page_scope = scope_predicate("studio", "ae.entity_id", "p.entity_id")
             par = []
+            extra = ""
             if q:
-                sql += "AND e.canonical_name LIKE ? "; par.append(f"%{q}%")
+                extra = "AND e.canonical_name LIKE ? "
+                par.append(f"%{q}%")
             else:
-                sql += "AND NOT EXISTS (SELECT 1 FROM label_maker lm WHERE lm.label_id=e.id) "
+                extra = "AND NOT EXISTS (SELECT 1 FROM label_maker lm WHERE lm.label_id=e.id) "
             order = _index_order(sort, "n DESC,k")
-            sql += f") WHERE n>0 OR user_created ORDER BY {order} LIMIT ? OFFSET ?"
+            sql = (
+                "WITH studio_counts AS MATERIALIZED ("
+                "SELECT e.id entity_id,e.canonical_name k,"
+                "json_extract(e.metadata_json,'$.user_created') IS 1 user_created,"
+                "(SELECT count(DISTINCT " + video_work_key(contract, c) + ") FROM asset_entity ae"
+                " CROSS JOIN asset a ON a.id=ae.asset_id WHERE " + COUNTED_VIDEO + " AND " + scope + ") n "
+                "FROM entity e WHERE e.kind='studio' AND " + hidden_clause + " " + extra + "), "
+                "page AS MATERIALIZED ("
+                "SELECT entity_id,k,user_created,n FROM studio_counts "
+                f"WHERE n>0 OR user_created ORDER BY {order} LIMIT ? OFFSET ?) "
+                "SELECT p.entity_id,p.k,p.user_created,p.n,"
+                "(SELECT a2.id FROM asset_entity ae CROSS JOIN asset a2 ON a2.id=ae.asset_id "
+                " WHERE " + page_scope + " AND a2.medium='video' AND a2.snapshot_path IS NOT NULL "
+                " ORDER BY COALESCE(a2.play_count,0) DESC,COALESCE(a2.play_seconds,0) DESC,"
+                " COALESCE(a2.width,0)*COALESCE(a2.height,0) DESC,a2.size DESC LIMIT 1) rep "
+                f"FROM page p ORDER BY {order}"
+            )
             par.extend((limit + 1, offset))
             rows = [dict(r) for r in c.execute(sql, par)]
             has_more = len(rows) > limit
@@ -956,14 +981,16 @@ def _index_rows(contract: WebContract, kind, q, limit, offset, category, sort=""
             category_counts = entity_classification.counts(c,entity_kind,q,COUNTED_VIDEO,
                                                            roster_hidden('e') + '=0')
         else:
+            tag_vis, tag_vis_params = tag_not_hidden_sql(c, "ae.asset_id", "e.normalized_name")
+            tag_join_vis = f" AND {tag_vis}" if tag_vis != "1" else ""
             sql = ("SELECT e.id entity_id,e.canonical_name k,count(DISTINCT CASE WHEN a.id IS NOT NULL THEN "
                    + video_work_key(contract, c) + " END) n "
-                   "FROM entity e LEFT JOIN asset_entity ae ON e.id=ae.entity_id "
-                   "AND " + tag_not_hidden("ae.asset_id", "e.normalized_name") + " "
+                   "FROM entity e LEFT JOIN asset_entity ae ON e.id=ae.entity_id"
+                   + tag_join_vis + " "
                    "LEFT JOIN asset a ON a.id=ae.asset_id AND " + COUNTED_VIDEO + " WHERE e.kind='tag' "
                    f"AND e.canonical_name NOT IN ({','.join('?' for _ in LENGTH_TAGS)}) "
                    "AND " + tag_is_not_a_performer_name("e.normalized_name") + " ")
-            par = sorted(LENGTH_TAGS)
+            par = [*tag_vis_params, *sorted(LENGTH_TAGS)]
             if q: sql += "AND e.canonical_name LIKE ? "; par.append(f"%{q}%")
             order = _index_order(sort, "n DESC")
             sql += ("GROUP BY e.id,e.canonical_name HAVING n>0 OR "
@@ -996,9 +1023,9 @@ def _decorate_index(contract: WebContract, kind, rows, has_more, category_counts
             row_kind = row.get('entity_kind',entity_kind)
             row["has_image"] = contract.has_entity_image(row_kind, row.get("entity_id"))
             row["image_version"] = contract.entity_image_version(row_kind, row.get("entity_id"))
-        attach_avatar_availability(contract, rows)
-        if entity_kind == "series" and rows:
-            with contract.read_connection() as connection:
+        with contract.read_connection() as connection:
+            attach_avatar_availability(contract, rows)
+            if entity_kind == "series" and rows:
                 _attach_series_covers(contract, connection, rows, "entity_id")
         #: 索引页的大图版式把头像裁成竖幅，几何居中会切掉脸。取景与资料页大图同一份
         #: sidecar、同一个换算，只是这里按行取；读的是文件，所以放在连接之外。
@@ -1120,22 +1147,30 @@ def _suggest_entity_rows(connection, params, work_key):
     """直接挂着作品的实体，按名下作品数排，前缀命中的排在前面。"""
     length_keys = {f"lt{index}": tag for index, tag in enumerate(sorted(LENGTH_TAGS))}
     kinds = ",".join(f"'{kind}'" for kind in SUGGEST_ENTITY_KINDS)
+    tag_vis, tag_vis_params = tag_not_hidden_sql(
+        connection, "ae.asset_id", "me.normalized_name", param_prefix="htag",
+    )
+    tag_vis_clause = f" AND (me.kind<>'tag' OR {tag_vis})" if tag_vis != "1" else ""
     sql = (
-        "SELECT e.kind kind, e.id entity_id, e.canonical_name k, count(DISTINCT " + work_key + ") n, "
+        "WITH matched_entities AS MATERIALIZED ("
+        "SELECT e.id entity_id, e.kind kind, e.canonical_name k, e.normalized_name normalized_name, "
         + SUGGEST_MATCHED + " FROM entity e "
-        "JOIN asset_entity ae ON ae.entity_id=e.id JOIN asset a ON a.id=ae.asset_id "
-        "WHERE " + VISIBLE_CATALOG_ASSET + f" AND e.kind IN ({kinds}) "
-        "AND " + SUGGEST_ENTITY_MATCH + " "
+        f"WHERE e.kind IN ({kinds}) AND " + SUGGEST_ENTITY_MATCH + " "
         # 标签沿用标签榜的可见性：时长标签是筛选控件而不是词，与女优同名的标签是
         # 另一个身份的冒充，被隐藏的标签用户已经说过不想看见。
         "AND (e.kind<>'tag' OR (e.canonical_name NOT IN ("
         + ",".join(f":{key}" for key in length_keys) + ") AND "
-        + tag_is_not_a_performer_name("e.normalized_name") + " AND "
-        + tag_not_hidden("ae.asset_id", "e.normalized_name") + ")) "
-        "GROUP BY e.id ORDER BY "
-        "CASE WHEN e.canonical_name LIKE :prefix THEN 0 ELSE 1 END, n DESC, e.canonical_name"
+        + tag_is_not_a_performer_name("e.normalized_name") + "))"
+        ") "
+        "SELECT me.kind kind, me.entity_id entity_id, me.k k, count(DISTINCT " + work_key + ") n, me.matched matched "
+        "FROM matched_entities me "
+        "CROSS JOIN asset_entity ae ON ae.entity_id=me.entity_id "
+        "JOIN asset a ON a.id=ae.asset_id "
+        "WHERE " + VISIBLE_CATALOG_ASSET + tag_vis_clause + " "
+        "GROUP BY me.entity_id ORDER BY "
+        "CASE WHEN me.k LIKE :prefix THEN 0 ELSE 1 END, n DESC, me.k"
     )
-    return connection.execute(sql, {**params, **length_keys}).fetchall()
+    return connection.execute(sql, {**params, **length_keys, **tag_vis_params}).fetchall()
 
 
 def _suggest_agency_rows(connection, params, work_key):
@@ -1149,7 +1184,8 @@ def _suggest_agency_rows(connection, params, work_key):
     命中十几家，补全要等两三秒。
     """
     sql = (
-        "SELECT * FROM (SELECT 'agency' kind, e.id entity_id, e.canonical_name k, "
+        "WITH agency_counts AS MATERIALIZED ("
+        "SELECT 'agency' kind, e.id entity_id, e.canonical_name k, "
         "(SELECT count(DISTINCT " + work_key + ") FROM asset_entity ae "
         " CROSS JOIN asset a ON a.id=ae.asset_id WHERE " + VISIBLE_CATALOG_ASSET + " AND "
         + scope_predicate("agency", "ae.entity_id", "e.id") + ") n, "
@@ -1159,7 +1195,8 @@ def _suggest_agency_rows(connection, params, work_key):
         + ",".join(f"'{host}'" for host in ARCHIVE_HOSTS) + ")"
         " ORDER BY l.id LIMIT 1) mark, "
         + SUGGEST_MATCHED + " FROM entity e WHERE e.kind='agency' AND "
-        + SUGGEST_ENTITY_MATCH + ") WHERE n>0 "
+        + SUGGEST_ENTITY_MATCH + ") "
+        "SELECT kind, entity_id, k, n, mark, matched FROM agency_counts WHERE n>0 "
         "ORDER BY CASE WHEN k LIKE :prefix THEN 0 ELSE 1 END, n DESC, k"
     )
     return connection.execute(sql, params).fetchall()
@@ -1184,6 +1221,33 @@ SUGGEST_WORK_KEY = ("COALESCE(NULLIF(normalise_code_key(a.code),''),"
 SUGGEST_WORK_COPY_ORDER = "a.snapshot_path IS NULL,a.code IS NOT normalise_code_key(a.code),a.id"
 
 
+def _suggest_asset_rows_and_total(connection, params, limit):
+    """单次扫描取作品补全页与去重总数，并将 `JAV_ASSET_PREDICATE` 推迟到最终 <=limit 行。"""
+    tier = ("CASE WHEN a.code LIKE :prefix THEN 0 WHEN " + SUGGEST_ASSET_NAMED
+            + " THEN 1 ELSE 2 END")
+    sql = (
+        "WITH deduped AS ("
+        "SELECT a.id id, COALESCE(a.code,'') code, COALESCE(a.catalog_title,'') title, "
+        "COALESCE(a.name,'') name, a.snapshot_path snapshot_path, " + tier + " tier, "
+        "COALESCE(a.play_count,0) plays, ROW_NUMBER() OVER (PARTITION BY " + SUGGEST_WORK_KEY
+        + " ORDER BY " + tier + ", COALESCE(a.play_count,0) DESC, " + SUGGEST_WORK_COPY_ORDER
+        + ") copy FROM asset a WHERE " + VISIBLE_CATALOG_ASSET + " AND " + SUGGEST_ASSET_MATCH
+        + "), works AS ("
+        "SELECT id, code, title, name, snapshot_path, tier, plays, "
+        "COUNT(*) OVER () AS total_works FROM deduped WHERE copy=1"
+        "), page AS MATERIALIZED ("
+        "SELECT id, code, title, name, snapshot_path, tier, plays, total_works "
+        "FROM works ORDER BY tier, plays DESC, id DESC LIMIT :limit"
+        ") "
+        "SELECT p.id, p.code, p.title, p.name, p.snapshot_path, "
+        "CASE WHEN " + JAV_ASSET_PREDICATE + " THEN 1 ELSE 0 END is_jav, p.total_works "
+        "FROM page p JOIN asset a ON a.id=p.id ORDER BY p.tier, p.plays DESC, p.id DESC"
+    )
+    rows = connection.execute(sql, {**params, "limit": limit}).fetchall()
+    total = int(rows[0]["total_works"]) if rows else 0
+    return rows, total
+
+
 def _suggest_asset_rows(connection, params, limit):
     """作品这一组给的是「打开这一条」，不是一个搜索词。
 
@@ -1198,19 +1262,8 @@ def _suggest_asset_rows(connection, params, limit):
     一部作品只占一格（`SUGGEST_WORK_KEY`）：真实账本上 IPVR-050 存着三个文件，逐行
     列出来就是三张一样的封面。出面的是播得最多的那份，打开的就是用户一直在看的文件。
     """
-    tier = ("CASE WHEN a.code LIKE :prefix THEN 0 WHEN " + SUGGEST_ASSET_NAMED
-            + " THEN 1 ELSE 2 END")
-    sql = (
-        "SELECT id, code, title, name, snapshot_path, is_jav FROM (SELECT a.id id, "
-        "CASE WHEN " + JAV_ASSET_PREDICATE + " THEN 1 ELSE 0 END is_jav, "
-        "COALESCE(a.code,'') code, COALESCE(a.catalog_title,'') title, "
-        "COALESCE(a.name,'') name, a.snapshot_path snapshot_path, " + tier + " tier, "
-        "COALESCE(a.play_count,0) plays, ROW_NUMBER() OVER (PARTITION BY " + SUGGEST_WORK_KEY
-        + " ORDER BY " + tier + ", COALESCE(a.play_count,0) DESC, " + SUGGEST_WORK_COPY_ORDER
-        + ") copy FROM asset a WHERE " + VISIBLE_CATALOG_ASSET + " AND " + SUGGEST_ASSET_MATCH
-        + ") WHERE copy=1 ORDER BY tier, plays DESC, id DESC LIMIT :limit"
-    )
-    return connection.execute(sql, {**params, "limit": limit}).fetchall()
+    rows, _ = _suggest_asset_rows_and_total(connection, params, limit)
+    return rows
 
 
 def _suggest_asset_total(connection, params) -> int:
@@ -1386,8 +1439,9 @@ def q_suggest(contract: WebContract, q: str, limit: int = SUGGEST_GROUP_LIMIT,
         for kind in SUGGEST_PEOPLE:
             _suggest_faces(contract, connection, kind, buckets.get(kind, []))
         if "asset" in wanted:
-            assets = [dict(row) for row in _suggest_asset_rows(connection, params, per_group)]
-            totals["asset"] = _suggest_asset_total(connection, params) if assets else 0
+            raw_assets, total_assets = _suggest_asset_rows_and_total(connection, params, per_group)
+            assets = [dict(row) for row in raw_assets]
+            totals["asset"] = total_assets
     if assets:
         buckets["asset"] = _suggest_works(contract, assets)
     people = [item for kind in SUGGEST_PEOPLE for item in buckets.get(kind, [])]

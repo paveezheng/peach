@@ -14,7 +14,9 @@ import json
 import random
 import re
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
@@ -211,6 +213,89 @@ def tag_not_hidden(asset: str, tag: str) -> str:
             "WHERE owner.kind='tag' AND al.normalized_alias=tag_visibility.name)))")
 
 
+_HIDDEN_TAG_STATE_LOCK = threading.Lock()
+_HIDDEN_TAG_STATE_CACHE: OrderedDict[tuple, tuple[tuple[str, ...], bool]] = OrderedDict()
+_HIDDEN_TAG_STATE_MAX = 32
+_HIDDEN_TAG_TABLES = ("entity", "entity_alias", "asset_tag_preference")
+
+
+def _hidden_tag_state(connection) -> tuple[tuple[str, ...], bool] | None:
+    """读取并按修订号缓存「全局隐藏标签归一化名集合」和「是否存在单作品隐藏偏好」。"""
+    cache_key = entities.ledger_revision_key(connection, _HIDDEN_TAG_TABLES)
+    if cache_key is not None:
+        with _HIDDEN_TAG_STATE_LOCK:
+            cached = _HIDDEN_TAG_STATE_CACHE.get(cache_key)
+            if cached is not None:
+                _HIDDEN_TAG_STATE_CACHE.move_to_end(cache_key)
+                return cached
+    try:
+        hidden_names = tuple(sorted({
+            str(row[0]) for row in connection.execute(
+                "SELECT e.normalized_name FROM entity e "
+                "WHERE e.kind='tag' AND json_extract(e.metadata_json,'$.user_tag_hidden')=1 "
+                "AND e.normalized_name IS NOT NULL "
+                "UNION "
+                "SELECT al.normalized_alias FROM entity_alias al "
+                "JOIN entity e ON e.id=al.entity_id "
+                "WHERE e.kind='tag' AND json_extract(e.metadata_json,'$.user_tag_hidden')=1 "
+                "AND al.normalized_alias IS NOT NULL"
+            )
+        }))
+        has_asset_hidden = bool(connection.execute(
+            f"SELECT 1 FROM asset_tag_preference WHERE profile_id='{DEFAULT_PROFILE_ID}' "
+            "AND hidden=1 LIMIT 1"
+        ).fetchone())
+    except sqlite3.OperationalError:
+        return None
+    state = (hidden_names, has_asset_hidden)
+    if cache_key is not None:
+        with _HIDDEN_TAG_STATE_LOCK:
+            _HIDDEN_TAG_STATE_CACHE[cache_key] = state
+            _HIDDEN_TAG_STATE_CACHE.move_to_end(cache_key)
+            while len(_HIDDEN_TAG_STATE_CACHE) > _HIDDEN_TAG_STATE_MAX:
+                _HIDDEN_TAG_STATE_CACHE.popitem(last=False)
+    return state
+
+
+def tag_not_hidden_sql(
+    connection, asset: str, tag: str, *, param_prefix: str | None = None
+) -> tuple[str, list | dict]:
+    """与 `tag_not_hidden` 语义等价的快速 SQL 判据：消除每行一次的五表 UNION 相关子查询。
+
+    没有任何全局隐藏或单作品隐藏时直接退化为常量 `1`；存在全局隐藏时改用预取集合的
+    `NOT IN`（按修订号缓存），存在单作品隐藏时才保留主键定位的 `asset_tag_preference` 检查。
+    """
+    empty: list | dict = {} if param_prefix is not None else []
+    state = _hidden_tag_state(connection)
+    if state is None:
+        return tag_not_hidden(asset, tag), empty
+    hidden_names, has_asset_hidden = state
+    clauses: list[str] = []
+    params_list: list[str] = []
+    params_dict: dict[str, str] = {}
+    if has_asset_hidden and asset.strip().upper() != "NULL":
+        clauses.append("NOT " + tag_hidden_on_asset(asset, tag))
+    if hidden_names:
+        if param_prefix is not None:
+            placeholders = []
+            for idx, name in enumerate(hidden_names):
+                key = f"{param_prefix}{idx}"
+                placeholders.append(f":{key}")
+                params_dict[key] = name
+            marks = ",".join(placeholders)
+        else:
+            marks = ",".join("?" for _ in hidden_names)
+            params_list.extend(hidden_names)
+        if "" in hidden_names:
+            clauses.append(f"({tag} IS NULL OR {tag} NOT IN ({marks}))")
+        else:
+            clauses.append(f"COALESCE({tag},'') NOT IN ({marks})")
+    if not clauses:
+        return "1", empty
+    clause = clauses[0] if len(clauses) == 1 else "(" + " AND ".join(clauses) + ")"
+    return clause, (params_dict if param_prefix is not None else params_list)
+
+
 #: 「未归属」是一个真实的集合，不是详情页上的一句说明文字：22509 部视频里 4566 部
 #: 没有任何署名人。判据和卡片署名同源（`cardIdentity` 取 creator 或 performer），
 #: 所以卡片上写着「未归属」的每一条，点进这个集合都必须在里面。厂牌和系列不算归属：
@@ -274,15 +359,16 @@ def region_facet_rows(rows) -> list[dict]:
     return out
 
 
-def _entity_asset_filter(connection, kind: str, name: str) -> tuple[str, list[int]]:
+def _entity_asset_filter(connection, kind: str, name: str) -> tuple[str, list]:
     """名称按资料页身份解析，作品范围包含旗下厂牌或事务所成员。"""
-    from .web_entity import _tag_scope_visibility, scope_predicate
+    from .web_entity import _tag_scope_visibility_sql, scope_predicate
 
     entity = resolve_entity(connection, kind, name)
     if entity is None:
         return "0", []
-    predicate = scope_predicate(kind, "scoped.entity_id") + _tag_scope_visibility(kind, "scoped.entity_id", "scoped.asset_id")
-    return f"a.id IN (SELECT scoped.asset_id FROM asset_entity scoped WHERE {predicate})", [entity["id"]]
+    vis_clause, vis_params = _tag_scope_visibility_sql(connection, kind, "scoped.entity_id", "scoped.asset_id")
+    predicate = scope_predicate(kind, "scoped.entity_id") + vis_clause
+    return f"a.id IN (SELECT scoped.asset_id FROM asset_entity scoped WHERE {predicate})", [entity["id"], *vis_params]
 
 
 def _canonical_tag_names(contract, names):
@@ -457,9 +543,19 @@ def _catalog_keyword_filter(contract, query):
         # 事务所名不在 FTS 索引里，也不该进去：`asset_search` 索引的是作品自己的
         # 文字和它名下的实体名，而事务所隔着一层成员关系。搜「Capsule Agency」
         # 要能出这家人的片，所以在这里并联一条成员关系的判据。
+        # 写成单一 `a.id IN (FTS UNION 事务所成员)` 而非 `OR EXISTS(...)`：
+        # `OR` 会让 SQLite 放弃 FTS5 索引转而全表扫描 `asset`，`UNION` 则让两侧
+        # 各自走索引收齐候选 id 再按主键回查 `asset`。
         where.append(
-            "(a.id IN (SELECT asset_id FROM asset_search WHERE asset_search MATCH ?)"
-            " OR " + AGENCY_SEARCH_CLAUSE + ")"
+            "a.id IN ("
+            "SELECT asset_id FROM asset_search WHERE asset_search MATCH ? "
+            "UNION "
+            "SELECT ae.asset_id FROM entity agency "
+            "JOIN entity_membership m ON m.agency_id=agency.id "
+            "JOIN asset_entity ae ON ae.entity_id=m.member_id "
+            "WHERE agency.kind='agency' "
+            "AND (agency.canonical_name LIKE ? OR EXISTS(SELECT 1 FROM entity_alias al "
+            "WHERE al.entity_id=agency.id AND al.alias LIKE ?)))"
         )
         par.append('"' + query.replace('"', '""') + '"')
         par += [f"%{query}%"] * 2
@@ -494,21 +590,39 @@ def _catalog_tag_filter(contract, args):
         # 旧书签里的出演者标记还是旧前缀，先换成现在的写法（ADR-0162）。
         tags = [current_tag(x) for x in args["tag"].split(",") if x]
         tags = _canonical_tag_names(contract, tags)
-        tag_clause = (
-            "(a.id IN (SELECT ae.asset_id FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
-            "WHERE e.kind='tag' AND e.canonical_name=? UNION "
-            "SELECT t.asset_id FROM asset_tag t WHERE t.tag=?) AND "
-            + tag_not_hidden("a.id", "?") + ")"
-        )
-        if args.get("tag_match") == "any" and len(tags) > 1:
-            where.append("(" + " OR ".join(tag_clause for _ in tags) + ")")
-            for tag in tags:
-                par.extend((tag, tag, normalize_entity_name(tag)))
+        with contract.read_connection() as connection:
+            state = _hidden_tag_state(connection)
+        clauses: list[str] = []
+        clause_params: list = []
+        for tag in tags:
+            normalized = normalize_entity_name(tag)
+            if state is not None:
+                hidden_names, has_asset_hidden = state
+                if normalized in hidden_names:
+                    clauses.append("0")
+                    continue
+                extra = (" AND NOT " + tag_hidden_on_asset("a.id", "?")) if has_asset_hidden else ""
+                clauses.append(
+                    "(a.id IN (SELECT ae.asset_id FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
+                    "WHERE e.kind='tag' AND e.canonical_name=? UNION "
+                    f"SELECT t.asset_id FROM asset_tag t WHERE t.tag=?){extra})"
+                )
+                clause_params.extend((tag, tag, *((normalized,) if has_asset_hidden else ())))
+            else:
+                clauses.append(
+                    "(a.id IN (SELECT ae.asset_id FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
+                    "WHERE e.kind='tag' AND e.canonical_name=? UNION "
+                    "SELECT t.asset_id FROM asset_tag t WHERE t.tag=?) AND "
+                    + tag_not_hidden("a.id", "?") + ")"
+                )
+                clause_params.extend((tag, tag, normalized))
+        if args.get("tag_match") == "any" and len(clauses) > 1:
+            where.append("(" + " OR ".join(clauses) + ")")
+            par.extend(clause_params)
         else:
             # 默认保持原有组合语义：逗号分隔的标签必须全部满足。
-            for tag in tags:
-                where.append(tag_clause)
-                par.extend((tag, tag, normalize_entity_name(tag)))
+            where.extend(clauses)
+            par.extend(clause_params)
     return where, par
 
 
@@ -668,11 +782,28 @@ def q_items(contract: WebContract, args, *, playback_queue=False, assignment=Fal
     off = max(0, int(args.get("offset", 0)))
     include_total = args.get("count", "1") != "0"
     fetch_limit = lim if include_total else lim + 1
-    sql = CATALOG_LIST_SELECT + "FROM asset a WHERE " + " AND ".join(where) + f" ORDER BY {order} LIMIT ? OFFSET ?"
+    where_sql = " AND ".join(where)
+    # 两阶段分页：先只按筛选与排序取出当前页 id，再按主键批量补齐展示列（含产地相关子查询、
+    # infer_region 与稍后看标记），避免全量排序/翻页阶段对每一行候选重复执行昂贵标量表达式。
     with contract.read_connection() as c:
-        rows = [dict(r) for r in c.execute(sql, par + [fetch_limit, off])]
-        has_more = len(rows) > lim if not include_total else None
-        rows = rows[:lim]
+        id_rows = c.execute(
+            f"SELECT a.id FROM asset a WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+            [*par, fetch_limit, off],
+        ).fetchall()
+        has_more = len(id_rows) > lim if not include_total else None
+        page_ids = [int(row[0]) for row in id_rows[:lim]]
+        if page_ids:
+            marks = ",".join("?" for _ in page_ids)
+            by_id = {
+                int(row["id"]): dict(row)
+                for row in c.execute(
+                    CATALOG_LIST_SELECT + f"FROM asset a WHERE a.id IN ({marks})",
+                    page_ids,
+                )
+            }
+            rows = [by_id[asset_id] for asset_id in page_ids if asset_id in by_id]
+        else:
+            rows = []
         # 条数和体积同一次聚合出来：回收站卡片要说的是「清空能腾出多少」，
         # 为它单独再发一次请求只是把同一条 WHERE 又跑一遍。
         cnt, total_bytes, work_total = (
@@ -765,9 +896,10 @@ def attach_studio_refs(contract: WebContract, rows: list[dict]) -> None:
 
 def con_tags(contract: WebContract, ids, qm):
     with contract.read_connection() as c:
+        visible, vis_params = tag_not_hidden_sql(c, 't.asset_id', 'peach_normalize(t.tag)')
         rows = c.execute(
-            f"SELECT t.asset_id,t.tag FROM asset_tag t WHERE t.asset_id IN ({qm}) AND "
-            + tag_not_hidden('t.asset_id', 'peach_normalize(t.tag)'), ids).fetchall()
+            f"SELECT t.asset_id,t.tag FROM asset_tag t WHERE t.asset_id IN ({qm}) AND {visible}",
+            [*ids, *vis_params]).fetchall()
         return visible_identity_data(c, [], rows, tag_column=1)[1]
 
 
@@ -790,13 +922,14 @@ def visible_identity_data(connection, canonical, legacy, *, tag_column=0):
 def con_entities(contract: WebContract, ids, qm):
     with contract.read_connection() as connection:
         excluded = entities.male_performer_ids(connection)
+        visible, vis_params = tag_not_hidden_sql(connection, 'ae.asset_id', 'e.normalized_name')
         rows = connection.execute(
             f"SELECT DISTINCT ae.asset_id,e.id,e.kind,e.canonical_name "
             f"FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
             f"WHERE ae.asset_id IN ({qm}) "
             "AND e.kind IN ('tag','performer','creator','studio','series') "
-            "AND (e.kind<>'tag' OR " + tag_not_hidden('ae.asset_id', 'e.normalized_name') + ') '
-            "ORDER BY ae.asset_id,e.kind,e.canonical_name", ids,
+            f"AND (e.kind<>'tag' OR {visible}) "
+            "ORDER BY ae.asset_id,e.kind,e.canonical_name", [*ids, *vis_params],
         ).fetchall()
         return [row for row in rows if row[1] not in excluded]
 
@@ -1402,18 +1535,18 @@ def q_item(contract: WebContract, aid):
                 "SELECT id FROM follow_item WHERE asset_id=? ORDER BY id LIMIT 1", (aid,),
             ).fetchone()
             d["follow_item_id"] = int(row[0]) if row else None
+        legacy_vis, legacy_vis_params = tag_not_hidden_sql(c, "t.asset_id", "peach_normalize(t.tag)")
         legacy_rows = list(c.execute(
-            "SELECT t.tag,t.source FROM asset_tag t WHERE t.asset_id=? AND "
-            + tag_not_hidden("t.asset_id", "peach_normalize(t.tag)")
-            + " ORDER BY t.tag", (aid,),
+            f"SELECT t.tag,t.source FROM asset_tag t WHERE t.asset_id=? AND {legacy_vis} ORDER BY t.tag",
+            [aid, *legacy_vis_params],
         ))
+        canon_vis, canon_vis_params = tag_not_hidden_sql(c, "ae.asset_id", "e.normalized_name")
         canonical = list(c.execute(
             "SELECT DISTINCT e.id,e.kind,e.canonical_name FROM asset_entity ae "
             "JOIN entity e ON e.id=ae.entity_id WHERE ae.asset_id=? "
             "AND e.kind IN ('tag','performer','creator','studio','series') "
-            "AND (e.kind<>'tag' OR "
-            + tag_not_hidden("ae.asset_id", "e.normalized_name") + ") "
-            "ORDER BY e.kind,e.canonical_name", (aid,),
+            f"AND (e.kind<>'tag' OR {canon_vis}) "
+            "ORDER BY e.kind,e.canonical_name", [aid, *canon_vis_params],
         ))
         canonical, legacy_rows = visible_identity_data(c, canonical, legacy_rows)
         makers = label_makers(contract, c, aid)
@@ -1561,9 +1694,10 @@ def q_related(contract: WebContract, aid, limit=24):
                 "ctx_orient,snapshot_path,play_count,leave_ratio,feedback,disposal,o_count")
         source_entity_ids = [row[0] for row in source_entities]
         source_marks = ",".join("?" * len(source_entity_ids))
+        # 两阶段取数：最多 4000 条候选只取去重与 MMR 打分必需的 5 列，避免为未中选的
+        # 数千条候选反复执行 `EFFECTIVE_REGION_SQL` 与宽列读取；最终入选的 <=limit 条再按主键补齐。
         candidate_rows = [dict(row) for row in c.execute(
-            f"SELECT {COLS},a.release_date,a.region,"
-            f"{EFFECTIVE_REGION_SQL} AS effective_region "
+            "SELECT a.id,a.code,a.name,a.duration,a.release_date "
             "FROM asset a JOIN asset_entity shared "
             "ON shared.asset_id=a.id WHERE a.medium='video' AND a.id<>? "
             "AND (a.feedback IS NULL OR a.feedback<>'dislike') AND a.disposal IS NULL "
@@ -1601,6 +1735,23 @@ def q_related(contract: WebContract, aid, limit=24):
             row["_entity_kinds"] = tuple(row["entities"])
             row.pop("entities", None)
             row.pop("year", None)
+        if picked:
+            picked_ids = [row["id"] for row in picked]
+            picked_marks = ",".join("?" * len(picked_ids))
+            hydrated = {
+                int(row["id"]): dict(row)
+                for row in c.execute(
+                    f"SELECT {COLS},a.release_date,a.region,"
+                    f"{EFFECTIVE_REGION_SQL} AS effective_region "
+                    f"FROM asset a WHERE a.id IN ({picked_marks})",
+                    picked_ids,
+                )
+            }
+            for row in picked:
+                full = hydrated.get(row["id"])
+                if full is not None:
+                    for key, value in full.items():
+                        row.setdefault(key, value)
     attach_card_performers(contract, picked)
     attach_multipart_groups(contract, picked)
     attach_edition_groups(contract, picked)
@@ -1843,8 +1994,11 @@ def _column_facets(contract, connection, scope, scope_params, column, column_que
         return {"column": column, "items": items, "has_more": len(rows) > column_limit,
                 "next_offset": column_offset + len(items) if len(rows) > column_limit else None}
     kinds = "'creator','performer'" if column == "people" else "'tag'"
-    visible = ("AND " + tag_not_hidden('ae.asset_id', 'e.normalized_name') +
-               " AND " + tag_is_not_a_performer_name('e.normalized_name')) if column == "tags" else ""
+    if column == "tags":
+        tag_vis, tag_vis_params = tag_not_hidden_sql(connection, 'ae.asset_id', 'e.normalized_name')
+        visible = f"AND {tag_vis} AND " + tag_is_not_a_performer_name('e.normalized_name')
+    else:
+        visible, tag_vis_params = "", []
     search, search_params = column_search(column_query)
     search = 'AND ' + search if search else ''
     rows = list(connection.execute(
@@ -1853,7 +2007,7 @@ def _column_facets(contract, connection, scope, scope_params, column, column_que
         f"WHERE e.kind IN ({kinds}) {visible} AND ae.asset_id IN ("
         "SELECT a.id FROM asset a WHERE a.medium='video' " + scope + ") " + search + " "
         "GROUP BY e.id,e.kind,e.canonical_name ORDER BY n DESC,e.canonical_name,e.kind,e.id LIMIT ? OFFSET ?",
-        [*scope_params, *search_params, column_limit + 1, column_offset]))
+        [*tag_vis_params, *scope_params, *search_params, column_limit + 1, column_offset]))
     items = [dict(row) for row in rows[:column_limit]]
     if column == 'people':
         attach_entity_aliases(connection, items)
@@ -1932,49 +2086,66 @@ def q_facets(
             "SELECT a.ctx_orient AS k,count(*) AS n FROM asset a "
             "WHERE a.medium='video' AND a.ctx_orient IS NOT NULL AND a.ctx_orient<>'' " + scope +
             "GROUP BY a.ctx_orient ORDER BY n DESC", scope_params)]
+        # 产地只物化一次再按 k 分组，避免 GROUP BY k 把 EFFECTIVE_REGION_SQL 重复算两遍；
+        # 同时把实体级产地预先汇总成小表 LEFT JOIN，免去每条视频各查一次 asset_entity。
         out["regions"] = region_facet_rows(c.execute(
-            f"SELECT {EFFECTIVE_REGION_SQL} AS k,count(*) AS n FROM asset a "
-            "WHERE a.medium='video' " + scope + "GROUP BY k ORDER BY n DESC",
+            "WITH entity_regions AS MATERIALIZED ("
+            "SELECT ae.asset_id, COALESCE("
+            "MIN(CASE WHEN e.kind='studio' THEN NULLIF(trim(COALESCE(e.region,'')),'') END),"
+            "MIN(CASE WHEN e.kind='creator' THEN NULLIF(trim(COALESCE(e.region,'')),'') END)"
+            ") AS region "
+            "FROM entity e JOIN asset_entity ae ON ae.entity_id=e.id "
+            "WHERE e.kind IN ('studio','creator') AND NULLIF(trim(COALESCE(e.region,'')),'') IS NOT NULL "
+            "GROUP BY ae.asset_id), "
+            "resolved AS MATERIALIZED ("
+            "SELECT COALESCE(NULLIF(trim(COALESCE(a.region,'')),''), er.region, infer_region(a.code,a.name), '') AS k "
+            "FROM asset a LEFT JOIN entity_regions er ON er.asset_id=a.id "
+            "WHERE a.medium='video' " + scope + ") "
+            "SELECT k, count(*) AS n FROM resolved GROUP BY k ORDER BY n DESC",
             scope_params))
-        # 先独立筛选资产，避免错误统计让每对实体与视频都执行资产谓词。
-        facet_assets = "SELECT a.id FROM asset a WHERE a.medium='video' " + scope
-        out["creators"] = [dict(r) for r in c.execute(
-            "SELECT e.canonical_name AS k,count(DISTINCT ae.asset_id) AS n "
-            "FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
-            "WHERE e.kind='creator' AND ae.asset_id IN (" + facet_assets + ") "
-            "GROUP BY e.id,e.canonical_name ORDER BY n DESC LIMIT 60", scope_params)]
+        # 物化当前命中的资产 id，一次连接汇总 creator / tag / performer 三个维度的计数，
+        # 把原先三次 `asset` + `asset_entity` 全扫合并为一次。
+        tag_vis, tag_vis_params = tag_not_hidden_sql(c, 'ae.asset_id', 'e.normalized_name')
+        entity_facet_rows = c.execute(
+            "WITH matched(id) AS MATERIALIZED ("
+            "SELECT a.id FROM asset a WHERE a.medium='video' " + scope + ") "
+            "SELECT e.kind, e.canonical_name AS k, count(DISTINCT ae.asset_id) AS n "
+            "FROM matched m "
+            "JOIN asset_entity ae ON ae.asset_id=m.id "
+            "JOIN entity e ON e.id=ae.entity_id "
+            "WHERE e.kind IN ('creator','tag','performer') "
+            f"AND (e.kind<>'tag' OR ({tag_vis} AND "
+            + tag_is_not_a_performer_name("e.normalized_name") + ")) "
+            "GROUP BY e.id, e.kind, e.canonical_name",
+            [*scope_params, *tag_vis_params]).fetchall()
+        by_kind: dict[str, list[dict]] = {'creator': [], 'tag': [], 'performer': []}
+        for row in entity_facet_rows:
+            by_kind[row['kind']].append({'k': row['k'], 'n': row['n']})
+        for bucket in by_kind.values():
+            bucket.sort(key=lambda item: -item['n'])
+        out["creators"] = by_kind['creator'][:60]
         # 标签要分层 —— 一锅端会让「performer:一个ren」和「1080P」「足交」混在一起。
         # 三类分开：技术规格（画质/时长/画幅，筛选价值低）、内容维度（真正有用的）、演员（另立一栏）。
-        rows = [dict(r) for r in c.execute(
-            "SELECT e.canonical_name AS k, count(DISTINCT ae.asset_id) AS n "
-            "FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
-            "WHERE e.kind='tag' AND ae.asset_id IN (" + facet_assets + ") "
-            "AND " + tag_not_hidden('ae.asset_id', 'e.normalized_name') + ' ' +
-            "AND " + tag_is_not_a_performer_name("e.normalized_name") + " "
-            "GROUP BY e.id,e.canonical_name ORDER BY n DESC LIMIT 400", scope_params)]
         classified = [
             dict(r, cat=tag_cat(r["k"]))
-            for r in rows
+            for r in by_kind['tag'][:400]
             if r["k"] not in LENGTH_TAGS
         ]
         # 标签条横着滚到底还要接着滚，侧栏那组摊开也读的是这一份：截到几十条，
         # 两处都在库里还剩一百多个标签时说「没有了」。
         out["tags"] = [r for r in classified if r["cat"] != "meta"][:200]
         out["tech"] = [r for r in classified if r["cat"] == "meta"][:16]
-        out["tagperformers"] = [dict(r) for r in c.execute(
-            "SELECT e.canonical_name AS k,count(DISTINCT ae.asset_id) AS n "
-            "FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
-            "WHERE e.kind='performer' AND ae.asset_id IN (" + facet_assets + ") "
-            "GROUP BY e.id,e.canonical_name ORDER BY n DESC LIMIT 20", scope_params)]
+        out["tagperformers"] = by_kind['performer'][:20]
         st = c.execute(
             "SELECT count(*) total, COALESCE(sum(size),0) bytes, "
             "SUM(CASE WHEN duration IS NOT NULL THEN 1 ELSE 0 END) duration, "
             "SUM(CASE WHEN play_count>0 THEN 1 ELSE 0 END) played, "
-            "SUM(CASE WHEN COALESCE(o_count,0)>0 OR EXISTS(SELECT 1 FROM asset_preference p "
-            f"WHERE p.asset_id=a.id AND p.profile_id='{DEFAULT_PROFILE_ID}' AND p.liked=1) "
-            "THEN 1 ELSE 0 END) flagged, "
-            "SUM(EXISTS(SELECT 1 FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
-            "WHERE ae.asset_id=a.id AND e.kind='creator')) attributed "
+            "SUM(CASE WHEN COALESCE(o_count,0)>0 OR a.id IN ("
+            f"SELECT p.asset_id FROM asset_preference p WHERE p.profile_id='{DEFAULT_PROFILE_ID}' AND p.liked=1"
+            ") THEN 1 ELSE 0 END) flagged, "
+            "SUM(a.id IN ("
+            "SELECT ae.asset_id FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id WHERE e.kind='creator'"
+            ")) attributed "
             "FROM asset a WHERE a.medium='video' AND a.disposal IS NULL "
             + scope, scope_params).fetchone()
         out["stats"] = dict(st)

@@ -53,14 +53,18 @@ def rewrite_tag_projection(connection, old: str, new: str, *, asset_id: int | No
 
 
 def tag_rows(connection) -> list[dict]:
+    aliases_by_entity: dict[int, list[str]] = {}
+    for entity_id, alias in connection.execute(
+        "SELECT DISTINCT a.entity_id,a.alias FROM entity_alias a "
+        "JOIN entity e ON e.id=a.entity_id WHERE e.kind='tag' ORDER BY a.entity_id,a.alias"
+    ):
+        aliases_by_entity.setdefault(entity_id, []).append(alias)
     rows = []
     for row in connection.execute(
         "SELECT e.id,e.canonical_name,e.metadata_json,count(DISTINCT ae.asset_id) n FROM entity e "
         "LEFT JOIN asset_entity ae ON ae.entity_id=e.id WHERE e.kind='tag' GROUP BY e.id ORDER BY e.canonical_name"):
-        aliases = [item[0] for item in connection.execute(
-            'SELECT DISTINCT alias FROM entity_alias WHERE entity_id=? ORDER BY alias', (row[0],))]
-        rows.append({'entity_id': row[0], 'k': row[1], 'n': row[3], 'aliases': aliases, 'cat': tag_cat(row[1]),
-                     'hidden': bool(json.loads(row[2] or '{}').get('user_tag_hidden'))})
+        rows.append({'entity_id': row[0], 'k': row[1], 'n': row[3], 'aliases': aliases_by_entity.get(row[0], []),
+                     'cat': tag_cat(row[1]), 'hidden': bool(json.loads(row[2] or '{}').get('user_tag_hidden'))})
     return rows
 
 

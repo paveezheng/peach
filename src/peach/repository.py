@@ -4,6 +4,7 @@ import logging
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -21,8 +22,23 @@ LOGGER = logging.getLogger(__name__)
 #: 等满还没轮到，说明持有者卡在锁里做了不该做的事（比如网盘 IO），排下去只会让全进程写入陪着停。
 WRITE_LOCK_SECONDS = 120.0
 
+#: 空闲只读连接池上限。每个长连接保留已解析的 schema、UDF 与 16 MiB 页缓存，
+#: 避免每次只读查询反复 `sqlite3.connect` 重解析 170+ 触发器与 100+ 索引。
+READ_POOL_MAX = 16
+
 #: 当前线程是不是后台写入者，见 `in_background`。
 _WRITER = threading.local()
+
+
+def _close_idle_pool(lock: threading.Lock, idle: list[tuple[tuple, sqlite3.Connection]]) -> None:
+    with lock:
+        connections = [connection for _, connection in idle]
+        idle.clear()
+    for connection in connections:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
 
 
 class LedgerWriteBusy(UserFacingError, sqlite3.OperationalError):
@@ -76,6 +92,13 @@ class LedgerDatabase:
         self.corrupted = False
         self._integrity_lock = threading.Lock()
         self._restore_generation = 0
+        self._wal_identity: tuple | None = None
+        self._pool_lock = threading.Lock()
+        self._idle_reads: list[tuple[tuple, sqlite3.Connection]] = []
+        self._active_read = threading.local()
+        self._finalizer = weakref.finalize(
+            self, _close_idle_pool, self._pool_lock, self._idle_reads,
+        )
         self._holder = ("", time.monotonic())
         self.after_commit = lambda: None
         self._sql_rules = (
@@ -84,6 +107,43 @@ class LedgerDatabase:
             ('infer_region', 2, lru_cache(maxsize=32768)(infer_region)),
             ('peach_normalize', 1, lru_cache(maxsize=32768)(normalize_entity_name)),
         )
+
+    def _file_identity(self) -> tuple:
+        resolved = self.db_path.resolve()
+        try:
+            stat = resolved.stat()
+            dev, ino = stat.st_dev, stat.st_ino
+        except OSError:
+            dev, ino = None, None
+        return (str(resolved), dev, ino, self._restore_generation)
+
+    def _read_pool_key(self) -> tuple:
+        connect = self.connect
+        marker = getattr(connect, "__func__", connect)
+        # 仅保留原始值标识，避免把捕获 `self` 的测试替身闭包存入 `_idle_reads` 形成引用环。
+        return (*self._file_identity(), id(marker), getattr(marker, "__qualname__", ""))
+
+    def _configure_connection(self, connection: sqlite3.Connection, *, write: bool) -> None:
+        if write:
+            identity = self._file_identity()
+            if identity[1] is None or identity != self._wal_identity:
+                try:
+                    mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                except sqlite3.OperationalError as error:
+                    if is_ledger_corruption(error):
+                        raise
+                    LOGGER.debug("Skipping WAL journal_mode on %s: %s", self.db_path, error)
+                else:
+                    if mode and str(mode[0]).lower() == "wal":
+                        self._wal_identity = self._file_identity()
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA cache_size=-16384")
+        else:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA cache_size=-16384")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA mmap_size=67108864")
 
     def connect(self, *, write: bool = False, timeout: float = 30) -> sqlite3.Connection:
         if write and self.corrupted:
@@ -96,24 +156,38 @@ class LedgerDatabase:
         connection = sqlite3.connect(
             target, timeout=timeout, check_same_thread=False, uri=not write,
         )
-        connection.row_factory = sqlite3.Row
-        roots = self.media_roots
-        connection.create_function("peach_is_local_extra", 2,
-            lambda name, path: sql_is_local_extra(name, path, roots), deterministic=True)
-        # 产地推断要和 Python 侧同一份实现。SQL 里重写一遍前缀名单的话，账本筛出来的
-        # 那批片和页面上标着的产地会从某一次改名单开始悄悄分家。
-        # 标签归一化必须两边同一份。SQLite 自带的 lower() 只认 ASCII：西里尔、
-        # 罗马数字 Ⅱ 这类字符它原样放过，而写入时用的是 Python 的 casefold，
-        # 于是「隐藏这个标签」写进去的值和查询时算出的值对不上，隐藏静默失效。
-        for name, arity, function in self._sql_rules:
-            connection.create_function(name, arity, function, deterministic=True)
+        try:
+            connection.row_factory = sqlite3.Row
+            self._configure_connection(connection, write=write)
+            roots = self.media_roots
+            connection.create_function("peach_is_local_extra", 2,
+                lambda name, path: sql_is_local_extra(name, path, roots), deterministic=True)
+            # 产地推断要和 Python 侧同一份实现。SQL 里重写一遍前缀名单的话，账本筛出来的
+            # 那批片和页面上标着的产地会从某一次改名单开始悄悄分家。
+            # 标签归一化必须两边同一份。SQLite 自带的 lower() 只认 ASCII：西里尔、
+            # 罗马数字 Ⅱ 这类字符它原样放过，而写入时用的是 Python 的 casefold，
+            # 于是「隐藏这个标签」写进去的值和查询时算出的值对不上，隐藏静默失效。
+            for name, arity, function in self._sql_rules:
+                connection.create_function(name, arity, function, deterministic=True)
+        except Exception:
+            connection.close()
+            raise
         return connection
 
-    def record_restored(self) -> None:
-        """经校验的恢复完成后重新允许写入。"""
+    def close(self) -> None:
+        """关闭连接池中的全部空闲只读连接，并使在途只读连接退出后不再回池。"""
         with self._integrity_lock:
             self._restore_generation += 1
+            self._wal_identity = None
+        _close_idle_pool(self._pool_lock, self._idle_reads)
+
+    def record_restored(self) -> None:
+        """经校验的恢复完成后重新允许写入，并清空旧库文件的只读连接池。"""
+        with self._integrity_lock:
+            self._restore_generation += 1
+            self._wal_identity = None
             self.corrupted = False
+        _close_idle_pool(self._pool_lock, self._idle_reads)
 
     @contextmanager
     def _track_integrity(self):
@@ -128,10 +202,86 @@ class LedgerDatabase:
                         self.corrupted = True
             raise
 
+    def _acquire_read(self, key: tuple) -> sqlite3.Connection:
+        stale: list[sqlite3.Connection] = []
+        chosen: sqlite3.Connection | None = None
+        with self._pool_lock:
+            while self._idle_reads:
+                entry_key, connection = self._idle_reads.pop()
+                if entry_key == key:
+                    chosen = connection
+                    break
+                stale.append(connection)
+        for connection in stale:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+        if chosen is not None:
+            return chosen
+        return self.connect()
+
+    def _release_read(self, key: tuple, connection: sqlite3.Connection, *, broken: bool) -> None:
+        if broken:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+            return
+        try:
+            if connection.in_transaction:
+                connection.rollback()
+        except sqlite3.Error:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+            return
+        if self._read_pool_key() != key:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+            return
+        discard: sqlite3.Connection | None = None
+        with self._pool_lock:
+            if len(self._idle_reads) >= READ_POOL_MAX:
+                discard = connection
+            else:
+                self._idle_reads.append((key, connection))
+        if discard is not None:
+            try:
+                discard.close()
+            except sqlite3.Error:
+                pass
+
     @contextmanager
     def read_connection(self):
-        with self._track_integrity(), closing(self.connect()) as connection:
-            yield connection
+        with self._track_integrity():
+            key = self._read_pool_key()
+            active = getattr(self._active_read, "entry", None)
+            if active is not None and active[0] == key:
+                active[2] += 1
+                try:
+                    yield active[1]
+                except Exception:
+                    active[3] = True
+                    raise
+                finally:
+                    active[2] -= 1
+                return
+            connection = self._acquire_read(key)
+            entry = [key, connection, 1, False]
+            previous = active
+            self._active_read.entry = entry
+            try:
+                yield connection
+            except Exception:
+                entry[3] = True
+                raise
+            finally:
+                self._active_read.entry = previous
+                self._release_read(key, connection, broken=entry[3])
 
     @contextmanager
     def write_transaction(self, *, notify: bool = True, timeout: float | None = None):

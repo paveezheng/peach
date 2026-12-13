@@ -91,7 +91,7 @@ class ReviewContract(Protocol):
 LIVE_CATEGORIES = ("code_creators",)
 #: 复核页的类别全集。页面的 tab 次序由 `app.js` 的 `REVIEW_LABELS` 定，与这里无关。
 REVIEW_CATEGORIES = (*CANDIDATE_PREFIX, *LIVE_CATEGORIES)
-REVIEW_TABLES = ("asset", "asset_tag", "asset_entity", "entity", "entity_alias", "entity_redirect",
+REVIEW_TABLES = ("asset_catalog", "asset_tag", "asset_entity", "entity", "entity_alias", "entity_redirect",
                  "review_decision", "genre_decision")
 #: 复核卡片上那张脸属于哪种实体。页面按同一张表决定 `/entity-image` 的 kind
 #: （`app.js` 的 `ENTITY_REVIEW_CATEGORIES`），两边必须逐字一致：这边判成 creator、
@@ -430,7 +430,7 @@ def _metadata_queue_rows(connection, rows: list[dict],
     filtered = _drop_community_challenges_to_official(connection, rows)
     filtered = _drop_fallback_challenges(_drop_shop_side_dissent(filtered))
     # 社区源对 official 自动落库值的异议，连 NFO 核查的覆盖复核标记也不放行。
-    dismissed = _community_challenges_to_official_owner(connection, rows)
+    dismissed = _community_challenges_to_official_owner(connection, rows, assets=assets)
     dismissed |= set(verified) - overrides
     kept = ({row['item_key'] for row in filtered} | overrides) - dismissed
     return [row for row in rows if row['item_key'] in kept], genre_decisions
@@ -661,7 +661,7 @@ def _official_owner(owner: str) -> bool:
     return kind == "auto" and bool(source) and source_tier(source) == CHAIN_OFFICIAL
 
 
-def _community_challenges_to_official_owner(connection, rows: list[dict]) -> set[str]:
+def _community_challenges_to_official_owner(connection, rows: list[dict], *, assets=None) -> set[str]:
     """只有社区源异议、而现值由 official 源自动写入的行，不占复核队列。
 
     `_drop_community_challenges_to_official` 只认 `review_decision` note 里记下的取值，
@@ -671,6 +671,20 @@ def _community_challenges_to_official_owner(connection, rows: list[dict]) -> set
     已定，不交给人。只读判断，不写 `review_decision`。归属为 user/review/空、
     没有字段归属的多值字段（出演者、标签）、或任一候选是 official/本地 NFO 的，仍进队列。
     """
+    explicit_ids = sorted({
+        int(str(row.get("asset_id") or "").strip())
+        for row in rows
+        if row.get("asset_path") and str(row.get("asset_id") or "").strip().isdigit()
+    })
+    by_asset_id: dict[int, list] = {}
+    if explicit_ids:
+        marks = ",".join("?" * len(explicit_ids))
+        for asset in connection.execute(
+            f"SELECT id,field_owners FROM asset WHERE id IN ({marks})", explicit_ids,
+        ):
+            by_asset_id[int(asset["id"])] = [asset]
+    if assets is None:
+        assets = code_assets(connection, rows)
     dismissed: set[str] = set()
     for row in rows:
         field = str(row.get("field") or "").strip()
@@ -682,12 +696,10 @@ def _community_challenges_to_official_owner(connection, rows: list[dict]) -> set
             continue
         asset_id = str(row.get("asset_id") or "").strip()
         if row.get("asset_path") and asset_id.isdigit():
-            found = connection.execute(
-                "SELECT id,field_owners FROM asset WHERE id=?", (int(asset_id),)).fetchall()
+            found = by_asset_id.get(int(asset_id), [])
         else:
             code = str(row.get("code") or "").strip()
-            found = _codes_matching(connection, [code, str(row.get("query") or code)],
-                                    "id,code,field_owners") if code else []
+            found = assets(row) if code else []
         if not found:
             continue
         if all(_official_owner(owner_of(asset["field_owners"], column)) for asset in found):
