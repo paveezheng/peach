@@ -16,6 +16,10 @@ Entries are written for users to scan: one sentence each, saying where something
 
 ## [Unreleased]
 
+### Fixed / 修复
+
+- **Settings**: Allow custom HTTPS AI endpoints whose DNS resolves to Fake-IP proxy addresses. / **配置**：允许 DNS 解析为 Fake-IP 虚拟地址的自定义 HTTPS AI 接入点。
+
 ## [0.65.0] - 2026-12-06
 
 ### Added / 新增

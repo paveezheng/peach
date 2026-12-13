@@ -25,6 +25,9 @@ from .task_control import controlled, checkpoint
 #: 只在本机或局域网里有意义的名字后缀。外面递进来的地址落到它们上，只可能是想让
 #: Peach 替人去探内网。
 LOCAL_NAME_SUFFIXES = ("localhost", "local", "internal", "intranet", "lan", "home.arpa")
+#: Clash / Mihomo / Stash 的 Fake-IP 地址池（fc00::/18 与私网 ULA fd00::/8 不重叠）。
+FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
+FAKE_IP_V6 = ipaddress.ip_network("fc00::/18")
 
 
 def public_https_url(url: str) -> bool:
