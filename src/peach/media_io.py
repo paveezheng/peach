@@ -621,8 +621,8 @@ def read_nfo(path):
     return payload, raw
 
 
-def local_art(video, payload):
-    value = payload.get('local_art', '')
+def local_art(video, payload, key='local_art'):
+    value = payload.get(key, '')
     if not value or '://' in value:
         return None
     found = _request('art', video, value=value)
