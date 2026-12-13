@@ -66,7 +66,7 @@ export function CertificateTrust({ initial }: { initial: CertificateState }) {
       <Stack>
         <Help>{t('settings:certificateTrust.help')}</Help>
         <div className="flex min-w-0 flex-wrap items-start gap-4">
-          {unavailable ? <Note tone="error" title={
+          {unavailable ? <Note tone="error" className="w-full" title={
             <span data-copy-key="settings.certificateTrust.qrRefreshFailed">{t('settings:certificateTrust.qrRefreshFailed')}</span>
           } action={
             <Button size="small" variant="secondary" disabled={query.isFetching}
