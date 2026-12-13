@@ -1019,6 +1019,7 @@ def create_app(
             follow_media_resolver.close()
             hls_plan_executor.shutdown(wait=False, cancel_futures=True)
             shutdown_stream_executor()
+            database.close()
 
     app = FastAPI(
         title="Peach API",

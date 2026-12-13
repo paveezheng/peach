@@ -32,7 +32,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -712,11 +712,17 @@ class LedgerBackups:
                     if late:
                         raise BackupRejected("errors.ledgerBackups.tasksRunningNotRestored",
                                              {"tasks": list(late)})
-                    outcome = restore(self.live, backup, migrations_dir=migrations_dir or MIGRATIONS_DIR,
-                                      progress=lambda **values: job.update(identity, **values),
-                                      keep_recent=self.keep_recent())
-                    if self.database is not None:
-                        self.database.record_restored()
+                    pool_guard = (
+                        self.database.suspend_read_pool()
+                        if self.database is not None
+                        else nullcontext()
+                    )
+                    with pool_guard:
+                        outcome = restore(self.live, backup, migrations_dir=migrations_dir or MIGRATIONS_DIR,
+                                          progress=lambda **values: job.update(identity, **values),
+                                          keep_recent=self.keep_recent())
+                        if self.database is not None:
+                            self.database.record_restored()
                     if self.after_restore is not None:
                         try:
                             self.after_restore()

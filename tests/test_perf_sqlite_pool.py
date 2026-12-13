@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from peach.repository import LedgerDatabase, READ_POOL_MAX
+from peach.repository import LedgerDatabase, READ_POOL_MAX, _is_network_path, _linux_mount_fstype
 from support.ledger import fresh_ledger
 
 
@@ -132,7 +132,7 @@ class SqliteReadConnectionPoolTests(unittest.TestCase):
                 self.assertEqual(patched_conn.execute("SELECT 1").fetchone()[0], 1)
         self.assertEqual(len(calls), 1)
 
-    def test_wal_pragma_operational_error_falls_back_without_blocking_writes(self):
+    def test_wal_pragma_operational_error_falls_back_and_keeps_full_sync(self):
         db = LedgerDatabase(self.db_path)
         self.addCleanup(db.close)
         seen = []
@@ -146,10 +146,113 @@ class SqliteReadConnectionPoolTests(unittest.TestCase):
 
         db._configure_connection(_FakeConn(), write=True)
         self.assertIn("PRAGMA journal_mode=WAL", seen)
-        self.assertIn("PRAGMA synchronous=NORMAL", seen)
+        self.assertNotIn("PRAGMA synchronous=NORMAL", seen)
         self.assertIn("PRAGMA temp_store=MEMORY", seen)
         self.assertIn("PRAGMA cache_size=-16384", seen)
         self.assertIsNone(db._wal_identity)
+
+    def test_non_wal_journal_mode_keeps_default_synchronous_full(self):
+        db = LedgerDatabase(self.db_path)
+        self.addCleanup(db.close)
+        seen = []
+
+        class _DeleteModeCursor:
+            def fetchone(self):
+                return ("delete",)
+
+        class _FakeConn:
+            def execute(self, sql):
+                seen.append(sql)
+                if "journal_mode=WAL" in sql:
+                    return _DeleteModeCursor()
+                return None
+
+        db._configure_connection(_FakeConn(), write=True)
+        self.assertIn("PRAGMA journal_mode=WAL", seen)
+        self.assertNotIn("PRAGMA synchronous=NORMAL", seen)
+        self.assertIsNone(db._wal_identity)
+
+    def test_network_path_detection_and_mmap_skip(self):
+        self.assertTrue(_is_network_path(Path("\\\\nas\\media\\ledger.db")))
+        self.assertTrue(_is_network_path(Path("//nas/media/ledger.db")))
+        fake_mounts = self.root / "mounts"
+        fake_mounts.write_text(
+            "/dev/sda1 / ext4 rw 0 0\n"
+            "//nas/share /mnt/nas\\040share cifs rw 0 0\n"
+            "clouddrive /mnt/cloud fuse.clouddrive rw 0 0\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(_linux_mount_fstype("/mnt/nas share/ledger.db", fake_mounts), "cifs")
+        self.assertEqual(_linux_mount_fstype("/mnt/cloud/ledger.db", fake_mounts), "fuse.clouddrive")
+        self.assertEqual(_linux_mount_fstype("/var/lib/peach/ledger.db", fake_mounts), "ext4")
+
+        db = LedgerDatabase(self.db_path)
+        self.addCleanup(db.close)
+        seen = []
+
+        class _FakeReadConn:
+            def execute(self, sql):
+                seen.append(sql)
+                return None
+
+        with mock.patch("peach.repository._is_network_path", return_value=True):
+            db._configure_connection(_FakeReadConn(), write=False)
+        self.assertIn("PRAGMA query_only=ON", seen)
+        self.assertNotIn("PRAGMA mmap_size=67108864", seen)
+
+    def test_suspend_read_pool_drains_idle_and_prevents_pooling_until_exit(self):
+        db = LedgerDatabase(self.db_path)
+        self.addCleanup(db.close)
+        with db.read_connection() as initial:
+            initial_id = id(initial)
+        self.assertEqual(len(db._idle_reads), 1)
+        with db.suspend_read_pool():
+            self.assertEqual(len(db._idle_reads), 0)
+            with db.read_connection() as during:
+                self.assertNotEqual(id(during), initial_id)
+                self.assertEqual(during.execute("SELECT 1").fetchone()[0], 1)
+            self.assertEqual(len(db._idle_reads), 0)
+        with db.read_connection() as resumed:
+            self.assertEqual(resumed.execute("SELECT 1").fetchone()[0], 1)
+        self.assertEqual(len(db._idle_reads), 1)
+
+    def test_ledger_restore_suspends_read_pool_before_replacing_live_db(self):
+        from peach import ledger_backups, settings_file
+        from peach.config import MIGRATIONS_DIR
+        from peach.task_runs import TaskRunStore
+
+        data_root = self.root / "restore-app"
+        (data_root / "database").mkdir(parents=True)
+        (data_root / "config.toml").write_text("", encoding="utf-8")
+        live = fresh_ledger(data_root / "database")
+        db = LedgerDatabase(live)
+        self.addCleanup(db.close)
+        with db.read_connection() as conn:
+            conn.execute("SELECT 1").fetchone()
+        self.assertEqual(len(db._idle_reads), 1)
+
+        observed_idle_during_restore: list[int] = []
+        real_restore = ledger_backups.restore
+
+        def spy_restore(*args, **kwargs):
+            observed_idle_during_restore.append(len(db._idle_reads))
+            return real_restore(*args, **kwargs)
+
+        backup = live.with_name("ledger.pre-manual-20260120-000000.db")
+        ledger_backups.sqlite_backup(live, backup)
+        config = settings_file.load_config(environ={settings_file.DATA_ROOT_ENV: str(data_root)})
+        mgr = ledger_backups.LedgerBackups(
+            config,
+            runs=TaskRunStore(db),
+            migrations_dir=MIGRATIONS_DIR,
+        )
+        backup_id = mgr.snapshot()["backups"][0]["id"]
+        with mock.patch.object(ledger_backups, "restore", spy_restore):
+            mgr.start_restore(backup_id)
+            mgr.restore_job.thread.join(timeout=30)
+            self.assertFalse(mgr.restore_job.thread.is_alive())
+        self.assertEqual(observed_idle_during_restore, [0])
+        self.assertEqual(mgr.restore_job.snapshot()["status"], "complete")
 
     def test_concurrent_readers_use_distinct_connections_and_bound_idle_pool(self):
         db = LedgerDatabase(self.db_path)

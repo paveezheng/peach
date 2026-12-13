@@ -26,8 +26,60 @@ WRITE_LOCK_SECONDS = 120.0
 #: 避免每次只读查询反复 `sqlite3.connect` 重解析 170+ 触发器与 100+ 索引。
 READ_POOL_MAX = 16
 
+#: 在网络共享或 FUSE 挂载上跳过 `PRAGMA mmap_size`：远端文件系统在短断或截断时
+#: 容易对内存映射读触发 `SIGBUS` 或陈旧页缓存。
+_NETWORK_FSTYPES = frozenset({
+    "cifs", "smb", "smb3", "smbfs", "nfs", "nfs4",
+    "davfs", "9p", "glusterfs", "ceph", "afpfs", "sshfs",
+})
+
 #: 当前线程是不是后台写入者，见 `in_background`。
 _WRITER = threading.local()
+
+
+def _linux_mount_fstype(target: str, mounts_path: Path = Path("/proc/mounts")) -> str:
+    if not mounts_path.is_file():
+        return ""
+    try:
+        lines = mounts_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    best_len = -1
+    best_fstype = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mountpoint = (
+            parts[1]
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+        )
+        matched = target.startswith("/") if mountpoint == "/" else (
+            target == mountpoint or target.startswith(mountpoint + "/")
+        )
+        if matched and len(mountpoint) > best_len:
+            best_len = len(mountpoint)
+            best_fstype = parts[2].lower()
+    return best_fstype
+
+
+def _is_network_path(path: Path) -> bool:
+    """判断数据库路径是否位于 UNC 共享或网络/FUSE 文件系统上。"""
+    raw = str(path)
+    if raw.startswith(("\\\\", "//")):
+        return True
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path.absolute()
+    resolved_text = str(resolved)
+    if resolved_text.startswith(("\\\\", "//")):
+        return True
+    fstype = _linux_mount_fstype(resolved_text)
+    return bool(fstype) and (fstype in _NETWORK_FSTYPES or fstype.startswith("fuse"))
 
 
 def _close_idle_pool(lock: threading.Lock, idle: list[tuple[tuple, sqlite3.Connection]]) -> None:
@@ -95,6 +147,7 @@ class LedgerDatabase:
         self._wal_identity: tuple | None = None
         self._pool_lock = threading.Lock()
         self._idle_reads: list[tuple[tuple, sqlite3.Connection]] = []
+        self._pool_suspended = 0
         self._active_read = threading.local()
         self._finalizer = weakref.finalize(
             self, _close_idle_pool, self._pool_lock, self._idle_reads,
@@ -126,7 +179,8 @@ class LedgerDatabase:
     def _configure_connection(self, connection: sqlite3.Connection, *, write: bool) -> None:
         if write:
             identity = self._file_identity()
-            if identity[1] is None or identity != self._wal_identity:
+            wal_active = identity[1] is not None and identity == self._wal_identity
+            if not wal_active:
                 try:
                     mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
                 except sqlite3.OperationalError as error:
@@ -136,14 +190,18 @@ class LedgerDatabase:
                 else:
                     if mode and str(mode[0]).lower() == "wal":
                         self._wal_identity = self._file_identity()
-            connection.execute("PRAGMA synchronous=NORMAL")
+                        wal_active = True
+            # 仅在确认启用 WAL 时调至 NORMAL；回滚日志模式下保持 SQLite 默认 FULL 以防断电损坏。
+            if wal_active:
+                connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA temp_store=MEMORY")
             connection.execute("PRAGMA cache_size=-16384")
         else:
             connection.execute("PRAGMA query_only=ON")
             connection.execute("PRAGMA cache_size=-16384")
             connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA mmap_size=67108864")
+            if not _is_network_path(self.db_path):
+                connection.execute("PRAGMA mmap_size=67108864")
 
     def connect(self, *, write: bool = False, timeout: float = 30) -> sqlite3.Connection:
         if write and self.corrupted:
@@ -180,6 +238,18 @@ class LedgerDatabase:
             self._restore_generation += 1
             self._wal_identity = None
         _close_idle_pool(self._pool_lock, self._idle_reads)
+
+    @contextmanager
+    def suspend_read_pool(self):
+        """暂停只读连接入池并立即关闭空闲句柄，供恢复替换等需要释放文件句柄的操作使用。"""
+        with self._pool_lock:
+            self._pool_suspended += 1
+        self.close()
+        try:
+            yield
+        finally:
+            with self._pool_lock:
+                self._pool_suspended = max(0, self._pool_suspended - 1)
 
     def record_restored(self) -> None:
         """经校验的恢复完成后重新允许写入，并清空旧库文件的只读连接池。"""
@@ -245,7 +315,7 @@ class LedgerDatabase:
             return
         discard: sqlite3.Connection | None = None
         with self._pool_lock:
-            if len(self._idle_reads) >= READ_POOL_MAX:
+            if self._pool_suspended > 0 or len(self._idle_reads) >= READ_POOL_MAX:
                 discard = connection
             else:
                 self._idle_reads.append((key, connection))
