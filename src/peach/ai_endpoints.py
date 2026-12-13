@@ -6,7 +6,7 @@ import re
 import socket
 from urllib.parse import urlsplit
 
-from .http import LOCAL_NAME_SUFFIXES, host_addresses
+from .http import FAKE_IP, FAKE_IP_V6, LOCAL_NAME_SUFFIXES, host_addresses
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _SINGLE_LABEL = re.compile(_LABEL, re.ASCII)
@@ -23,6 +23,12 @@ _LAN_V6 = ipaddress.IPv6Network("fc00::/7")
 
 def _is_ipv4_mapped(ip) -> bool:
     return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
+
+
+def _is_fake_ip(ip) -> bool:
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in FAKE_IP
+    return isinstance(ip, ipaddress.IPv6Address) and ip in FAKE_IP_V6
 
 
 def is_private_lan(ip):
@@ -97,7 +103,7 @@ def normalize_base(raw: str, custom_port: str = "") -> str:
     if _is_ipv4_mapped(ip):
         raise ValueError("invalid API address")
     loopback = host == "localhost" or (ip is not None and ip.is_loopback)
-    private_lan = ip is not None and is_private_lan(ip)
+    private_lan = ip is not None and not _is_fake_ip(ip) and is_private_lan(ip)
     local_name = ip is None and _is_local_name(host)
     if (parsed.scheme not in ("http", "https")
             or (parsed.scheme == "http" and not (loopback or private_lan or local_name))
@@ -105,7 +111,7 @@ def normalize_base(raw: str, custom_port: str = "") -> str:
             or any(segment in (".", "..") for segment in parsed.path.split("/"))):
         raise ValueError("invalid API base")
     if ip is not None:
-        if not (loopback or _public(ip) or private_lan):
+        if _is_fake_ip(ip) or not (loopback or _public(ip) or private_lan):
             raise ValueError("invalid API address")
         host = f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
     elif not local_name and not _is_domain(host):
@@ -139,13 +145,21 @@ def pinned_target(endpoint: str) -> tuple[str, str, int]:
         except ValueError:
             raise ValueError("API host resolved to invalid address") from None
         if local_name:
-            if not all(item.is_loopback or is_private_lan(item) for item in resolved):
+            if not all((item.is_loopback or is_private_lan(item)) and not _is_fake_ip(item) for item in resolved):
                 raise ValueError("local API host must resolve to loopback or private LAN addresses")
-        elif not (
-            all(_public(item) for item in resolved) or all(is_private_lan(item) for item in resolved)
+            return host, str(resolved[0]), port
+        if all(_is_fake_ip(item) for item in resolved):
+            # Prefer IPv4 Fake-IP over IPv6 (RFC 6724 may sort fc00::/18 first).
+            preferred = next((item for item in resolved if isinstance(item, ipaddress.IPv4Address)), resolved[0])
+            return host, str(preferred), port
+        if not (
+            all(_public(item) for item in resolved)
+            or all(is_private_lan(item) and not _is_fake_ip(item) for item in resolved)
         ):
-            raise ValueError("API host must resolve to public or private LAN addresses")
+            raise ValueError("API host must resolve to public, private LAN, or Fake-IP addresses")
         return host, str(resolved[0]), port
-    if _is_ipv4_mapped(ip) or not (ip.is_loopback or is_private_lan(ip) or (parsed.scheme == "https" and _public(ip))):
+    if _is_ipv4_mapped(ip) or _is_fake_ip(ip) or not (
+        ip.is_loopback or is_private_lan(ip) or (parsed.scheme == "https" and _public(ip))
+    ):
         raise ValueError("invalid API address")
     return host, str(ip), port

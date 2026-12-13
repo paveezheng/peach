@@ -84,10 +84,29 @@ class InferenceTests(unittest.TestCase):
             self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "1.1.1.1", 8443))
         with patch.object(ai_endpoints, "host_addresses", return_value=(lan_a, "fd00::50")):
             self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", lan_a, 8443))
-        for bad_targets in (("1.1.1.1", "127.0.0.1"), ("1.1.1.1", lan_a), ("127.0.0.1",), (metadata,)):
-            with patch.object(ai_endpoints, "host_addresses", return_value=bad_targets):
-                with self.assertRaises(ValueError):
-                    ai_endpoints.pinned_target(base + "/models")
+        with patch.object(ai_endpoints, "host_addresses", return_value=("198.18.0.76",)):
+            self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "198.18.0.76", 8443))
+        with patch.object(ai_endpoints, "host_addresses", return_value=("fc00::76",)):
+            self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "fc00::76", 8443))
+        with patch.object(ai_endpoints, "host_addresses", return_value=("fc00::76", "198.18.0.76")):
+            self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "198.18.0.76", 8443))
+        for bad_targets in (
+            (),
+            ("not-an-ip",),
+            ("1.1.1.1", "127.0.0.1"),
+            ("1.1.1.1", lan_a),
+            ("198.18.0.76", "fd00::1"),
+            ("198.18.0.76", lan_a),
+            ("198.18.0.76", "1.1.1.1"),
+            ("198.18.0.76", "127.0.0.1"),
+            ("fc00::76", "fd00::1"),
+            ("127.0.0.1",),
+            (metadata,),
+        ):
+            with self.subTest(bad_targets=bad_targets):
+                with patch.object(ai_endpoints, "host_addresses", return_value=bad_targets):
+                    with self.assertRaises(ValueError):
+                        ai_endpoints.pinned_target(base + "/models")
         for raw, expected in (
             (f"http://{lan_a}:11434/v1/", f"http://{lan_a}:11434/v1"),
             (f"http://{lan_b}:80/v1", f"http://{lan_b}/v1"),
@@ -108,7 +127,7 @@ class InferenceTests(unittest.TestCase):
                 ai_endpoints.pinned_target("http://host.docker.internal:11434/v1/models"),
                 ("host.docker.internal", "127.0.0.1", 11434),
             )
-        for bad_local_targets in (("1.1.1.1",), (lan_a, "1.1.1.1"), (metadata,), (cgnat,)):
+        for bad_local_targets in (("1.1.1.1",), (lan_a, "1.1.1.1"), ("198.18.0.76",), ("fc00::76",), (metadata,), (cgnat,)):
             with patch.object(ai_endpoints, "host_addresses", return_value=bad_local_targets):
                 with self.assertRaises(ValueError):
                     ai_endpoints.pinned_target("http://ollama:11434/v1/models")
@@ -118,6 +137,9 @@ class InferenceTests(unittest.TestCase):
         for rejected in (
             "http://example.com",
             "http://1.1.1.1/v1",
+            "https://198.18.0.76/v1",
+            "http://[fc00::76]:11434/v1",
+            "https://[fc00::76]/v1",
             f"http://{metadata}/v1",
             f"https://{metadata}/v1",
             f"http://{cgnat}:11434/v1",
@@ -142,6 +164,8 @@ class InferenceTests(unittest.TestCase):
         with patch.object(ai_endpoints, "host_addresses", side_effect=AssertionError("unexpected DNS lookup")):
             for rejected_target in (
                 "http://1.1.1.1/v1/models",
+                "https://198.18.0.76/v1/models",
+                "https://[fc00::76]/v1/models",
                 "http://127.0.0.1:0/v1/models",
                 "https://example.com:0/v1/models",
                 "http://localhost:0/v1/models",
