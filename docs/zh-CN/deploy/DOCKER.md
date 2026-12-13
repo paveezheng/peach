@@ -141,7 +141,7 @@ PEACH_MEDIA_ROOT=/srv/videos
 
 ### 在 NAS 终端配置 AI 接入
 
-用局域网 HTTP 管理 NAS 时，在容器终端输入 AI API 密钥：终端隐藏密钥输入，Peach 把它保存在数据卷内的凭据目录。保存后，在网页「Peach 配置 → AI 接入」查看模型或测试连接，不用重启容器。
+用局域网 HTTP 管理 NAS 时，也可以在容器终端输入 AI API 密钥：终端隐藏密钥输入，Peach 把它保存在数据卷内的凭据目录。保存后，在网页「Peach 配置 → AI 接入」查看模型或测试连接，不用重启容器。
 
 在 `compose.yaml` 所在目录运行以下命令，把 `openai` 和 `gpt-5.4-mini` 换成实际的服务商 ID 与模型 ID。使用 NAS 容器管理器时，在 Peach 容器的终端执行 `peach ai-configure openai gpt-5.4-mini`。
 
@@ -155,7 +155,7 @@ docker compose exec peach peach ai-configure openai gpt-5.4-mini
 docker compose exec peach peach ai-configure custom example-model --label 'My provider' --protocol openai --base-url https://api.example.com/v1
 ```
 
-在网页里提交密钥时，请直接通过 HTTPS 或本机回环地址访问 Peach。
+在网页里提交密钥时，请直接通过 HTTPS 或本机回环地址访问 Peach，或在登录后经局域网直连私网地址或 `.local` 名称（HTTP）提交；未登录访问以及上文的 ChatGPT 浏览器配对仍需 HTTPS 或本机回环地址。
 
 ## 配置文件与路径
 

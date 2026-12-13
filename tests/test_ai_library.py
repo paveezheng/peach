@@ -1050,18 +1050,21 @@ class AILibraryTests(unittest.TestCase):
         from fastapi import HTTPException, Request, Response
         from peach import routes_api
 
+        self.state.settings.mdns_name = "peach"
         private_host = str(IPv4Address(bytes((192, 168, 0, 2))))
         private_peer = str(IPv4Address(bytes((192, 168, 0, 3))))
 
-        def post_request(host, peer, scheme="http", extra=()):
+        def post_request(host, peer, scheme="http", extra=(), path="/api/ai-library/connections"):
             headers = [("host", host), ("sec-fetch-site", "same-origin"), *extra]
-            return Request({"type": "http", "method": "POST", "scheme": scheme, "path": "/api/ai-library/connections",
+            return Request({"type": "http", "method": "POST", "scheme": scheme, "path": path,
                             "headers": [(key.encode(), value.encode()) for key, value in headers],
                             "client": (peer, 12345), "server": (private_host, 8900),
                             "app": SimpleNamespace(state=self.state)})
 
         payload = {"provider": "openai", "model": "gpt-6-luna", "api_key": "test-key"}
         lan_http = post_request(private_host, private_peer, scheme="http")
+        mdns_http = post_request("peach.local", private_peer, scheme="http")
+        same_host_http = post_request(private_host, private_host, scheme="http")
 
         with (patch.dict(os.environ, {"PEACH_HEADLESS_MANAGED": "1"}),
               patch.object(routes_api, "authenticated_client", return_value=True),
@@ -1070,9 +1073,10 @@ class AILibraryTests(unittest.TestCase):
               patch.object(routes_api.web_ai_library, "connection_models", return_value={"models": []}) as models):
             saved = routes_api.ai_configure(lan_http, Response(), payload)
             self.assertTrue(saved["settings_editable"])
+            self.assertTrue(routes_api.ai_configure(mdns_http, Response(), payload)["settings_editable"])
             self.assertEqual(routes_api.ai_verify_connection(lan_http, payload), {"model": "gpt-6-luna"})
             self.assertEqual(routes_api.ai_connection_models(lan_http, payload), {"models": []})
-            configure.assert_called_once()
+            self.assertEqual(configure.call_count, 2)
             verify.assert_called_once()
             models.assert_called_once()
 
@@ -1082,6 +1086,10 @@ class AILibraryTests(unittest.TestCase):
                 routes_api.ai_configure(lan_http, Response(), payload)
             self.assertEqual(denied.exception.status_code, 403)
             self.assertEqual(denied.exception.detail["message_code"], "api.aiLibrary.lanSignIn")
+            with self.assertRaises(HTTPException) as denied_host:
+                routes_api.ai_configure(same_host_http, Response(), payload)
+            self.assertEqual(denied_host.exception.status_code, 403)
+            self.assertEqual(denied_host.exception.detail["message_code"], "api.aiLibrary.credentialTransport")
 
         with (patch.dict(os.environ, {"PEACH_HEADLESS_MANAGED": "0"}),
               patch.object(routes_api, "authenticated_client", return_value=True)):
@@ -1089,12 +1097,27 @@ class AILibraryTests(unittest.TestCase):
                 routes_api.ai_configure(lan_http, Response(), payload)
             self.assertEqual(denied.exception.status_code, 403)
             self.assertEqual(denied.exception.detail["message_code"], "api.configuration.openOnHost")
+            with self.assertRaises(HTTPException) as denied_host:
+                routes_api.ai_configure(same_host_http, Response(), payload)
+            self.assertEqual(denied_host.exception.status_code, 403)
+            self.assertEqual(denied_host.exception.detail["message_code"], "api.aiLibrary.credentialTransport")
 
         proxied = post_request(private_host, private_peer, scheme="http", extra=[("x-forwarded-proto", "http")])
-        with self.assertRaises(HTTPException) as denied:
-            routes_api._ai_key_payload(proxied, payload)
-        self.assertEqual(denied.exception.status_code, 403)
-        self.assertEqual(denied.exception.detail["message_code"], "api.aiLibrary.credentialTransport")
+        with (patch.dict(os.environ, {"PEACH_HEADLESS_MANAGED": "1"}),
+              patch.object(routes_api, "authenticated_client", return_value=True)):
+            with self.assertRaises(HTTPException) as denied:
+                routes_api.ai_configure(proxied, Response(), payload)
+            self.assertEqual(denied.exception.status_code, 403)
+            self.assertEqual(denied.exception.detail["message_code"], "api.aiLibrary.privateAccess")
+
+        pair_http = post_request(private_host, private_peer, scheme="http", path="/api/ai-library/openai/oauth/browser")
+        with (patch.dict(os.environ, {"PEACH_HEADLESS_MANAGED": "1"}),
+              patch.object(routes_api, "authenticated_client", return_value=True),
+              patch.object(routes_api.distribution, "docker", return_value=True)):
+            with self.assertRaises(HTTPException) as denied:
+                routes_api.ai_pair_browser(pair_http, Response())
+            self.assertEqual(denied.exception.status_code, 403)
+            self.assertEqual(denied.exception.detail["message_code"], "api.aiLibrary.credentialTransport")
 
     def test_unified_assistant_uses_public_help_and_keeps_local_keyword_search(self):
         payload = {"assistant": True, "use_model": False, "scope": "library"}

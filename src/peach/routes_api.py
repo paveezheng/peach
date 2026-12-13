@@ -103,9 +103,11 @@ def _ai_payload(body):
 
 def _ai_key_payload(request: Request, body):
     payload = _ai_payload(body)
-    if (payload.get("api_key") and request.url.scheme != "https"
-            and not loopback_client(request) and not private_ai_client(request)):
-        raise HTTPException(403, message_fields("api.aiLibrary.credentialTransport"))
+    if payload.get("api_key") and request.url.scheme != "https" and not loopback_client(request):
+        headless_lan = (os.environ.get("PEACH_HEADLESS_MANAGED") == "1"
+                        and authenticated_client(request) and private_ai_client(request))
+        if not headless_lan:
+            raise HTTPException(403, message_fields("api.aiLibrary.credentialTransport"))
     return payload
 
 
