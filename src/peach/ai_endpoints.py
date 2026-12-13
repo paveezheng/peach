@@ -17,12 +17,25 @@ _LAN_V4 = (
     ipaddress.IPv4Network((bytes((192, 168, 0, 0)), 16)),
 )
 _LAN_V6 = ipaddress.IPv6Network("fc00::/7")
+_FAKE_IP_V6 = ipaddress.IPv6Network("fc00::/18")
 
 
 def is_private_lan(ip):
     if isinstance(ip, ipaddress.IPv6Address):
         return ip in _LAN_V6
     return any(ip in network for network in _LAN_V4)
+
+
+def is_local_target(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _FAKE_IP_V6:
+        return False
+    return ip.is_loopback or is_private_lan(ip)
 
 
 def _public(ip):

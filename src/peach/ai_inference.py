@@ -12,7 +12,7 @@ import httpx
 from curl_cffi.requests.exceptions import CurlError
 
 from .user_agent import AI_USER_AGENT
-from .ai_endpoints import pinned_target
+from .ai_endpoints import is_local_target, pinned_target
 from .ai_usage import TokenUsage, response_usage
 from .public_http import address_session
 
@@ -246,14 +246,16 @@ def _request(client: httpx.Client, endpoint: str, headers: dict, body: dict | No
     return _decode_object(raw)
 
 
-def _custom_request(endpoint: str, headers: dict, body: dict | None = None) -> dict:
+def _custom_request(endpoint: str, headers: dict, body: dict | None = None, *,
+                    client_options: dict | None = None) -> dict:
     lookup = body is None
     try:
         target = pinned_target(endpoint)
     except ValueError:
         raise InferenceError("endpoint") from None
+    session_options = None if is_local_target(target[1]) else client_options
     try:
-        with address_session(*target) as client:
+        with address_session(*target, client_options=session_options) as client:
             with client.stream("GET" if lookup else "POST", endpoint, headers={"User-Agent": AI_USER_AGENT, **headers}, json=body,
                                timeout=(5, 10) if lookup else (10, 90), allow_redirects=False) as response:
                 status = response.status_code
@@ -284,14 +286,15 @@ def _headers(provider: str, api_key: str, *, external: bool = False) -> dict[str
 
 
 def verify_model(client: httpx.Client, provider: str, model: str, api_key: str, *, base_url: str = "",
-                 external: bool = False) -> str:
+                 external: bool = False, client_options: dict | None = None) -> str:
     """Check catalog access with a read-only authenticated request."""
     spec = PROVIDERS.get(provider)
     if spec is None or not valid_model(model):
         raise InferenceError("provider")
     if base_url:
+        custom_options = {"client_options": client_options} if client_options is not None else {}
         if not any(row["id"] == model for row in list_models(client, provider, api_key, base_url=base_url,
-                                                            external=external)):
+                                                            external=external, **custom_options)):
             raise InferenceError("model_not_found")
         return model
     headers = _headers(provider, api_key)
@@ -329,7 +332,7 @@ def _model_capabilities(item: dict) -> dict:
 
 
 def list_models(client: httpx.Client, provider: str, api_key: str, *, base_url: str = "",
-                external: bool = False) -> list[dict]:
+                external: bool = False, client_options: dict | None = None) -> list[dict]:
     """Return the vendor's model IDs and display names using a catalog request."""
     spec = PROVIDERS.get(provider)
     if spec is None:
@@ -339,8 +342,10 @@ def list_models(client: httpx.Client, provider: str, api_key: str, *, base_url: 
     cursors: set[str] = set()
     models_endpoint = base_url + "/models" if base_url else spec.models_endpoint
     endpoint = models_endpoint
+    custom_options = {"client_options": client_options} if client_options is not None else {}
     for _ in range(16):
-        result = _custom_request(endpoint, headers) if base_url else _request(client, endpoint, headers)
+        result = (_custom_request(endpoint, headers, **custom_options) if base_url
+                  else _request(client, endpoint, headers))
         data = result.get("data")
         if not isinstance(data, list):
             raise InferenceError("invalid_output")
@@ -394,7 +399,8 @@ def infer(client: httpx.Client, provider: str, model: str, api_key: str, *,
           system: str, text: str, image: bytes | None = None,
           schema: dict | None = None, effort: str | None = None,
           on_usage: UsageReporter | None = None, base_url: str = "", external: bool = False,
-          image_media_type: str = "image/jpeg", video_url: str | None = None) -> InferenceResult:
+          image_media_type: str = "image/jpeg", video_url: str | None = None,
+          client_options: dict | None = None) -> InferenceResult:
     """Send one inference request and report usage before validating the generated output."""
     spec = PROVIDERS.get(provider)
     if spec is None or not valid_model(model):
@@ -414,7 +420,8 @@ def infer(client: httpx.Client, provider: str, model: str, api_key: str, *,
     if external and provider == "openai":
         body.pop("response_format", None)
     headers = _headers(provider, api_key, external=external)
-    response = (_custom_request(spec.inference_url(base_url), headers, body) if base_url
+    custom_options = {"client_options": client_options} if client_options is not None else {}
+    response = (_custom_request(spec.inference_url(base_url), headers, body, **custom_options) if base_url
                 else _request(client, spec.endpoint, headers, body))
     if on_usage is not None:
         report_usage(provider, response, model, on_usage)

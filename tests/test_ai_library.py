@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import io
+import ipaddress
 import json
 import os
 import tempfile
@@ -17,7 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from peach import web_ai_custom_tasks, web_ai_library, ai_prompts, web_ai_search, web_ai_timeline, ai_usage, personal_records, sample_images, web_catalog
+from peach import web_ai_custom_tasks, web_ai_library, ai_prompts, web_ai_search, web_ai_timeline, ai_usage, peach_proxy, personal_records, sample_images, web_catalog
 from peach.ai_inference import InferenceError, InferenceResult
 from peach import help_guide, help_repository, routes_api, web_ai_attachment, web_ai_help
 from peach.user_messages import UserValueError
@@ -1282,7 +1283,8 @@ class AILibraryTests(unittest.TestCase):
         self.assertEqual(result["models"][0]["efforts"], ("default", "low", "high"))
         self.assertTrue(result["models"][0]["vision"])
         listing.assert_called_once_with(self.state.http_transport.client, "anthropic", "example-gateway-key",
-                                        base_url="https://gateway.example:9443/v1", external=True)
+                                        base_url="https://gateway.example:9443/v1", external=True,
+                                        client_options={"trust_env": True})
         web_ai_library.configure(self.state, {**base, "label": "Example gateway"})
         result = web_ai_library.configure(self.state, {**base, "label": "Local models", "protocol": "openai",
             "base_url": "http://localhost:3425/v1", "port": "", "model": "local/model", "manual_model": True})
@@ -1318,3 +1320,40 @@ class AILibraryTests(unittest.TestCase):
         result = web_ai_library.configure(self.state, {"provider": gateway["id"], "remove": True})
         self.assertEqual([row["id"] for row in result["providers"] if row.get("custom")], [local["id"]])
         self.assertEqual(result["task_profiles"]["translate"], {})
+
+    def test_remote_custom_endpoints_follow_peach_proxy_while_local_endpoints_stay_direct(self):
+        proxy = "http://127.0.0.1:7890"
+        expected = {"trust_env": False, "proxy": proxy}
+        peach_proxy.save(self.root / "secrets", {"mode": "proxy", "proxy": proxy})
+        remote = {"provider": "custom", "protocol": "openai", "base_url": "https://gateway.example/v1",
+                  "api_key": "gateway-key", "model": "gateway/model"}
+        with patch.object(web_ai_library, "verify_model", return_value="gateway/model") as verify:
+            web_ai_library.verify_connection(self.state, remote)
+            self.assertEqual(verify.call_args.kwargs["client_options"], expected)
+        with patch.object(web_ai_library, "list_models", return_value=[{"id": "gateway/model", "label": "M"}]) as listing:
+            web_ai_library.connection_models(self.state, remote)
+            self.assertEqual(listing.call_args.kwargs["client_options"], expected)
+        configured = web_ai_library.configure(self.state, remote)
+        custom_id = next(row["id"] for row in configured["providers"] if row.get("custom"))
+        with patch.object(web_ai_library, "infer", return_value=InferenceResult("gateway/model", {})) as infer:
+            _, request = web_ai_library.task_request(self.state, "translate", custom_id)
+            request("catalog example", None, None, instructions="Translate")
+            self.assertEqual(infer.call_args.kwargs["client_options"], expected)
+
+        peach_proxy.save(self.root / "secrets", {"mode": "direct"})
+        with patch.object(web_ai_library, "verify_model", return_value="gateway/model") as verify:
+            web_ai_library.verify_connection(self.state, remote)
+            self.assertEqual(verify.call_args.kwargs["client_options"], {"trust_env": False})
+
+        lan_ip = str(ipaddress.IPv4Address(bytes((10, 0, 0, 20))))
+        with patch.object(peach_proxy, "client_options", side_effect=UserValueError("errors.peachProxy.conflict")):
+            for local_base in ("http://localhost:11434/v1", "http://127.0.0.1:11434/v1", f"https://{lan_ip}:8443/v1"):
+                with self.subTest(local_base=local_base), patch.object(web_ai_library, "verify_model",
+                                                                       return_value="local-model") as verify:
+                    web_ai_library.verify_connection(self.state, {**remote, "base_url": local_base, "model": "local-model"})
+                    self.assertNotIn("client_options", verify.call_args.kwargs)
+
+        self.assertEqual(
+            web_ai_library._transport_options(SimpleNamespace(), "openai", "https://gateway.example/v1"),
+            {"base_url": "https://gateway.example/v1"},
+        )
