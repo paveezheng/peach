@@ -512,6 +512,67 @@ describe('路由冒烟', () => {
     }
   });
 
+  it('AI 接入与可见模型弹层的错误提示在桌面与窄屏下保持整行宽度', { timeout: 60_000 }, async () => {
+    const assertWideAlert = async (alert: Locator, reference: Locator, label: string) => {
+      await alert.waitFor({ state: 'visible' });
+      const alertBox = await alert.boundingBox();
+      const refBox = await reference.boundingBox();
+      assert.ok(alertBox && refBox, `${label}：未取得错误提示或参照控件尺寸`);
+      assert.ok(alertBox.width >= refBox.width * 0.9,
+        `${label}：错误提示过窄，width=${Math.round(alertBox.width)} < 参照 ${Math.round(refBox.width)}`);
+      assert.ok(alertBox.height < alertBox.width,
+        `${label}：错误提示被挤成竖条，${Math.round(alertBox.width)}×${Math.round(alertBox.height)}`);
+    };
+
+    for (const viewport of VIEWPORTS) {
+      const opened = await visit(browser, '/settings/ai', viewport, async page => {
+        await page.route('**/api/ai-library/connections', route => route.fulfill({ json: {
+          settings_editable: true,
+          providers: [
+            { id: 'openai', label: 'OpenAI', model: 'gpt-6-luna', configured: true },
+            { id: 'deepseek', label: 'DeepSeek', model: '', configured: false },
+          ],
+        } }));
+        await page.route('**/api/ai-library/connections/models', route => route.fulfill({
+          status: 403, json: { message_code: 'api.aiLibrary.credentialTransport' },
+        }));
+        await page.route('**/api/ai-library/search-models*', route => route.fulfill({
+          status: 503, json: { message_code: 'api.aiLibrary.upstream' },
+        }));
+      });
+      try {
+        const page = opened.page;
+        const services = page.locator('#ai-services');
+        await services.getByRole('button', { name: '添加服务商', exact: true }).click();
+        const customForm = services.getByRole('form', { name: '添加服务商', exact: true });
+        await customForm.getByLabel('API 基础地址', { exact: true }).fill('https://example.test/v1');
+        await customForm.getByLabel('API Key', { exact: true }).fill('sk-fixture-key');
+        await customForm.getByRole('button', { name: '读取模型', exact: true }).click();
+        const customAlert = customForm.getByRole('alert').filter({ hasText: '请通过本机回环地址或 HTTPS 提交 API Key。' });
+        await assertWideAlert(customAlert, customForm.getByLabel('API Key', { exact: true }), `${viewport.name} 自定义服务商`);
+
+        const openaiForm = services.getByRole('form', { name: 'OpenAI', exact: true });
+        const openaiAlert = openaiForm.getByRole('alert').filter({ hasText: '请通过本机回环地址或 HTTPS 提交 API Key。' });
+        await assertWideAlert(openaiAlert, openaiForm.getByLabel('API Key', { exact: true }), `${viewport.name} OpenAI`);
+        await openaiAlert.getByRole('button', { name: '重新读取模型', exact: true }).waitFor({ state: 'visible' });
+
+        await openaiForm.getByRole('button', { name: '管理可见模型', exact: true }).click();
+        const dialog = page.getByRole('dialog', { name: '管理可见模型', exact: true });
+        const dialogAlert = dialog.getByRole('alert');
+        await assertWideAlert(dialogAlert, dialog.locator('[data-modal-content]'), `${viewport.name} 管理可见模型`);
+        await dialogAlert.getByRole('button', { name: '重新读取模型', exact: true }).waitFor({ state: 'visible' });
+        await page.keyboard.press('Escape');
+        await dialog.waitFor({ state: 'hidden' });
+
+        const box = await layout(page);
+        assert.ok(box.scrollWidth <= box.viewportWidth,
+          `${viewport.name}：横向溢出，scrollWidth ${box.scrollWidth} > 视口 ${box.viewportWidth}`);
+      } finally {
+        await opened.close();
+      }
+    }
+  });
+
   it('入库 toast 打开真实详情，标题使用番号或文件名，返回与前进恢复对应页面', { timeout: 60_000 }, async () => {
     const id = Number(requiredEnv('PEACH_E2E_ITEM'));
     let items: Array<{ id: number; kind: string; asset_id: number; label: string; at: number }> = [];

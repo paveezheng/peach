@@ -2,7 +2,7 @@
 (function() {
 	try {
 		var e = typeof globalThis < "u" ? globalThis : typeof window < "u" ? window : typeof global < "u" ? global : typeof self < "u" ? self : {}, t = new e.Error().stack;
-		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "d221038a-2c72-4611-a4fe-727038e159d0", e._sentryDebugIdIdentifier = "sentry-dbid-d221038a-2c72-4611-a4fe-727038e159d0");
+		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "6fd05fbf-99ea-47cc-87ce-17c56f55d2ba", e._sentryDebugIdIdentifier = "sentry-dbid-6fd05fbf-99ea-47cc-87ce-17c56f55d2ba");
 	} catch {}
 })();
 var e = Object.create, t = Object.defineProperty, n = Object.getOwnPropertyDescriptor, r = Object.getOwnPropertyNames, i = Object.getPrototypeOf, a = Object.prototype.hasOwnProperty, o = (e, t, n) => () => {
@@ -42398,31 +42398,31 @@ function _y({ tone: e, title: t, action: n, extra: r, detail: i, children: a, ac
 		case "info": return /* @__PURE__ */ (0, G.jsx)("div", {
 			id: c,
 			role: "status",
-			className: W("@container flex flex-col gap-2 rounded-2lg bg-notification-information-background px-3 py-2 text-notification-information-foreground", s),
+			className: W("flex min-w-0 flex-col gap-2 rounded-2lg bg-notification-information-background px-3 py-2 text-notification-information-foreground", s),
 			children: l
 		});
 		case "success": return /* @__PURE__ */ (0, G.jsx)("div", {
 			id: c,
 			role: "status",
-			className: W("@container flex flex-col gap-2 rounded-2lg bg-notification-success-background px-3 py-2 text-notification-success-foreground", s),
+			className: W("flex min-w-0 flex-col gap-2 rounded-2lg bg-notification-success-background px-3 py-2 text-notification-success-foreground", s),
 			children: l
 		});
 		case "warning": return /* @__PURE__ */ (0, G.jsx)("div", {
 			id: c,
 			role: "note",
-			className: W("@container flex flex-col gap-2 rounded-2lg bg-status-yellow-background px-3 py-2 text-status-yellow-text", s),
+			className: W("flex min-w-0 flex-col gap-2 rounded-2lg bg-status-yellow-background px-3 py-2 text-status-yellow-text", s),
 			children: l
 		});
 		case "error": return /* @__PURE__ */ (0, G.jsx)("div", {
 			id: c,
 			role: "alert",
-			className: W("@container flex flex-col gap-2 rounded-2lg bg-background-tertiary-error px-3 py-2 text-text-error-primary", s),
+			className: W("flex min-w-0 flex-col gap-2 rounded-2lg bg-background-tertiary-error px-3 py-2 text-text-error-primary", s),
 			children: l
 		});
 		default: return /* @__PURE__ */ (0, G.jsx)("div", {
 			id: c,
 			role: "note",
-			className: W("@container flex flex-col gap-2 rounded-2lg bg-background-tertiary-default px-3 py-2 text-text-secondary", s),
+			className: W("flex min-w-0 flex-col gap-2 rounded-2lg bg-background-tertiary-default px-3 py-2 text-text-secondary", s),
 			children: l
 		});
 	}
@@ -63329,4 +63329,4 @@ Rt(), bR();
 var SR = document.getElementById("peach-page"), CR = SR ? xR[SR.dataset.page ?? ""] : void 0;
 SR && CR && (0, qt.createRoot)(SR).render(/* @__PURE__ */ (0, G.jsx)(X8, { children: /* @__PURE__ */ (0, G.jsx)(CR, { data: { ...SR.dataset } }) }));
 
-//# debugId=d221038a-2c72-4611-a4fe-727038e159d0
+//# debugId=6fd05fbf-99ea-47cc-87ce-17c56f55d2ba

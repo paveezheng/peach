@@ -445,12 +445,16 @@ function ModelPicker({ catalog, selected, onChange, disabled, enabled, hint, sav
       })}
     </Select>
     {enabled && catalog.loading ? <VisuallyHidden role="status">{placeholder}</VisuallyHidden> : null}
-    {enabled && !catalog.loading && !catalog.models.length ? <div className="flex flex-wrap items-center gap-x-2">
-      {catalog.error ? <ErrorText>{catalog.error}</ErrorText> : <Help role="status">{t('settings:aiLibrary.modelsEmpty')}</Help>}
-      {!action ? <Button variant="ghost" size="small" type="button" onClick={catalog.retry} disabled={disabled}>
+    {enabled && !catalog.loading && !catalog.models.length ? catalog.error
+      ? <Note tone="error" action={!action ? <Button variant="secondary" size="small" type="button" onClick={catalog.retry} disabled={disabled}>
         {t('settings:aiLibrary.retryModels')}
-      </Button> : null}
-    </div> : null}
+      </Button> : undefined}>{catalog.error}</Note>
+      : <div className="flex flex-wrap items-center gap-x-2">
+        <Help role="status">{t('settings:aiLibrary.modelsEmpty')}</Help>
+        {!action ? <Button variant="ghost" size="small" type="button" onClick={catalog.retry} disabled={disabled}>
+          {t('settings:aiLibrary.retryModels')}
+        </Button> : null}
+      </div> : null}
     {savedModel && savedModel !== selected ? <Help>{t('settings:aiLibrary.savedModel', { model: aiModelLabel(savedModel) })}</Help> : null}
   </div>;
 }

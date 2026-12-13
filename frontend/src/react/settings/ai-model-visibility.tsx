@@ -7,8 +7,9 @@ import { errorMessage } from '../../api';
 import { t } from '../../i18n';
 import { AIProviderLabel } from '../components/ai-provider-logo';
 import { ModalFrame, ModalHeader } from '../components/modal-frame';
+import { Note } from '../components/note';
 import { OrderedPreferenceList } from '../components/ordered-preference-list';
-import { ErrorText, Help } from './section';
+import { Help } from './section';
 import { aiModelLabel, isAIConnectionUnconfigured, matchesAIModel, useAIConnectionModels, type AIModel } from './use-ai-models';
 
 type Connection = { id: string; label: string; base_url?: string; protocol?: string };
@@ -85,10 +86,11 @@ export function AIModelVisibilityButton({ connection, disabled }: { connection: 
         {catalog.isPending ? <Help role="status">{t('settings:aiLibrary.modelsLoading')}</Help> : null}
         {isAIConnectionUnconfigured(catalog.error) ? <Help role="status">
           <span data-copy-key="settings.aiLibrary.taskConnectFirst">{t('settings:aiLibrary.taskConnectFirst')}</span>
-        </Help> : catalog.error ? <div className="flex flex-wrap items-center gap-2">
-          <ErrorText>{errorMessage(catalog.error)}</ErrorText>
-          <Button type="button" size="small" variant="ghost" onClick={() => { void catalog.refetch(); }}>{t('settings:aiLibrary.retryModels')}</Button>
-        </div> : null}
+        </Help> : catalog.error ? <Note tone="error" action={
+          <Button type="button" size="small" variant="secondary" onClick={() => { void catalog.refetch(); }}>
+            {t('settings:aiLibrary.retryModels')}
+          </Button>
+        }>{errorMessage(catalog.error)}</Note> : null}
         {catalog.isSuccess ? <>
           <Help role="status">{copy('count', { shown: visible.length, total: models.length })}</Help>
           {models.length ? <>
