@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from peach import public_http, routes_media
+from peach import http, public_http, routes_media
 
 
 class PublicHttpTests(unittest.TestCase):
@@ -34,6 +34,7 @@ class PublicHttpTests(unittest.TestCase):
 
     def test_a_fake_ip_answer_is_handed_to_the_local_proxy(self):
         """开着 Fake-IP 的机器上本机 DNS 只回虚拟地址：连过去交给代理，不把圆标全退成地球。"""
+        self.assertIs(public_http.FAKE_IP, http.FAKE_IP)
         self.dns.return_value = ('198.18.0.76',)
         self.assertEqual(public_http.get('https://public.example/icon').body, b'pixels')
         target = self.session.call_args.kwargs['curl_options'][public_http.CurlOpt.CONNECT_TO]

@@ -71,16 +71,29 @@ class InferenceTests(unittest.TestCase):
             self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "1.1.1.1", 8443))
         with patch.object(ai_endpoints, "host_addresses", return_value=("198.18.0.76",)):
             self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "198.18.0.76", 8443))
-        with patch.object(ai_endpoints, "host_addresses", return_value=("198.18.0.76", "fd00::76")):
+        with patch.object(ai_endpoints, "host_addresses", return_value=("fc00::76",)):
+            self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "fc00::76", 8443))
+        with patch.object(ai_endpoints, "host_addresses", return_value=("fc00::76", "198.18.0.76")):
             self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "198.18.0.76", 8443))
-        for bad_targets in (("1.1.1.1", "127.0.0.1"), ("198.18.0.76", "1.1.1.1"), ("198.18.0.76", "127.0.0.1")):
-            with patch.object(ai_endpoints, "host_addresses", return_value=bad_targets):
+        for bad_targets in (
+            (),
+            ("not-an-ip",),
+            ("fd00::1",),
+            ("198.18.0.76", "fd00::1"),
+            ("1.1.1.1", "127.0.0.1"),
+            ("198.18.0.76", "1.1.1.1"),
+            ("198.18.0.76", "127.0.0.1"),
+        ):
+            with self.subTest(bad_targets=bad_targets):
+                with patch.object(ai_endpoints, "host_addresses", return_value=bad_targets):
+                    with self.assertRaises(ValueError):
+                        ai_endpoints.pinned_target(base + "/models")
+        for bad_url in ("http://example.com", "https://198.18.0.76/v1", "https://[fc00::76]/v1"):
+            with self.subTest(bad_url=bad_url):
                 with self.assertRaises(ValueError):
-                    ai_endpoints.pinned_target(base + "/models")
-        with self.assertRaises(ValueError):
-            ai_endpoints.normalize_base("http://example.com")
-        with self.assertRaises(ValueError):
-            ai_endpoints.normalize_base("https://198.18.0.76/v1")
+                    ai_endpoints.normalize_base(bad_url)
+                with self.assertRaises(ValueError):
+                    ai_endpoints.pinned_target(bad_url)
 
     def test_usage_includes_claude_cache_tokens_without_double_counting_chat_completions(self):
         cases = (
