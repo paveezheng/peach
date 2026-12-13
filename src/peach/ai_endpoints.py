@@ -17,6 +17,12 @@ _LAN_V4 = (
     ipaddress.IPv4Network((bytes((192, 168, 0, 0)), 16)),
 )
 _LAN_V6 = ipaddress.IPv6Network("fc00::/7")
+# Clash / Mihomo / Stash Fake-IP pool (same range accepted by public_http.FAKE_IP).
+_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_fake_ip(ip):
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP
 
 
 def is_private_lan(ip):
@@ -74,7 +80,12 @@ def pinned_target(endpoint: str) -> tuple[str, str, int]:
         ip = ipaddress.ip_address(host)
     except ValueError:
         addresses = host_addresses(host)
-        if not addresses or not all(_public(ipaddress.ip_address(address)) for address in addresses):
-            raise ValueError("API host must resolve to public addresses")
+        parsed_addresses = [ipaddress.ip_address(address) for address in addresses]
+        if not parsed_addresses or not (
+            all(_public(item) for item in parsed_addresses)
+            or all(_is_fake_ip(item) or (isinstance(item, ipaddress.IPv6Address) and is_private_lan(item))
+                   for item in parsed_addresses)
+        ):
+            raise ValueError("API host must resolve to public or Fake-IP addresses")
         return host, addresses[0], port
     return host, str(ip), port

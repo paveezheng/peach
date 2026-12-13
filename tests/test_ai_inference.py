@@ -69,11 +69,18 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(base, "https://example.com:8443/proxy/v1")
         with patch.object(ai_endpoints, "host_addresses", return_value=("1.1.1.1", "8.8.8.8")):
             self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "1.1.1.1", 8443))
-        with patch.object(ai_endpoints, "host_addresses", return_value=("1.1.1.1", "127.0.0.1")):
-            with self.assertRaises(ValueError):
-                ai_endpoints.pinned_target(base + "/models")
+        with patch.object(ai_endpoints, "host_addresses", return_value=("198.18.0.76",)):
+            self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "198.18.0.76", 8443))
+        with patch.object(ai_endpoints, "host_addresses", return_value=("198.18.0.76", "fd00::76")):
+            self.assertEqual(ai_endpoints.pinned_target(base + "/models"), ("example.com", "198.18.0.76", 8443))
+        for bad_targets in (("1.1.1.1", "127.0.0.1"), ("198.18.0.76", "1.1.1.1"), ("198.18.0.76", "127.0.0.1")):
+            with patch.object(ai_endpoints, "host_addresses", return_value=bad_targets):
+                with self.assertRaises(ValueError):
+                    ai_endpoints.pinned_target(base + "/models")
         with self.assertRaises(ValueError):
             ai_endpoints.normalize_base("http://example.com")
+        with self.assertRaises(ValueError):
+            ai_endpoints.normalize_base("https://198.18.0.76/v1")
 
     def test_usage_includes_claude_cache_tokens_without_double_counting_chat_completions(self):
         cases = (
