@@ -823,7 +823,7 @@ def _attach_index_favorites(connection, rows: list[dict]) -> None:
 
 #: 索引页账本那一段读到的表：计数与代表作、分类、事务所成员与官网、片商旗下 label、
 #: 订阅状态，以及收藏（存在 `profile` 里，按别名与重定向解析成规范实体）。
-INDEX_TABLES = ("asset", "asset_entity", "asset_tag", "asset_tag_preference", "entity",
+INDEX_TABLES = ("asset_catalog", "asset_entity", "asset_tag", "asset_tag_preference", "entity",
                 "entity_alias", "entity_redirect", "entity_classification", "entity_external_ref",
                 "entity_identity_link", "entity_link", "entity_membership", "label_maker",
                 "feed_source", "follow_source", "profile")

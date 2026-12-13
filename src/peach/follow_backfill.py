@@ -451,18 +451,27 @@ class Backfill:
         页面照实显示，补好凭据后下次启动再补。"""
         if not self.available():
             return
+        from . import repository
         self._stopping.clear()
-        for spec in JOBS:
-            try:
-                with self.database.read_connection() as connection:
-                    previous = receipts(connection, spec)
-                latest = previous[0] if previous else None
-                self.begin(spec.item, backup=not previous,
-                           resume_id=latest[0] if latest and latest[1].get('state') == 'running' else None)
-            except UserValueError:
-                LOGGER.info('Follow backfill %s waits for credentials', spec.item)
-            except Exception:  # noqa: BLE001 — 这一项起不来不影响其它服务
-                LOGGER.warning('Follow backfill %s could not start', spec.item, exc_info=True)
+
+        def boot() -> None:
+            for spec in JOBS:
+                try:
+                    with self.database.read_connection() as connection:
+                        previous = receipts(connection, spec)
+                    latest = previous[0] if previous else None
+                    self.begin(spec.item, backup=not previous,
+                               resume_id=latest[0] if latest and latest[1].get('state') == 'running' else None)
+                except UserValueError:
+                    LOGGER.info('Follow backfill %s waits for credentials', spec.item)
+                except Exception:  # noqa: BLE001 — 这一项起不来不影响其它服务
+                    LOGGER.warning('Follow backfill %s could not start', spec.item, exc_info=True)
+
+        previous_flag = getattr(repository._WRITER, 'background', False)
+        try:
+            repository.in_background(boot)()
+        finally:
+            repository._WRITER.background = previous_flag
 
     def stop(self) -> None:
         self._stopping.set()
@@ -504,6 +513,14 @@ class Backfill:
             remaining -= step
 
     def _run(self, spec: Job, rows: list[dict], credential, resume_id: str | None, backup: bool) -> None:
+        from . import repository
+        previous = getattr(repository._WRITER, 'background', False)
+        try:
+            repository.in_background(self._run_body)(spec, rows, credential, resume_id, backup)
+        finally:
+            repository._WRITER.background = previous
+
+    def _run_body(self, spec: Job, rows: list[dict], credential, resume_id: str | None, backup: bool) -> None:
         from .task_control import Cancelled, bind
         receipt_id = resume_id or f'{spec.prefix}{time.time_ns()}'
         receipt = {'state': 'running', 'checked': [], 'missed': [], 'rows': [], 'changed': 0}

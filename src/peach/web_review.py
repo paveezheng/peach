@@ -91,7 +91,7 @@ class ReviewContract(Protocol):
 LIVE_CATEGORIES = ("code_creators",)
 #: 复核页的类别全集。页面的 tab 次序由 `app.js` 的 `REVIEW_LABELS` 定，与这里无关。
 REVIEW_CATEGORIES = (*CANDIDATE_PREFIX, *LIVE_CATEGORIES)
-REVIEW_TABLES = ("asset", "asset_tag", "asset_entity", "entity", "entity_alias", "entity_redirect",
+REVIEW_TABLES = ("asset_catalog", "asset_tag", "asset_entity", "entity", "entity_alias", "entity_redirect",
                  "review_decision", "genre_decision")
 #: 复核卡片上那张脸属于哪种实体。页面按同一张表决定 `/entity-image` 的 kind
 #: （`app.js` 的 `ENTITY_REVIEW_CATEGORIES`），两边必须逐字一致：这边判成 creator、

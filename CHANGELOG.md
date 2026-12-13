@@ -16,6 +16,10 @@ Entries are written for users to scan: one sentence each, saying where something
 
 ## [Unreleased]
 
+### Fixed / 修复
+
+- **Interface**: Playback counts and background maintenance keep review, index, related, search, and artwork caches warm, and health checks cache migration reads (#718). / **界面**：起播计数与后台维护保留复核、索引、相关推荐、搜索补全与图片目录缓存，健康检查复用迁移清单缓存（#718）。
+
 ## [0.65.0] - 2026-12-06
 
 ### Added / 新增

@@ -344,6 +344,14 @@ class CoverRepair:
         self._stopping.set()
 
     def _automatic(self, wait: float) -> None:
+        from . import repository
+        previous = getattr(repository._WRITER, 'background', False)
+        try:
+            repository.in_background(self._automatic_body)(wait)
+        finally:
+            repository._WRITER.background = previous
+
+    def _automatic_body(self, wait: float) -> None:
         if self._stopping.wait(wait) or not self.available():
             return
         from .feed_followup import RETRY_AFTER
@@ -454,6 +462,14 @@ class CoverRepair:
             return None
 
     def _run(self) -> None:
+        from . import repository
+        previous = getattr(repository._WRITER, 'background', False)
+        try:
+            repository.in_background(self._run_body)()
+        finally:
+            repository._WRITER.background = previous
+
+    def _run_body(self) -> None:
         from .task_control import Cancelled, bind, checkpoint
 
         self._review_pending = False

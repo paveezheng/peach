@@ -744,14 +744,22 @@ class JavBrowser:
         只登记这一行：封面与资料的积压由新作的定时刷新顺带补上，不在队列线程里另起取资料任务。
         查找记录从这一次起算间隔。来源暂停时记未取得，完整查找无命中时才计入查找次数。
         """
-        from . import wants
+        from . import repository, wants
         try:
             if not self.want_on_no_match():
                 return
-            with self.contract.database.write_transaction() as connection:
-                row = wants.add_code(connection, code)
-                wants.record_search(connection, row["id"], "none" if complete else "error")
-            self.contract.cache_bust()
+
+            def write() -> None:
+                with self.contract.database.write_transaction() as connection:
+                    row = wants.add_code(connection, code)
+                    wants.record_search(connection, row["id"], "none" if complete else "error")
+                self.contract.cache_bust()
+
+            previous = getattr(repository._WRITER, "background", False)
+            try:
+                repository.in_background(write)()
+            finally:
+                repository._WRITER.background = previous
         except UserValueError:
             pass
         except Exception as error:
@@ -1222,10 +1230,19 @@ class JavBrowser:
             return min(max(0.0, min(moments) - self.downloads.clock()), WALL_CLOCK_RECHECK)
 
     def _loop(self):
-        while not self._stop.is_set():
-            self._wake.clear()
-            if not self.process_one():
-                self._wake.wait(self.idle_wait())
+        from . import repository
+
+        def loop_body():
+            while not self._stop.is_set():
+                self._wake.clear()
+                if not self.process_one():
+                    self._wake.wait(self.idle_wait())
+
+        previous = getattr(repository._WRITER, "background", False)
+        try:
+            repository.in_background(loop_body)()
+        finally:
+            repository._WRITER.background = previous
 
     def stop(self):
         self._stop.set()

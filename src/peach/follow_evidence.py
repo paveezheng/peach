@@ -210,6 +210,14 @@ class Reclaim:
             return None
 
     def _run(self) -> None:
+        from . import repository
+        previous = getattr(repository._WRITER, 'background', False)
+        try:
+            repository.in_background(self._run_body)()
+        finally:
+            repository._WRITER.background = previous
+
+    def _run_body(self) -> None:
         """删除这一轮。和其他后台任务一样登记进任务中心：`bind` 让活动页读得到这条线程的占用，
         每份快照前过一次 `checkpoint('scan')`，暂停、取消与低占用 / 标准 / 高强度速度档都在那里生效。"""
         from .task_control import Cancelled, bind, checkpoint

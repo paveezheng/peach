@@ -408,7 +408,7 @@ class WebContract:
         try:
             with self.read_connection() as connection:
                 revisions = {str(table): int(count) for table, count in connection.execute(
-                    "SELECT tbl, total(n) FROM ledger_revision GROUP BY tbl")}
+                    "SELECT tbl, n FROM ledger_revision")}
         except sqlite3.Error:
             revisions = None
         if snapshot is not None:
@@ -617,7 +617,7 @@ class WebContract:
         version = path_version(root)
         with self.cache_lock:
             lock = self.aggregate_locks.setdefault(key, threading.RLock())
-            if version is not None and ttl == math.inf:
+            if version is not None:
                 self.revision_cache_keys.add(key)
         with lock:
             if version is None:

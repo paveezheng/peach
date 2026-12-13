@@ -201,10 +201,18 @@ class IdleLoudness:
         elif status in {"ready", "unavailable"}:
             self.queue.complete(entry)
 
+    def _run_step(self) -> None:
+        from . import repository
+        previous = getattr(repository._WRITER, "background", False)
+        try:
+            repository.in_background(self.step)()
+        finally:
+            repository._WRITER.background = previous
+
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
-                await asyncio.to_thread(self.step)
+                await asyncio.to_thread(self._run_step)
             except (OSError, ValueError, sqlite3.Error):
                 LOGGER.exception("Could not process the background loudness queue")
             try:

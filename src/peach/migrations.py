@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePath, PureWindowsPath
@@ -29,20 +30,56 @@ class Migration:
     checksum: str
 
 
+_DISCOVER_LOCK = threading.Lock()
+_DIR_FILES_CACHE: dict[str, tuple[tuple[int, int], tuple[Path, ...]]] = {}
+_FILE_MIGRATION_CACHE: dict[tuple[str, int, int, int], Migration] = {}
+
+
+def _migration_paths(directory: Path) -> tuple[Path, ...]:
+    """按目录 `(mtime_ns, ino)` 缓存排序后的迁移脚本列表，目录结构不变时免 glob。"""
+    try:
+        st = directory.stat()
+    except OSError as exc:
+        raise FileNotFoundError(f"migration directory does not exist: {directory}") from exc
+    if not os.path.isdir(directory):
+        raise FileNotFoundError(f"migration directory does not exist: {directory}")
+    dir_key = str(directory)
+    dir_sig = (st.st_mtime_ns, st.st_ino)
+    with _DISCOVER_LOCK:
+        cached = _DIR_FILES_CACHE.get(dir_key)
+        if cached is not None and cached[0] == dir_sig:
+            return cached[1]
+    paths = tuple(sorted(directory.glob("[0-9][0-9][0-9][0-9]_*.sql")))
+    with _DISCOVER_LOCK:
+        if len(_DIR_FILES_CACHE) >= 32:
+            _DIR_FILES_CACHE.clear()
+        _DIR_FILES_CACHE[dir_key] = (dir_sig, paths)
+    return paths
+
+
 def discover(directory: Path) -> list[Migration]:
     # `Path.glob` 对不存在的目录返回空序列，于是「一个 migration 都没有」和「根本没找到
     # migration 目录」会长得一模一样：`upgrade` 报 0 个迁移、`status` 报 0 pending，
     # 而账本是个 0 字节的空文件。空账本被当成迁移到位的账本是数据完整性问题，所以这里
     # 直接拒绝。目录缺失的真实原因通常是 `pip install .`（非 editable）——wheel 只装
     # `src/` 下的包，仓库根的 `migrations/` 不在里面。
-    if not directory.is_dir():
-        raise FileNotFoundError(f"migration directory does not exist: {directory}")
+    paths = _migration_paths(directory)
     migrations: list[Migration] = []
-    for path in sorted(directory.glob("[0-9][0-9][0-9][0-9]_*.sql")):
-        version, name = path.stem.split("_", 1)
-        sql = path.read_text(encoding="utf-8")
-        checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
-        migrations.append(Migration(version, name, path, sql, checksum))
+    for path in paths:
+        st = path.stat()
+        file_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+        with _DISCOVER_LOCK:
+            cached = _FILE_MIGRATION_CACHE.get(file_key)
+        if cached is None:
+            version, name = path.stem.split("_", 1)
+            sql = path.read_text(encoding="utf-8")
+            checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+            cached = Migration(version, name, path, sql, checksum)
+            with _DISCOVER_LOCK:
+                if len(_FILE_MIGRATION_CACHE) >= 512:
+                    _FILE_MIGRATION_CACHE.clear()
+                _FILE_MIGRATION_CACHE[file_key] = cached
+        migrations.append(cached)
     versions = [m.version for m in migrations]
     if len(versions) != len(set(versions)):
         raise ValueError("duplicate migration versions")
