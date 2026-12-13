@@ -131,51 +131,53 @@ def q_tasks(contract, args):
 
 
 def _tasks(contract, args):
-    payload = _payload_reader(contract)
     status = str((args or {}).get("status") or "").strip()
     task_key = str((args or {}).get("task_key") or "").strip()
     limit = _limit(args)
     before = _before(args)
     if before is not None and (status or task_key):
         raise UserValueError("api.tasks.cursorWithFilter")
-    if status or task_key:
-        rows = contract.task_runs.query(status=status, task_key=task_key, limit=limit)
-        return {"ok": True, "filtered": True, "available": True,
-                "runs": [payload(row) for row in rows]}
-    page, total, finished, has_more = _recent_page(contract, args, limit, before)
-    if before is not None:
-        return {"ok": True, "filtered": False, "available": True,
-                "finished": [payload(row) for row in finished],
-                "finished_has_more": has_more,
-                "followup_counts": _parent_counts(contract, finished)}
-    running = _active(contract, limit)
-    # 还在跑的那一轮已经跑完的后继：它们挂在「正在进行」那张卡下面，不在哪一页里。
-    finished += contract.task_runs.settled_followups(
-        [row.id for row in running if not row.followup])
-    # 后继还在排或在跑、自己已经结束的父任务：它可能比「最近完成」这一页还早，不单独下发的话，
-    # 它派出的后继在页面上找不到父卡，会一条条散开。它不进 `finished`，翻页游标才不会跳过中间那段。
-    shown = {row.id for row in (*running, *finished)}
-    working = [row for row in contract.task_runs.active_parents() if row.id not in shown]
-    return {
-        "ok": True,
-        "filtered": False,
-        "available": True,
-        "result_versions": result_versions(contract),
-        # 逐部到来的入库通知，页面常驻的任务轮询拿去弹 toast（`ingest_notices`）。
-        "ingest_notices": NOTICES.snapshot(),
-        "running": [payload(row) for row in running],
-        # 被挡掉的那些也在 `finished` 里（它们是 `cancelled`），这里单独再挑一份：
-        # 「为什么没跑」是用户来这一页的主要问题，不该让他在完成列表里自己找。
-        "skipped": [payload(row) for row in finished
-                    if row.status == "cancelled" and "blocked_by" in row.result_summary],
-        "finished": [payload(row) for row in finished],
-        "finished_has_more": has_more,
-        "finished_total": total,
-        "finished_page": page,
-        "working_parents": [payload(row) for row in working],
-        "followup_counts": _parent_counts(contract, (*running, *finished, *working)),
-        "statuses": {"active": list(ACTIVE_STATUSES), "finished": list(TERMINAL_STATUSES)},
-    }
+    # 整次 `/api/tasks` 组装复用同一条只读连接，消除内部近十次 `TaskRunStore` 读查询的反复借还开销。
+    with contract.task_runs.database.read_connection():
+        payload = _payload_reader(contract)
+        if status or task_key:
+            rows = contract.task_runs.query(status=status, task_key=task_key, limit=limit)
+            return {"ok": True, "filtered": True, "available": True,
+                    "runs": [payload(row) for row in rows]}
+        page, total, finished, has_more = _recent_page(contract, args, limit, before)
+        if before is not None:
+            return {"ok": True, "filtered": False, "available": True,
+                    "finished": [payload(row) for row in finished],
+                    "finished_has_more": has_more,
+                    "followup_counts": _parent_counts(contract, finished)}
+        running = _active(contract, limit)
+        # 还在跑的那一轮已经跑完的后继：它们挂在「正在进行」那张卡下面，不在哪一页里。
+        finished += contract.task_runs.settled_followups(
+            [row.id for row in running if not row.followup])
+        # 后继还在排或在跑、自己已经结束的父任务：它可能比「最近完成」这一页还早，不单独下发的话，
+        # 它派出的后继在页面上找不到父卡，会一条条散开。它不进 `finished`，翻页游标才不会跳过中间那段。
+        shown = {row.id for row in (*running, *finished)}
+        working = [row for row in contract.task_runs.active_parents() if row.id not in shown]
+        return {
+            "ok": True,
+            "filtered": False,
+            "available": True,
+            "result_versions": result_versions(contract),
+            # 逐部到来的入库通知，页面常驻的任务轮询拿去弹 toast（`ingest_notices`）。
+            "ingest_notices": NOTICES.snapshot(),
+            "running": [payload(row) for row in running],
+            # 被挡掉的那些也在 `finished` 里（它们是 `cancelled`），这里单独再挑一份：
+            # 「为什么没跑」是用户来这一页的主要问题，不该让他在完成列表里自己找。
+            "skipped": [payload(row) for row in finished
+                        if row.status == "cancelled" and "blocked_by" in row.result_summary],
+            "finished": [payload(row) for row in finished],
+            "finished_has_more": has_more,
+            "finished_total": total,
+            "finished_page": page,
+            "working_parents": [payload(row) for row in working],
+            "followup_counts": _parent_counts(contract, (*running, *finished, *working)),
+            "statuses": {"active": list(ACTIVE_STATUSES), "finished": list(TERMINAL_STATUSES)},
+        }
 
 
 def _recent_page(contract, args, limit: int, before):
@@ -209,27 +211,28 @@ def _parent_counts(contract, rows) -> dict[str, dict[str, int]]:
 
 
 def q_task(contract, run_id):
-    run = contract.task_runs.get(int(run_id))
-    if run is None:
-        # KeyError 在 API 层被翻成 404；ValueError 会变成 400，那是参数错，不是这里的事。
-        raise TaskRunMissing("errors.webTasks.runMissing", {"run_id": run_id})
-    # 父子两头都给：从后继那一行点进来的人要知道它是哪一轮派出来的，从父任务点进来的
-    # 要知道派出去的几条跑成什么样（ADR-0040）。父只给一层，链根在 `root_run_id` 上。
-    parent = (contract.task_runs.get(run.parent_run_id)
-              if run.parent_run_id else None)
-    # 卡片展开时每两秒取一次：一轮派出上千条后继时只给在跑的与最近派出的那些，计数按全部后继算。
-    children = contract.task_runs.children(run.id, limit=TASK_FOLLOWUP_LIMIT)
-    displayed = [run.id, *(child.id for child in children)]
-    if parent:
-        displayed.append(parent.id)
-    payload = _payload_reader(contract, run_ids=displayed)
-    followups = [payload(child) for child in children]
-    counts = contract.task_runs.followup_counts([run.id]).get(run.id, {})
-    return {"ok": True, "run": payload(run),
-            "parent": payload(parent) if parent else None,
-            "followups": followups,
-            "followup_counts": counts,
-            "followup_total": sum(counts.values())}
+    with contract.task_runs.database.read_connection():
+        run = contract.task_runs.get(int(run_id))
+        if run is None:
+            # KeyError 在 API 层被翻成 404；ValueError 会变成 400，那是参数错，不是这里的事。
+            raise TaskRunMissing("errors.webTasks.runMissing", {"run_id": run_id})
+        # 父子两头都给：从后继那一行点进来的人要知道它是哪一轮派出来的，从父任务点进来的
+        # 要知道派出去的几条跑成什么样（ADR-0040）。父只给一层，链根在 `root_run_id` 上。
+        parent = (contract.task_runs.get(run.parent_run_id)
+                  if run.parent_run_id else None)
+        # 卡片展开时每两秒取一次：一轮派出上千条后继时只给在跑的与最近派出的那些，计数按全部后继算。
+        children = contract.task_runs.children(run.id, limit=TASK_FOLLOWUP_LIMIT)
+        displayed = [run.id, *(child.id for child in children)]
+        if parent:
+            displayed.append(parent.id)
+        payload = _payload_reader(contract, run_ids=displayed)
+        followups = [payload(child) for child in children]
+        counts = contract.task_runs.followup_counts([run.id]).get(run.id, {})
+        return {"ok": True, "run": payload(run),
+                "parent": payload(parent) if parent else None,
+                "followups": followups,
+                "followup_counts": counts,
+                "followup_total": sum(counts.values())}
 
 
 def _payload_reader(contract, *, run_ids=None):
