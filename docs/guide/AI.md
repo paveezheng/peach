@@ -1,4 +1,4 @@
-<!-- translated-from: docs/zh-CN/guide/AI.md sha256:1aa2ea6c283e -->
+<!-- translated-from: docs/zh-CN/guide/AI.md sha256:c9b706040eab -->
 
 # AI features: connect a service and use the AI Assistant
 
@@ -47,8 +47,8 @@ To change the key later, enter the new key and save. Leaving the field empty kee
 
 "API endpoint" defaults to "Official endpoint". If the provider offers a compatible endpoint, choose "Custom endpoint", enter the complete "API base URL", including its port and path. The address must meet these requirements:
 
-- Public addresses must use HTTPS. Loopback addresses, private LAN IPs, and local hostnames (such as container names, `host.docker.internal`, or `*.local`) also support HTTP.
-- Local hostnames must resolve to loopback or private LAN addresses. Public domain names must use HTTPS and resolve to public or private LAN addresses.
+- Public addresses must use HTTPS. Loopback addresses, private LAN IPs, and local hostnames (such as container names, `host.docker.internal`, or `*.local`) also support HTTP. Container and local hostnames allow only letters, digits, and hyphens (no underscores).
+- Local hostnames must resolve to loopback or private LAN addresses. Public domain names must use HTTPS and resolve to public or private LAN addresses. If dual-stack IPv6 resolution causes `.local` or `.lan` validation to fail, enter the IPv4 private IP directly.
 - Peach doesn't follow redirects, so enter the service's actual API address.
 - After you change the address, enter the API key for that address again, then click "Load models".
 
