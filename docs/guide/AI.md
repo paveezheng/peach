@@ -1,4 +1,4 @@
-<!-- translated-from: docs/zh-CN/guide/AI.md sha256:c748d067b47a -->
+<!-- translated-from: docs/zh-CN/guide/AI.md sha256:1aa2ea6c283e -->
 
 # AI features: connect a service and use the AI Assistant
 
@@ -47,8 +47,8 @@ To change the key later, enter the new key and save. Leaving the field empty kee
 
 "API endpoint" defaults to "Official endpoint". If the provider offers a compatible endpoint, choose "Custom endpoint", enter the complete "API base URL", including its port and path. The address must meet these requirements:
 
-- Remote addresses must use HTTPS. Only loopback addresses can use HTTP.
-- A domain name must resolve to public addresses. For a service on your LAN, enter its private IP address directly.
+- Public addresses must use HTTPS. Loopback addresses, private LAN IPs, and local hostnames (such as container names, `host.docker.internal`, or `*.local`) also support HTTP.
+- Local hostnames must resolve to loopback or private LAN addresses. Public domain names must use HTTPS and resolve to public or private LAN addresses.
 - Peach doesn't follow redirects, so enter the service's actual API address.
 - After you change the address, enter the API key for that address again, then click "Load models".
 
@@ -292,7 +292,7 @@ Before sending, the page names the recipient next to the action, for example "Ge
 | "To use AI on this device, set an access password under Network and access on that computer…" | Set an access password as described in [Network access](../deploy/NETWORK_ACCESS.md#access-password-and-access-token), then sign in on this device |
 | "Submit API keys over HTTPS or through the local loopback address." | Open Peach through a loopback address on the computer running it, or over HTTPS, or use the terminal command |
 | "The AI service rejected the credentials. Check the API key and access permissions." | In the provider's console, check that the key is valid and has model access, then enter it again and save |
-| "Check the API base URL, DNS, and port." | Check the address and port. Remote addresses must use HTTPS, domain names must resolve to public addresses, and the address must not redirect |
+| "Check the API base URL, DNS, and port." | Check the address and port. Public addresses must use HTTPS, local hostnames must resolve to loopback or private LAN addresses, and the address must not redirect |
 | "The endpoint changed. Enter the API key for the new endpoint." | Enter the key again after changing the address or protocol |
 | The model list is empty, or "This connection returned no models." appears | Click "Reload models". If a custom provider has no model catalog, click "Enter model ID manually" |
 | "This model ID is missing from the catalog…" | Click "Load models" and choose again, or check the model ID you entered manually |

@@ -5,9 +5,11 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
-from .http import host_addresses
+from .http import LOCAL_NAME_SUFFIXES, host_addresses
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_SINGLE_LABEL = re.compile(_LABEL, re.ASCII)
+_HEX_LITERAL = re.compile(r"0x[0-9a-f]+", re.ASCII)
 _DOMAIN = re.compile(rf"(?:{_LABEL}\.)+{_LABEL}", re.ASCII)
 _PATH = re.compile(r"(?:/[A-Za-z0-9_~.\-]+)*/?", re.ASCII)
 # RFC 1918 private IPv4 ranges and RFC 4193 unique-local IPv6.
@@ -27,6 +29,21 @@ def is_private_lan(ip):
 
 def _public(ip):
     return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
+def _unwrap_ip(address: str):
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_local_name(host: str) -> bool:
+    if host == "localhost":
+        return True
+    if "." not in host:
+        return bool(_SINGLE_LABEL.fullmatch(host)) and not host.isdigit() and not _HEX_LITERAL.fullmatch(host)
+    return any(host == suffix or host.endswith("." + suffix) for suffix in LOCAL_NAME_SUFFIXES)
 
 
 def _port_override(fallback, raw):
@@ -50,15 +67,20 @@ def normalize_base(raw: str, custom_port: str = "") -> str:
     except ValueError:
         ip = None
     loopback = host == "localhost" or (ip is not None and ip.is_loopback)
-    if (parsed.scheme not in ("http", "https") or (parsed.scheme == "http" and not loopback)
+    private_lan = ip is not None and is_private_lan(ip)
+    local_name = ip is None and _is_local_name(host)
+    if (parsed.scheme not in ("http", "https")
+            or (parsed.scheme == "http" and not (loopback or private_lan or local_name))
             or port == 0 or not _PATH.fullmatch(parsed.path)
             or any(segment in (".", "..") for segment in parsed.path.split("/"))):
         raise ValueError("invalid API base")
     if ip is not None:
-        if not (loopback or _public(ip) or is_private_lan(ip)):
+        if not (loopback or _public(ip) or private_lan):
             raise ValueError("invalid API address")
         host = f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
-    elif host != "localhost" and (len(host) > 253 or not _DOMAIN.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit()):
+    elif not local_name and (len(host) > 253 or not _DOMAIN.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit()):
+        raise ValueError("invalid API host")
+    elif local_name and "." in host and (len(host) > 253 or not _DOMAIN.fullmatch(host)):
         raise ValueError("invalid API host")
     authority = host if port in (None, 80 if parsed.scheme == "http" else 443) else f"{host}:{port}"
     return f"{parsed.scheme}://{authority}{parsed.path.rstrip('/')}"
@@ -67,6 +89,8 @@ def normalize_base(raw: str, custom_port: str = "") -> str:
 def pinned_target(endpoint: str) -> tuple[str, str, int]:
     parsed = urlsplit(endpoint)
     host = parsed.hostname
+    if not host or parsed.scheme not in ("http", "https"):
+        raise ValueError("invalid API base")
     port = parsed.port or (80 if parsed.scheme == "http" else 443)
     if host == "localhost":
         return host, "127.0.0.1", port
@@ -74,7 +98,20 @@ def pinned_target(endpoint: str) -> tuple[str, str, int]:
         ip = ipaddress.ip_address(host)
     except ValueError:
         addresses = host_addresses(host)
-        if not addresses or not all(_public(ipaddress.ip_address(address)) for address in addresses):
-            raise ValueError("API host must resolve to public addresses")
-        return host, addresses[0], port
+        if not addresses:
+            raise ValueError("API host did not resolve")
+        try:
+            resolved = [_unwrap_ip(address) for address in addresses]
+        except ValueError:
+            raise ValueError("API host resolved to invalid address") from None
+        if _is_local_name(host):
+            if not all(item.is_loopback or is_private_lan(item) for item in resolved):
+                raise ValueError("local API host must resolve to loopback or private LAN addresses")
+        elif parsed.scheme != "https" or not (
+            all(_public(item) for item in resolved) or all(is_private_lan(item) for item in resolved)
+        ):
+            raise ValueError("API host must resolve to public or private LAN addresses")
+        return host, str(resolved[0]), port
+    if not (ip.is_loopback or is_private_lan(ip) or (parsed.scheme == "https" and _public(ip))):
+        raise ValueError("invalid API address")
     return host, str(ip), port

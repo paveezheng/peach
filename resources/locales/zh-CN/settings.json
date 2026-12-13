@@ -189,7 +189,7 @@
     "baseUrl": "API 基础地址",
     "port": "端口",
     "defaultPort": "默认端口",
-    "endpointHelp": "输入完整接口地址，例如 http://127.0.0.1:3425/v1。远端地址需使用 HTTPS。",
+    "endpointHelp": "输入完整接口地址，例如 http://127.0.0.1:3425/v1。公网地址需使用 HTTPS，局域网私网地址与内网主机名支持 HTTP。",
     "magpieKeyHelp": "同一台机器上的 Magpie 可填写 magpie-peach，让用量归到 Peach。",
     "endpointKey": "更改接入点后请填写该地址对应的 API Key",
     "readModels": "读取模型",

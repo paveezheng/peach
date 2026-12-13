@@ -987,7 +987,7 @@
       "helpUnavailable": "暂时无法连接 Peach 官网搜索。请稍后重试，或直接打开使用帮助。",
       "invalid": "请检查 AI 服务、模型和任务设置。",
       "unconfigured": "请先配置这个 AI 服务的 API Key。",
-      "endpoint": "请检查 API 接入点、DNS 和端口。远程接入点需要 HTTPS，本机回环地址也支持 HTTP。",
+      "endpoint": "请检查 API 接入点、DNS 和端口。公网地址需要 HTTPS，本机回环、局域网私网 IP 与内网主机名也支持 HTTP。",
       "endpointKey": "接入点已更改，请填写新地址对应的 API Key。",
       "customLabel": "请输入服务商名称，最多 80 个字符。",
       "changed": "作品资料或配置已变化，请刷新后重试。",
