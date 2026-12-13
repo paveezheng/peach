@@ -39,6 +39,7 @@ import { AFTER_PLAYBACK_ICONS, afterPlaybackLabel } from '../../player/after-pla
 import { browserSupportsNativePip, PICTURE_IN_PICTURE_MODES } from '../../player/pip';
 import { GlowSettings } from './glow-settings';
 import { Icon, RemixIcon } from './icon';
+import { directionChoicesFor, LibraryDefaultSettings } from './library-default-settings';
 import { PreferenceSegments } from './preference-controls';
 import { SelectField } from '../components/select-field';
 import { overlayHost } from '../components/overlay-host';
@@ -77,11 +78,9 @@ const SORT_OPTIONS: readonly Choice[] = [
   ['o', t('settings:shared.climaxCount'), 'sperm'], ['plays', t('settings:shared.plays'), 'play'],
   ['dur', t('settings:shared.duration'), 'clock'], ['size', t('settings:shared.fileSize'), 'hard-drive'],
   ['new', t('settings:shared.dateAdded'), 'calendar'], ['played', t('settings:shared.lastWatched'), 'history'],
+  ['release', t('settings:sortOrder.releaseDate'), 'calendar-range'], ['name', t('settings:sortOrder.name'), 'text-aa'],
 ];
 const afterPlaybackOptions = () => AFTER_PLAYBACK_CHOICES.map(mode => [mode, afterPlaybackLabel(mode), AFTER_PLAYBACK_ICONS[mode]] as const);
-const DIRECTION_OPTIONS: readonly Choice[] = [
-  ['desc', t('settings:shared.descending'), 'arrow-down'], ['asc', t('settings:shared.ascending'), 'arrow-up'],
-];
 const JAV_IMAGE_OPTIONS: readonly Choice[] = [['cover', t('settings:preferencesPanel.officialCover'), ''], ['thumbnail', t('settings:preferencesPanel.previewImage'), '']];
 /* 新作那一行收不收合集由服务端按数据库里的设置筛，这里的开关只是镜像：真相在 `/api/settings`。 */
 const FEED_COMPILATIONS = [
@@ -624,6 +623,8 @@ function BrowseGroup({ host: current, tab, epoch }: GroupProps) {
   const save = current.saveLocal;
   const random = settings.defaultSort === 'seed';
   const ascending = settings.defaultSortDirection === 'asc';
+  const directionOptions = directionChoicesFor(settings.defaultSort);
+  const directionLabel = ascending ? directionOptions[1]![1] : directionOptions[0]![1];
   return (
     <Group index={1} tab={tab}>
       <SettingsCard title={t('settings:preferencesPanel.videoList')}>
@@ -637,14 +638,14 @@ function BrowseGroup({ host: current, tab, epoch }: GroupProps) {
           <div data-setting-sort-controls="">
             <SelectField id="defaultSortSetting" label={t('settings:preferencesPanel.defaultSort')} options={SORT_OPTIONS} value={settings.defaultSort} epoch={epoch}
               onPick={(value) => { settings.defaultSort = value; save(); current.changed('defaultSort') }} />
-            <SelectField id="defaultSortDirectionSetting" label={t('settings:preferencesPanel.defaultSortDirection')} options={DIRECTION_OPTIONS}
+            <SelectField id="defaultSortDirectionSetting" label={t('settings:preferencesPanel.defaultSortDirection')} options={directionOptions}
               value={ascending ? 'asc' : 'desc'} hidden={random} disabled={random} epoch={epoch}
               onPick={(value) => { settings.defaultSortDirection = value; save(); current.changed('sortDirection') }}
               renderValue={<>
                 <span data-sort-direction-icon="" className={`inline-flex shrink-0 transition-transform duration-200 ${ascending ? 'rotate-180' : ''}`}>
                   <Icon name="arrow-down" />
                 </span>
-                <span data-sort-direction-label="">{ascending ? t('settings:shared.ascending') : t('settings:shared.descending')}</span>
+                <span data-sort-direction-label="">{directionLabel}</span>
               </>} />
           </div>
         </Row>
@@ -673,6 +674,7 @@ function BrowseGroup({ host: current, tab, epoch }: GroupProps) {
           description={t('settings:preferencesPanel.completionPromptHelp')} checked={settings.completionPrompt}
           onToggle={(on) => { settings.completionPrompt = on; save() }} />
       </SettingsCard>
+      <LibraryDefaultSettings host={current} epoch={epoch} sortOptions={SORT_OPTIONS} />
       <SettingsCard title={t('navigation:sidebar.home')}>
         <Row title={t('settings:preferencesPanel.homeShorts')} description={t('settings:preferencesPanel.homeShortsHelp')}>
           <div id="homeShortsSetting">

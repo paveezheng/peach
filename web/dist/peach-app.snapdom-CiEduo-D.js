@@ -1,8 +1,8 @@
-// node_modules/@zumer/snapdom/dist/snapdom.mjs
+// ../../../app/frontend/node_modules/@zumer/snapdom/dist/snapdom.mjs
 (function() {
 	try {
 		var e = typeof globalThis < "u" ? globalThis : typeof window < "u" ? window : typeof global < "u" ? global : typeof self < "u" ? self : {}, t = new e.Error().stack;
-		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "12565110-dbbd-4614-9d83-4954cb5de532", e._sentryDebugIdIdentifier = "sentry-dbid-12565110-dbbd-4614-9d83-4954cb5de532");
+		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "c92267b8-fa6c-4966-81f5-03d55bcd9adc", e._sentryDebugIdIdentifier = "sentry-dbid-c92267b8-fa6c-4966-81f5-03d55bcd9adc");
 	} catch {}
 })();
 var e = Object.defineProperty, t = (e, t, n) => () => {
@@ -12005,4 +12005,4 @@ $.toRaw = (e, t) => $(e, t).then((e) => e.toRaw()), $.toImg = (e, t) => $(e, t).
 }).then((e) => e.toWebp()), $.download = (e, t) => $(e, t).then((e) => e.download());
 export { yp as DEFAULT_STAGE, _p as STAGES, Sp as assertNeeds, Ap as clearPlugins, Pp as getGlobalPlugins, Tp as normalizePlugin, Ep as registerPlugins, $ as snapdom };
 
-//# debugId=12565110-dbbd-4614-9d83-4954cb5de532
+//# debugId=c92267b8-fa6c-4966-81f5-03d55bcd9adc

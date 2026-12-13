@@ -9,7 +9,9 @@ export const SORTS: readonly (readonly [key: string, label: string])[] = [
 ];
 /** 发行时间排序，首页馆藏与 JAV 馆藏共用同一个键。 */
 export const JAV_RELEASE_SORT: readonly [key: string, label: string] = ['release', t('settings:sortOrder.releaseDate')];
-export const SORT_KEYS: readonly string[] = [...SORTS, JAV_RELEASE_SORT].map(([key]) => key);
+/** 名称排序（按标题 / 文件名）。 */
+export const NAME_SORT: readonly [key: string, label: string] = ['name', t('settings:sortOrder.name')];
+export const SORT_KEYS: readonly string[] = [...SORTS, JAV_RELEASE_SORT, NAME_SORT].map(([key]) => key);
 export type SortDirection = 'asc' | 'desc';
 
 /** `[desc, asc]` 两种方向的说法。 */
@@ -21,6 +23,7 @@ export const SORT_DIR_WORDS: SortDirWords = {
   rating: [t('settings:sortOrder.highestFirst'), t('settings:sortOrder.lowestFirst')], o: [t('settings:sortOrder.mostFirst'), t('settings:sortOrder.fewestFirst')],
   plays: [t('settings:sortOrder.mostFirst'), t('settings:sortOrder.fewestFirst')], dur: [t('settings:sortOrder.longestFirst'), t('settings:sortOrder.shortestFirst')], size: [t('settings:sortOrder.largestFirst'), t('settings:sortOrder.smallestFirst')],
   new: [t('settings:sortOrder.newestFirst'), t('settings:sortOrder.oldestFirst')], played: [t('settings:sortOrder.recentFirst'), t('settings:sortOrder.leastRecentFirst')], release: [t('settings:sortOrder.newestFirst'), t('settings:sortOrder.oldestFirst')],
+  name: [t('settings:sortOrder.zToA'), t('settings:sortOrder.aToZ')],
 };
 
 /* 旧键沿用：地址栏、书签和设置里存着把方向写进键名的值。方向现在单独由 `dir` 表达，

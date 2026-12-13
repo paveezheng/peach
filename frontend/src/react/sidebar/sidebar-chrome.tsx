@@ -21,6 +21,7 @@ import { MEDIA_SOURCE_ICONS, wireAnchoredMenu } from '@peach/legacy/ui';
 import { Button } from '@/components/base/buttons/button';
 
 import { orderLibraries, publishLibraries, type LibraryRow } from '../../library-catalog';
+import { libraryLandingHref } from '../../library-defaults';
 import { transitionTheme } from '../../theme-transition';
 import { t } from '../../i18n';
 import { useViewGlide } from '../components/use-view-glide';
@@ -172,7 +173,7 @@ export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: S
   const pick = (choice: Choice) => {
     sessionStorage.setItem('peach.library', choice.id);
     sessionStorage.setItem('peach.library-label', choice.name);
-    location.assign('/');
+    location.assign(libraryLandingHref(store.value, choice.id));
   };
   return createPortal(<>
     <p>{t('shell:shared.library')}</p>

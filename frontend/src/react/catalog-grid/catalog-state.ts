@@ -2,11 +2,15 @@ import { cleanTagFilter, isCatalogPath, ROUTE_STATES, STATE_ROUTES } from '@peac
 import type { BarsContext, CatalogFilters } from '@peach/shell';
 
 import { lengthParam, orientParam } from '../../core/stored-values';
-import { defaultSortDir, preferredDirection, sortFromAddress } from '../../sort-preferences';
+import {
+  activeLibraryId, resolveCatalogBrowse, resolveLibrarySortPreference, type LibraryDefaults,
+} from '../../library-defaults';
+import { defaultSortDir, sortFromAddress } from '../../sort-preferences';
 
 export interface CatalogPreferences {
   defaultSort: string;
   defaultSortDirection?: string;
+  libraryDefaults?: LibraryDefaults;
   /** 首页默认只显示有预览图的作品（#196）；地址上的 `thumb` 优先。 */
   homePreviewOnly?: boolean;
 }
@@ -38,8 +42,9 @@ const HOME_QUERY_KEYS = [
 const previewDefault = (preferences: CatalogPreferences) => (preferences.homePreviewOnly ? '1' : '0');
 
 export function resolveSort(rawSort: string | null, rawDir: string | null,
-  preferences: CatalogPreferences, fallback = preferences.defaultSort): { sort: string; dir: string } {
-  return sortFromAddress(rawSort, rawDir, preferences.defaultSort, preferences.defaultSortDirection, fallback);
+  preferences: CatalogPreferences, fallback?: string, libraryId: string = activeLibraryId()): { sort: string; dir: string } {
+  const { defaultSort, defaultSortDirection } = resolveLibrarySortPreference(preferences, libraryId);
+  return sortFromAddress(rawSort, rawDir, defaultSort, defaultSortDirection, fallback ?? defaultSort);
 }
 
 /** 回收站默认覆盖所有来源，显式来源范围仍以地址为准。 */
@@ -49,7 +54,7 @@ export function catalogLocationFromAddress(params: URLSearchParams, state: strin
 
 /** 启动时只在目录地址读目录参数；来源范围同时适用于其它页面。 */
 export function initialCatalogFilters(address: CatalogAddress, preferences: CatalogPreferences,
-  seed: () => string): CatalogState {
+  seed: () => string, libraryId: string = activeLibraryId()): CatalogState {
   const pathname = decodeURIComponent(address.pathname);
   const params = new URLSearchParams(address.search);
   const catalog = isCatalogPath(pathname) || pathname === '/trash';
@@ -62,9 +67,9 @@ export function initialCatalogFilters(address: CatalogAddress, preferences: Cata
     tag_match: read('tag_match') === 'any' ? 'any' : 'all', len: lengthParam(read('len')),
     dur_min: read('dur_min') || '', dur_max: read('dur_max') || '', orient: orientParam(read('orient')),
     region: read('region') || '', year: read('year') || '', state,
-    ...resolveSort(read('sort'), read('dir'), preferences), seed: read('seed') || seed(),
+    ...resolveSort(read('sort'), read('dir'), preferences, undefined, libraryId), seed: read('seed') || seed(),
     q: read('q') || '', jav: read('jav') || '', thumb: read('thumb') || previewDefault(preferences),
-    browse: read('browse') === 'folders' || read('folder') ? 'folders' : '',
+    browse: catalog ? resolveCatalogBrowse(pathname, address.search, preferences, libraryId) : '',
     folder: read('folder') || '', folder_recursive: read('folder_recursive') === '0' ? '0' : '',
     translation_missing: read('translation_missing') || '',
   };
@@ -95,13 +100,14 @@ export function homePath(filters: Readonly<CatalogFilters>): string {
 
 /** 回首页保留来源范围，其余口径使用浏览偏好与新种子；「只显示有预览图」按设置重新生效。 */
 export function resetCatalogFilters(previous: Readonly<CatalogFilters>, preferences: CatalogPreferences,
-  seed: () => string): CatalogState {
+  seed: () => string, libraryId: string = activeLibraryId()): CatalogState {
+  const { defaultSort, defaultSortDirection } = resolveLibrarySortPreference(preferences, libraryId);
   return {
     ...catalogConditionAddress(new URLSearchParams()),
     loc: previous.loc ?? '', creator: '', performer: '', studio: '', owner: '', tag: '', tag_match: 'all',
     len: '', dur_min: '', dur_max: '', orient: '', region: '', year: '', state: '',
-    sort: preferences.defaultSort,
-    dir: preferredDirection(preferences.defaultSort, preferences.defaultSort, preferences.defaultSortDirection),
+    sort: defaultSort,
+    dir: defaultSortDirection,
     seed: seed(), q: '', jav: '', thumb: previewDefault(preferences),
     browse: '', folder: '', folder_recursive: '', translation_missing: '',
   };

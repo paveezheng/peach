@@ -101,6 +101,31 @@ describe('媒体库切换弹层', () => {
     expect(chrome.manageLibraries).toHaveBeenCalledTimes(1);
   });
 
+  it('按媒体库默认启动视图跳转到对应落点地址', async () => {
+    const chrome = shell();
+    api.mockResolvedValue({ libraries });
+    const assign = vi.fn();
+    vi.stubGlobal('location', { ...location, assign, reload: vi.fn() });
+    const store = createSettingsStore('test', {
+      sidebarOrder: [] as string[],
+      libraryOrder: ['a', 'b'],
+      libraryDefaults: {
+        a: { defaultView: 'folders' as const },
+        b: { defaultView: 'catalog' as const },
+      },
+    });
+    await mountRoot(<LibraryMenu chrome={chrome} store={store} />);
+    await settle();
+    await click(chrome.libraryMenu.querySelector('[data-library="a"]'));
+    expect(sessionStorage.getItem('peach.library')).toBe('a');
+    expect(assign).toHaveBeenLastCalledWith('/?browse=folders');
+    await click(chrome.libraryMenu.querySelector('[data-library="b"]'));
+    expect(sessionStorage.getItem('peach.library')).toBe('b');
+    expect(assign).toHaveBeenLastCalledWith('/');
+    await click(chrome.libraryMenu.querySelector('[data-library=""]'));
+    expect(assign).toHaveBeenLastCalledWith('/');
+  });
+
   it('会话里记的媒体库已经不在：按同名改记后重载', async () => {
     const chrome = shell();
     sessionStorage.setItem('peach.library', '剧集');

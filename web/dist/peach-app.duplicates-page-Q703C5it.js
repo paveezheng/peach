@@ -1,11 +1,11 @@
 (function() {
 	try {
 		var e = typeof globalThis < "u" ? globalThis : typeof window < "u" ? window : typeof global < "u" ? global : typeof self < "u" ? self : {}, t = new e.Error().stack;
-		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "50e31b42-65cd-4ab0-ab0d-1925032133b8", e._sentryDebugIdIdentifier = "sentry-dbid-50e31b42-65cd-4ab0-ab0d-1925032133b8");
+		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "ceb4ce2f-7f00-44d4-8404-55d21fab24ca", e._sentryDebugIdIdentifier = "sentry-dbid-ceb4ce2f-7f00-44d4-8404-55d21fab24ca");
 	} catch {}
 })();
 import { Button as e, Checkbox as t, DUPLICATES_KEY as n, DeleteIcon as r, EmptyState as i, FilterActionButton as a, FilterGlassRows as o, FilterSearch as s, ImageWithFallback as ee, JZ as c, KEEP_LABELS as l, KEPT_DUPLICATES_KEY as u, LOC as d, MEDIA_SOURCES_KEY as f, MEDIA_SOURCE_ICONS as p, Note as m, OpenDetailsIcon as h, QueryErrorNote as g, SelectAllButton as te, SelectItemsIcon as ne, SelectionDock as re, SortKeys as _, SourceLabel as ie, SourceMark as v, TRASH_KEY as y, __toESM as ae, batchOperate as b, bulkCloudPreferences as oe, busyProps as se, cardClass as x, cloudLocations as ce, confirmModal as le, coverUrl as ue, cx as S, duplicateVictims as de, duplicatesSkeleton as fe, enterPageSelection as pe, errorMessage as me, exitPageSelection as he, fetchDuplicates as ge, fetchKeptDuplicates as _e, fetchMediaSources as ve, fmtDur as C, fmtSize as w, groupKey as T, keepGroup as ye, keepGroups as E, mixedCloudPreferences as be, queryClient as xe, qx as Se, require_jsx_runtime as D, require_react as O, runBulkAction as Ce, spriteGlyph as k, t as A, useMutation as we, usePageSelection as Te, useQuery as j, useQueueSort as Ee, useRectangleSelection as De, useWorkContextMenu as Oe, victimBytes as ke } from "./peach-app.js";
-import { ComparisonText as M } from "./peach-app.comparison-text-CyF--PA8.js";
+import { ComparisonText as M } from "./peach-app.comparison-text-BrmZL1Kh.js";
 // src/react/components/filename-comparison.tsx
 var N = /* @__PURE__ */ ae(O(), 1), P = D();
 function F({ value: e, reference: t, onOpen: n }) {
@@ -702,4 +702,4 @@ function U({ openItem: ee, toast: p, failure: h }) {
 }
 export { U as DuplicatesPage };
 
-//# debugId=50e31b42-65cd-4ab0-ab0d-1925032133b8
+//# debugId=ceb4ce2f-7f00-44d4-8404-55d21fab24ca

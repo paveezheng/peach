@@ -1318,6 +1318,14 @@
     "sidebarGlow": "侧栏光晕",
     "tasteAndHistory": "口味与记录",
     "theme": "主题",
+    "libraryDefaults": "按媒体库设置",
+    "libraryDefaultsHelp": "为单个媒体库单独指定默认启动视图和默认排序，未设置时跟随全局。",
+    "libraryDefaultView": "默认启动视图",
+    "libraryDefaultSort": "默认排序",
+    "libraryDefaultSortDirection": "排序方向",
+    "followGlobal": "跟随全局",
+    "viewCatalog": "作品列表",
+    "viewFolders": "文件夹模式",
     "localAppearance": "仅在此浏览器调整外观",
     "localAppearanceHelp": "启用后，主题、强调色和光晕只应用于此浏览器。关闭后恢复实例外观。",
     "instanceSaveFailed": "未能把偏好保存到实例（{{error}}）",
@@ -1641,6 +1649,7 @@
     "testSubdirectory": "请测试此子目录"
   },
   "sortOrder": {
+    "aToZ": "从 A 到 Z",
     "fewestFirst": "从少到多",
     "highestFirst": "从高到低",
     "largestFirst": "从大到小",
@@ -1648,12 +1657,14 @@
     "longestFirst": "从长到短",
     "lowestFirst": "从低到高",
     "mostFirst": "从多到少",
+    "name": "名称",
     "newestFirst": "从新到旧",
     "oldestFirst": "从旧到新",
     "recentFirst": "从近到远",
     "releaseDate": "发行时间",
     "shortestFirst": "从短到长",
-    "smallestFirst": "从小到大"
+    "smallestFirst": "从小到大",
+    "zToA": "从 Z 到 A"
   },
   "sourceCredentials": {
     "groupNotNeeded": "不需要凭据",

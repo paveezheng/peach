@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 
 import {
-  defaultSortDir, JAV_RELEASE_SORT, nextSortState, preferredDirection, SORT_ALIASES, SORT_KEYS, sortDirWord, SORTS,
+  defaultSortDir, JAV_RELEASE_SORT, NAME_SORT, nextSortState, preferredDirection, SORT_ALIASES, SORT_KEYS, sortDirWord, SORTS,
 } from '../src/sort-preferences';
 
 it('随机无方向，首页偏好与其他排序分别解析', () => {
@@ -10,15 +10,15 @@ it('随机无方向，首页偏好与其他排序分别解析', () => {
   expect(preferredDirection('rating', 'new', 'asc')).toBe('desc');
 });
 
-it('可翻转的列从 desc 起，随机没有方向，发行时间使用独立排序键', () => {
-  expect([defaultSortDir('new'), defaultSortDir('seed'), defaultSortDir('unknown')]).toEqual(['desc', '', '']);
-  expect(SORT_KEYS).toEqual(['seed', 'rating', 'o', 'plays', 'dur', 'size', 'new', 'played', 'release']);
+it('可翻转的列从 desc 起，随机没有方向，发行时间与名称使用独立排序键', () => {
+  expect([defaultSortDir('new'), defaultSortDir('seed'), defaultSortDir('unknown'), defaultSortDir('name')]).toEqual(['desc', '', '', 'desc']);
+  expect(SORT_KEYS).toEqual(['seed', 'rating', 'o', 'plays', 'dur', 'size', 'new', 'played', 'release', 'name']);
   expect([sortDirWord('dur', 'asc'), sortDirWord('dur', 'desc'), sortDirWord('seed', 'asc')]).toEqual(['从短到长', '从长到短', '']);
   /* 列名中性，方向词按列各说各的：同一个 desc 在时间列上是「从新到旧」，在时长上是「从长到短」。 */
-  expect([...SORTS.map(([, label]) => label), JAV_RELEASE_SORT[1]])
-    .toEqual(['随机', '评分', '高潮计数', '观看次数', '时长', '体积', '入库时间', '观看时间', '发行时间']);
-  expect(['new', 'played'].map((key) => [sortDirWord(key, 'desc'), sortDirWord(key, 'asc')]))
-    .toEqual([['从新到旧', '从旧到新'], ['从近到远', '从远到近']]);
+  expect([...SORTS.map(([, label]) => label), JAV_RELEASE_SORT[1], NAME_SORT[1]])
+    .toEqual(['随机', '评分', '高潮计数', '观看次数', '时长', '体积', '入库时间', '观看时间', '发行时间', '名称']);
+  expect(['new', 'played', 'release', 'name'].map((key) => [sortDirWord(key, 'desc'), sortDirWord(key, 'asc')]))
+    .toEqual([['从新到旧', '从旧到新'], ['从近到远', '从远到近'], ['从新到旧', '从旧到新'], ['从 Z 到 A', '从 A 到 Z']]);
 });
 
 it('地址栏与书签里把方向写进键名的旧键照旧认', () => {

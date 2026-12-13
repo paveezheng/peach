@@ -1,12 +1,12 @@
 (function() {
 	try {
 		var e = typeof globalThis < "u" ? globalThis : typeof window < "u" ? window : typeof global < "u" ? global : typeof self < "u" ? self : {}, t = new e.Error().stack;
-		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "260f0287-08b2-48bf-a228-bd2c1cfb586c", e._sentryDebugIdIdentifier = "sentry-dbid-260f0287-08b2-48bf-a228-bd2c1cfb586c");
+		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "5b435aab-605b-410e-879e-a5853d036335", e._sentryDebugIdIdentifier = "sentry-dbid-5b435aab-605b-410e-879e-a5853d036335");
 	} catch {}
 })();
 import { $d1116acdf220c2da$export$35a3bebf7ef2d934 as e, $ea3928288112382f$export$439d29a4e110a164 as t, $fe21c36db05242bb$export$d7b12c4107be0d61 as n, Button as r, ButtonLink as i, Checkbox as a, CheckboxGlyph as o, Chip as s, CollapseChevron as c, CollapseRegion as l, DEFAULT_CATEGORY as u, DataTable as d, DataTableFooter as f, ENTITY_REVIEW_KINDS as ee, Ea as p, EmptyState as te, ExternalLink as ne, FIELDSET_FOOT as m, FilterGlassRows as re, FilterSearch as h, InputBase as g, LEGACY_AVATAR_IMG as _, LinkButton as v, Note as y, OpenDetailsIcon as ie, REVIEW_CATEGORIES as ae, REVIEW_DECISION_LABELS as b, REVIEW_KEY as x, REVIEW_LABELS as S, REVIEW_QUEUES as C, REVIEW_QUEUE_LABELS as w, RadioDot as T, RadioGroup as E, Select as D, SelectItem as O, SelectItemsIcon as oe, SelectionActions as k, SelectionDock as A, SortableBoardTabs as se, TextField as j, Tooltip as ce, TooltipTrigger as M, Wt as N, Xf as P, Yt as le, __toESM as F, apiGet as I, apiSend as L, avatarInner as ue, b1 as de, busyProps as R, canApprove as fe, cardClass as z, codedText as B, commonReviewSources as pe, composingKey as me, currentReviewRow as he, cx as V, decisionPayload as ge, decisionReceipt as _e, defaultChoice as ve, enterPageSelection as ye, errorMessage as H, exitPageSelection as U, fetchReview as be, filterReviewRows as xe, gB as W, groupReviewRows as Se, isReviewCategory as Ce, joinList as G, localTime as we, m7 as Te, mirrorText as Ee, pendingGenres as De, queryClient as Oe, quoted as ke, radioGroupKeys as Ae, radioKey as je, recordGenre as K, reloadReview as Me, require_jsx_runtime as q, require_react as Ne, reviewGroupingOptions as Pe, reviewQueueData as Fe, reviewQueueOf as Ie, reviewWindow as Le, rowEvidence as Re, rowFieldName as ze, rowSelectionOperation as Be, rowSubject as Ve, rowTags as He, rowTitle as Ue, s7 as We, selectReviewRange as Ge, serverLabel as Ke, serverLabelList as qe, settleReviewRows as Je, submitDecision as Ye, t as J, useMutation as Xe, useNavigationOrder as Ze, useOverlayScrollbar as Qe, usePageSelection as $e, useQuery as et, useRectangleSelection as tt, useViewGlide as nt, useWorkContextMenu as rt } from "./peach-app.js";
 import { Page as it } from "./peach-app.page-QAncjzM1.js";
-import { ComparisonText as at } from "./peach-app.comparison-text-CyF--PA8.js";
+import { ComparisonText as at } from "./peach-app.comparison-text-BrmZL1Kh.js";
 // src/react/review/auto-landings.ts
 var Y = /* @__PURE__ */ F(Ne(), 1), ot = "/api/review/auto-landings", st = "/api/review/auto-landings/revert", ct = ["review", "auto-landings"], X = (e) => Ke(e.field_code ?? "", e.field), Z = (e) => Ke(e.label_code ?? "", e.label), lt = (e) => I(ot, e), ut = (e) => I(`${ot}?items=${encodeURIComponent(e.join("\n"))}`), dt = (e, t) => L(st, {
 	items: e,
@@ -1619,4 +1619,4 @@ function Jt(e) {
 }
 export { Jt as ReviewPage };
 
-//# debugId=260f0287-08b2-48bf-a228-bd2c1cfb586c
+//# debugId=5b435aab-605b-410e-879e-a5853d036335

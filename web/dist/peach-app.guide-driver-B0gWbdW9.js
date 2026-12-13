@@ -1,11 +1,11 @@
 (function() {
 	try {
 		var e = typeof globalThis < "u" ? globalThis : typeof window < "u" ? window : typeof global < "u" ? global : typeof self < "u" ? self : {}, t = new e.Error().stack;
-		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "f0e76a75-8902-40db-a6c9-f7158334efce", e._sentryDebugIdIdentifier = "sentry-dbid-f0e76a75-8902-40db-a6c9-f7158334efce");
+		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "31ec0600-f104-44ea-af27-667d9d8782ec", e._sentryDebugIdIdentifier = "sentry-dbid-31ec0600-f104-44ea-af27-667d9d8782ec");
 	} catch {}
 })();
 import { beginPlayerGuidePreview as e, closeDrawerAfterNav as t, disposeStage as n, peachHistory$1 as r } from "./peach-app.js";
-// node_modules/driver.js/dist/driver.js.mjs
+// ../../../app/frontend/node_modules/driver.js/dist/driver.js.mjs
 function i(e, t, n) {
 	a(e);
 	let r = {
@@ -1812,4 +1812,4 @@ function Kr(i) {
 }
 export { Kr as createGuideSession };
 
-//# debugId=f0e76a75-8902-40db-a6c9-f7158334efce
+//# debugId=31ec0600-f104-44ea-af27-667d9d8782ec

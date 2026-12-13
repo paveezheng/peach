@@ -15,6 +15,7 @@ import { javActive, scheduleStickySurfaces, setJavLayout, sortOptions, syncHeade
 import { navigationState, openRoutedPage } from './navigation.js';
 import { releaseHoverPreviews } from './../card-art/hover';
 import { preferencesState, wireDrag } from './preferences.js';
+import { resolveLibrarySortPreference } from '../library-defaults';
 import { fitSkeleton, indexSkeletonHtml, wireHorizontalScroller } from '../ui-kit';
 import { feedRowHtml, feedState, loadEntityShapes, wireFeedNewRow } from './feed.js';
 import { receiptsState } from './receipts.js';
@@ -171,7 +172,10 @@ export function openEntity(kind,name){openRoutedPage(entityState.application.fre
 export function installEntity9() {
 entityState.ENTITY_FILTER_KEYS = ['loc','creator','tag','state','dur_min','dur_max','orient','year','sort','dir'];
 entityState.emptyEntityFilters = emptyEntityFilters;
-entityState.parseEntityFilters = search=>parseEntityFilters(search,{sort:preferencesState.appSettings.defaultSort,dir:preferencesState.appSettings.defaultSortDirection});
+entityState.parseEntityFilters = search=>{
+  const resolved=resolveLibrarySortPreference(preferencesState.appSettings);
+  return parseEntityFilters(search,{sort:resolved.defaultSort,dir:resolved.defaultSortDirection});
+};
 entityState.entityFilterSearch = entityFilterSearch;
 entityState.cloneBarsContext = context=>context&&context.type==='entity'
   ? {...context,filters:{...context.filters}}:context;
@@ -262,7 +266,10 @@ export function connectPhotoController(){
     },
     helpers:entityState.entityPageHelpers,
     actions:{toggleTag,openFollowAuthor:openFollowAuthorFromIndex,javContext:on=>writeShell({entityJavLayout:!!on})},
-    sortPreference:()=>({sort:preferencesState.appSettings.defaultSort,dir:preferencesState.appSettings.defaultSortDirection}),
+    sortPreference:()=>{
+      const resolved=resolveLibrarySortPreference(preferencesState.appSettings);
+      return {sort:resolved.defaultSort,dir:resolved.defaultSortDirection};
+    },
   });
   entityState.photos=entityState.application.photos;
   entityState.entityPageHelpers=entityState.application.helpers;

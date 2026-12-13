@@ -136,15 +136,17 @@ class SettingsRoundTripTests(unittest.TestCase):
         saved = w_settings(self.contract, {'sortControls': {'follow': {'order': ['dur', 'new'], 'hidden': ['new', 'hot', 'dur']}}})
         self.assertEqual(saved['sortControls']['catalog']['order'][:5], ['performer', 'studio', 'tags', 'size', 'rating'])
         self.assertEqual(saved['sortControls']['catalog']['hidden'], ['rating'])
-        self.assertEqual(saved['sortControls']['catalog']['order'][-1], 'release')
+        self.assertEqual(saved['sortControls']['catalog']['order'][-2:], ['release', 'name'])
         self.assertEqual(saved['sortControls']['follow'], {'order': ['source', 'tags', 'dur', 'new', 'hot'], 'hidden': ['new', 'hot', 'dur']})
         self.assertEqual(q_settings(self.contract)['sortControls'], saved['sortControls'])
         self.assertEqual(saved['sidebarOrder'], original_sidebar)
         reset = w_settings(self.contract, {'sortControls': {'catalog': {'order': [], 'hidden': []}}})
         self.assertEqual(reset['sortControls']['catalog'], {'order': list(web_settings.SORT_CONTROL_KEYS['catalog']), 'hidden': []})
         self.assertEqual(reset['sortControls']['follow'], saved['sortControls']['follow'])
-        dated = w_settings(self.contract, {'sortControls': {'catalog': {'order': ['release', 'size'], 'hidden': []}}})
-        self.assertEqual(dated['sortControls']['catalog']['order'][:5], ['performer', 'studio', 'tags', 'release', 'size'])
+        dated = w_settings(self.contract, {'sortControls': {'catalog': {'order': ['release', 'name', 'size'], 'hidden': []},
+                                                            'jav': {'order': ['name', 'release'], 'hidden': []}}})
+        self.assertEqual(dated['sortControls']['catalog']['order'][:6], ['performer', 'studio', 'tags', 'release', 'name', 'size'])
+        self.assertEqual(dated['sortControls']['jav']['order'][:5], ['performer', 'studio', 'tags', 'name', 'release'])
 
     def test_sort_controls_reject_invalid_payloads_before_writing(self):
         invalid = [None, [], {'unknown': {'order': [], 'hidden': []}}, {'catalog': []},
@@ -399,6 +401,152 @@ class SettingsRoundTripTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 w_settings(self.contract, {"browsePreferences": invalid})
         self.assertEqual(q_settings(self.contract)["browsePreferences"], expected)
+
+    def test_browse_preferences_accept_all_catalog_sorts_including_release_and_name(self):
+        from peach import view_preferences, web_catalog
+
+        self.assertEqual(view_preferences._CHOICES["defaultSort"], set(web_catalog.SORT_COLUMNS) | {"seed"})
+        for sort_key, direction in (("release", "desc"), ("name", "asc"), ("seed", "")):
+            with self.subTest(sort_key=sort_key, direction=direction):
+                saved = w_settings(self.contract, {"browsePreferences": {
+                    "defaultSort": sort_key, "defaultSortDirection": direction,
+                }})["browsePreferences"]
+                self.assertEqual(saved["defaultSort"], sort_key)
+                self.assertEqual(saved["defaultSortDirection"], direction)
+                self.assertEqual(q_settings(self.contract)["browsePreferences"], saved)
+
+    def test_library_defaults_round_trip_merge_and_clear(self):
+        from peach.web_router import dispatch_api_get, dispatch_api_post
+
+        lib_a = "550e8400-e29b-41d4-a716-446655440000"
+        lib_b = "lib_b-01"
+        lib_c = "lib-c"
+
+        saved = dispatch_api_post(self.contract, "/api/settings", {"browsePreferences": {"libraryDefaults": {
+            lib_a: {"defaultView": "folders", "defaultSort": "release", "defaultSortDirection": "desc"},
+        }}})["browsePreferences"]
+        self.assertEqual(saved["libraryDefaults"], {
+            lib_a: {"defaultView": "folders", "defaultSort": "release", "defaultSortDirection": "desc"},
+        })
+        self.assertEqual(dispatch_api_get(self.contract, "/api/settings", {})["browsePreferences"], saved)
+
+        # Patching lib_b preserves lib_a; empty-string fields are pruned cleanly.
+        saved = w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {
+            lib_b: {"defaultView": "", "defaultSort": "name", "defaultSortDirection": "asc"},
+        }}})["browsePreferences"]
+        self.assertEqual(saved["libraryDefaults"], {
+            lib_a: {"defaultView": "folders", "defaultSort": "release", "defaultSortDirection": "desc"},
+            lib_b: {"defaultSort": "name", "defaultSortDirection": "asc"},
+        })
+
+        # Legacy import adds missing lib_c without clobbering existing lib_a.
+        saved = w_settings(self.contract, {"browsePreferences": {
+            "legacy": {"libraryDefaults": {
+                lib_a: {"defaultView": "catalog"},
+                lib_c: {"defaultView": "catalog", "defaultSort": "seed", "defaultSortDirection": ""},
+            }},
+        }})["browsePreferences"]
+        self.assertEqual(saved["libraryDefaults"], {
+            lib_a: {"defaultView": "folders", "defaultSort": "release", "defaultSortDirection": "desc"},
+            lib_b: {"defaultSort": "name", "defaultSortDirection": "asc"},
+            lib_c: {"defaultView": "catalog", "defaultSort": "seed"},
+        })
+
+        # Updating lib_a replaces its entry (clearing defaultSort while keeping defaultView).
+        saved = w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {
+            lib_a: {"defaultView": "folders"},
+        }}})["browsePreferences"]
+        self.assertEqual(saved["libraryDefaults"][lib_a], {"defaultView": "folders"})
+        self.assertEqual(saved["libraryDefaults"][lib_b], {"defaultSort": "name", "defaultSortDirection": "asc"})
+
+        # Clearing via None, empty dict, and all-empty strings prunes entries from response & stored JSON.
+        # Orphan defaultSortDirection (without a directional defaultSort) is also stripped/pruned.
+        saved = w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {
+            lib_a: {"defaultSort": "seed", "defaultSortDirection": "asc"},
+            lib_b: {"defaultSortDirection": "asc"},
+            lib_c: {"defaultView": "folders", "defaultSort": "", "defaultSortDirection": "desc"},
+        }}})["browsePreferences"]
+        self.assertEqual(saved["libraryDefaults"], {
+            lib_a: {"defaultSort": "seed"},
+            lib_c: {"defaultView": "folders"},
+        })
+        saved = w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {
+            lib_a: None,
+            lib_b: {},
+            lib_c: {"defaultView": "", "defaultSort": "", "defaultSortDirection": ""},
+        }}})["browsePreferences"]
+        self.assertEqual(saved["libraryDefaults"], {})
+        self.assertEqual(self._stored_json()["browsePreferences"]["libraryDefaults"], {})
+        self.assertEqual(q_settings(self.contract)["browsePreferences"]["libraryDefaults"], {})
+
+    def test_library_defaults_validation_and_limits(self):
+        from peach import view_preferences
+        from peach.user_messages import UserValueError
+
+        w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {
+            "lib-keep": {"defaultView": "folders", "defaultSort": "release", "defaultSortDirection": "desc"},
+        }}})
+        invalid_payloads = [
+            None,
+            [],
+            "folders",
+            {"": {"defaultView": "folders"}},
+            {"bad id": {"defaultView": "folders"}},
+            {"bad/id": {"defaultView": "folders"}},
+            {"x" * 81: {"defaultView": "folders"}},
+            {"lib-1": "folders"},
+            {"lib-1": []},
+            {"lib-1": {"defaultView": "performers"}},
+            {"lib-1": {"defaultView": 1}},
+            {"lib-1": {"defaultView": None}},
+            {"lib-1": {"defaultSort": "unknown"}},
+            {"lib-1": {"defaultSort": True}},
+            {"lib-1": {"defaultSortDirection": "up"}},
+            {"lib-1": {"defaultSortDirection": "DESC"}},
+            {"lib-1": {"defaultView": "catalog", "unknownField": "x"}},
+            {f"lib-{i}": {"defaultView": "catalog"} for i in range(129)},
+        ]
+        for invalid in invalid_payloads:
+            with self.subTest(invalid=invalid), self.assertRaises(UserValueError) as caught:
+                w_settings(self.contract, {"browsePreferences": {"libraryDefaults": invalid}})
+            self.assertEqual(caught.exception.code, "api.settings.browsePreferencesInvalid")
+
+        with self.assertRaises(UserValueError) as caught:
+            w_settings(self.contract, {"browsePreferences": {
+                "legacy": {"libraryDefaults": {"lib-1": {"defaultView": "performers"}}},
+            }})
+        self.assertEqual(caught.exception.code, "api.settings.browsePreferencesInvalid")
+
+        # Existing valid data remains untouched after rejected writes.
+        self.assertEqual(q_settings(self.contract)["browsePreferences"]["libraryDefaults"], {
+            "lib-keep": {"defaultView": "folders", "defaultSort": "release", "defaultSortDirection": "desc"},
+        })
+
+        # stored() prunes None, empty dicts, empty string fields, and orphan directions from raw stored payloads.
+        self.assertEqual(view_preferences.stored({
+            "libraryDefaults": {
+                "lib-1": None,
+                "lib-2": {},
+                "lib-3": {"defaultView": "", "defaultSort": ""},
+                "lib-4": {"defaultView": "folders", "defaultSort": ""},
+                "lib-5": {"defaultSortDirection": "asc"},
+                "lib-6": {"defaultSort": "seed", "defaultSortDirection": "desc"},
+            },
+        }), {"libraryDefaults": {"lib-4": {"defaultView": "folders"}, "lib-6": {"defaultSort": "seed"}}})
+
+        # Merging cannot exceed 128 stored libraryDefaults entries, but replacing one at cap succeeds.
+        w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {"lib-keep": None}}})
+        full = {f"lib-{i}": {"defaultView": "catalog"} for i in range(128)}
+        w_settings(self.contract, {"browsePreferences": {"libraryDefaults": full}})
+        with self.assertRaises(UserValueError) as caught:
+            w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {"lib-overflow": {"defaultView": "folders"}}}})
+        self.assertEqual(caught.exception.code, "api.settings.browsePreferencesInvalid")
+        replaced = w_settings(self.contract, {"browsePreferences": {"libraryDefaults": {
+            "lib-0": None, "lib-128": {"defaultView": "folders"},
+        }}})["browsePreferences"]["libraryDefaults"]
+        self.assertEqual(len(replaced), 128)
+        self.assertNotIn("lib-0", replaced)
+        self.assertEqual(replaced["lib-128"], {"defaultView": "folders"})
 
     def test_the_tutorial_marker_is_a_boolean_that_survives_a_reread(self):
         """装完就是装完：换台设备打开不该再被教一遍，所以它也跟着账本走。"""

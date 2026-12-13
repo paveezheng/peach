@@ -5,6 +5,7 @@ import { censorOn, preferencesState, setCensored, sfwShortcut } from './preferen
 import { matchesShortcut } from '../keyboard-shortcut';
 import { coverImage } from './../card-art/markup';
 import { catalogState, goHome, homePath } from './catalog.js';
+import { catalogSearchTarget } from '../library-defaults';
 import { disposeStage, mediaState, openItem } from './media.js';
 import { followSelected, notifyShell, selectMode, selected, state } from './../shell/index';
 import { navigationState } from './navigation.js';
@@ -83,7 +84,11 @@ searchState.searchControl = null;
 searchState.searchActions = {
   search:query=>{
     catalogState.rememberSearchValue();disposeStage(false);
-    state.q=query;state.q_any='';notifyShell();navigationState.route(state.jav==='1'?homePath():state.q?'/?q='+encodeURIComponent(state.q):'/',true);
+    state.q=query;state.q_any='';
+    if(state.jav==='1'){notifyShell();navigationState.route(homePath(),true);return}
+    const target=catalogSearchTarget(state.q,state.browse||'',preferencesState.appSettings);
+    state.browse=target.browse;state.folder='';state.folder_recursive='';
+    notifyShell();navigationState.route(target.href,true);
   },
   openItem:id=>openItem(id),
   openEntity:(kind,name)=>openEntity(kind,name),

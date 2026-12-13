@@ -11,6 +11,7 @@ import type { AfterPlayback, HomeGlow } from '@peach/appearance';
 import type { PictureInPictureMode } from '../../player/pip';
 import type { NotificationLimits } from '../../appearance/settings';
 import type { TopToolbarPreferences } from '../../appearance/top-toolbar';
+import type { LibraryDefaults } from '../../library-defaults';
 
 import type { SettingsStore } from '../../settings-store';
 import type { SidebarFilterPreferences } from '../../sidebar-filters';
@@ -27,6 +28,8 @@ export interface PanelSettings {
   accent: string;
   sidebarOrder: string[];
   sidebarFilters?: SidebarFilterPreferences;
+  libraryOrder?: string[];
+  libraryDefaults?: LibraryDefaults;
   batchSize: number;
   defaultSort: string;
   defaultSortDirection: string;
@@ -82,7 +85,7 @@ export type SettingsEffect =
   | 'glowFrame'
   /** 光晕的开关、颜色、恢复默认与松手：侧栏那一层、其余玻璃面和侧栏配色钮一起对齐。 */
   | 'glow'
-  | 'batchSize' | 'defaultSort' | 'sortDirection' | 'hoverDelay' | 'hoverPreview' | 'seekSeconds'
+  | 'batchSize' | 'defaultSort' | 'sortDirection' | 'libraryDefaults' | 'hoverDelay' | 'hoverPreview' | 'seekSeconds'
   | 'groupCollapse' | 'feedAutoScroll' | 'feedLimit' | 'feedCompilations' | 'miniplayer' | 'javImage'
   | 'searchHistoryLimit' | 'performerNameLanguage'
   /** 首页那几块的显隐：新作那一行、竖屏带（连同主网格排不排除竖屏）、两排头像。 */

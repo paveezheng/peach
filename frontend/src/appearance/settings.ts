@@ -15,6 +15,7 @@ import { DEFAULT_SIDEBAR_ORDER, normalizeSidebarOrder } from '../sidebar';
 import { normalizeSidebarFilterPreferences, type SidebarFilterPreferences } from '../sidebar-filters';
 import { normalizeNavigationOrders, type NavigationOrders } from '../navigation-order';
 import { SORT_ALIASES, SORT_KEYS } from '../sort-preferences';
+import { normalizeLibraryDefaults } from '../library-defaults';
 import { normalizeSortControls, type SortControls } from '../sort-controls';
 import { DEFAULT_ACCENT, DEFAULT_HOME_GLOW, normalizeAccent, normalizeHomeGlow, type HomeGlow } from './home-glow';
 import { NAME_LANGUAGES, type NameLanguage } from '../core/entity-names';
@@ -138,7 +139,7 @@ export const DEFAULT_SETTINGS = {
   navigationOrders: {},
   sortControls: {},
   libraryOrder: [],
-  catalogView: 'cards', recentTags: [] as string[], queueSort: {}, pageSizes: {}, localAppearance: false,
+  catalogView: 'cards', recentTags: [] as string[], queueSort: {}, pageSizes: {}, libraryDefaults: {}, localAppearance: false,
   feedNewRows: true, homeShortsLimit: HOME_SHORTS_DEFAULT, homeTiers: true, homePreviewOnly: false, autoChineseSubtitles: false,
 } as const;
 
@@ -231,6 +232,7 @@ export function normalizeAppSettings(raw: unknown): { settings: AppSettings; mig
   }));
   settings.pageSizes = Object.fromEntries(Object.entries(settings.pageSizes ?? {}).filter(([key, value]) =>
     /^[a-zA-Z0-9_-]{1,80}$/.test(key) && Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 200));
+  settings.libraryDefaults = normalizeLibraryDefaults(settings.libraryDefaults);
   settings.performerNameLanguage = allowedSetting(settings.performerNameLanguage, NAME_LANGUAGES, 'zh-CN');
   settings.interfaceLanguage = isInterfaceLanguageChoice(settings.interfaceLanguage) ? settings.interfaceLanguage : 'auto';
   settings.systemLanguage = matchInterfaceLanguage(settings.systemLanguage);

@@ -1,11 +1,11 @@
 (function() {
 	try {
 		var e = typeof globalThis < "u" ? globalThis : typeof window < "u" ? window : typeof global < "u" ? global : typeof self < "u" ? self : {}, t = new e.Error().stack;
-		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "38bcd5f2-e032-4c63-85a0-4d920b37497e", e._sentryDebugIdIdentifier = "sentry-dbid-38bcd5f2-e032-4c63-85a0-4d920b37497e");
+		t && (e._sentryDebugIds = e._sentryDebugIds || {}, e._sentryDebugIds[t] = "bbfcbe23-66fe-42bb-8b17-bd9099b1b14e", e._sentryDebugIdIdentifier = "sentry-dbid-bbfcbe23-66fe-42bb-8b17-bd9099b1b14e");
 	} catch {}
 })();
 import { __toESM as e, require_jsx_runtime as t, require_react as n } from "./peach-app.js";
-// node_modules/diff/libesm/diff/base.js
+// ../../../app/frontend/node_modules/diff/libesm/diff/base.js
 var r = /* @__PURE__ */ e(n(), 1), i = class {
 	diff(e, t, n = {}) {
 		let r;
@@ -138,7 +138,7 @@ var r = /* @__PURE__ */ e(n(), 1), i = class {
 function o(e, t, n) {
 	return a.diff(e, t, n);
 }
-// node_modules/diff/libesm/util/string.js
+// ../../../app/frontend/node_modules/diff/libesm/util/string.js
 function s(e, t) {
 	let n = 0;
 	for (; n < e.length && n < t.length; n++) if (e[n] != t[n]) return e.slice(0, n);
@@ -211,7 +211,7 @@ function v(e, t) {
 	let n = h(e, t), r = n[0], i = n[n.length - 1];
 	return [/\s/.test(r) ? r : "", /\s/.test(i) ? i : ""];
 }
-// node_modules/diff/libesm/diff/word.js
+// ../../../app/frontend/node_modules/diff/libesm/diff/word.js
 var y = "a-zA-Z0-9_\\u{AD}\\u{C0}-\\u{D6}\\u{D8}-\\u{F6}\\u{F8}-\\u{2C6}\\u{2C8}-\\u{2D7}\\u{2DE}-\\u{2FF}\\u{1E00}-\\u{1EFF}", b = RegExp(`[${y}]+|\\s+|[^${y}]`, "ug");
 new class extends i {
 	equals(e, t, n) {
@@ -296,7 +296,7 @@ function S(e, t) {
 	}
 	return n;
 }
-// node_modules/diff/libesm/diff/sentence.js
+// ../../../app/frontend/node_modules/diff/libesm/diff/sentence.js
 function C(e) {
 	return e == "." || e == "!" || e == "?";
 }
@@ -380,4 +380,4 @@ function E({ value: e, reference: t }) {
 }
 export { E as ComparisonText };
 
-//# debugId=38bcd5f2-e032-4c63-85a0-4d920b37497e
+//# debugId=bbfcbe23-66fe-42bb-8b17-bd9099b1b14e
