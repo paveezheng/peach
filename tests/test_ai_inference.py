@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 
@@ -183,6 +184,69 @@ class InferenceTests(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError, msg=rejected_target):
                     ai_endpoints.pinned_target(rejected_target)
+
+    def test_is_local_target_distinguishes_local_from_remote_and_fake_ip(self):
+        lan_a = str(ipaddress.IPv4Address(bytes((10, 0, 0, 5))))
+        lan_b = str(ipaddress.IPv4Address(bytes((172, 16, 0, 5))))
+        lan_c = str(ipaddress.IPv4Address(bytes((192, 168, 1, 5))))
+        for local in ("127.0.0.1", "::1", "::ffff:127.0.0.1", lan_a, lan_b, lan_c, f"::ffff:{lan_a}", "fd00::1"):
+            with self.subTest(local=local):
+                self.assertTrue(ai_endpoints.is_local_target(local))
+        for remote in ("1.1.1.1", "2606:4700:4700::1111", "::ffff:1.1.1.1",
+                       "198.18.0.76", "::ffff:198.18.0.76", "fc00::76", "not-an-ip"):
+            with self.subTest(remote=remote):
+                self.assertFalse(ai_endpoints.is_local_target(remote))
+
+    def test_custom_request_forwards_proxy_options_only_for_remote_targets(self):
+        proxy = {"trust_env": False, "proxy": "http://127.0.0.1:7890"}
+        lan_ip = str(ipaddress.IPv4Address(bytes((192, 168, 1, 50))))
+
+        def fake_session(payload: dict):
+            response = MagicMock(status_code=200)
+            response.iter_content.return_value = iter((json.dumps(payload).encode("utf-8"),))
+            client = MagicMock()
+            client.stream.return_value.__enter__.return_value = response
+            session = MagicMock()
+            session.__enter__.return_value = client
+            return session
+
+        for target in (("example.com", "1.1.1.1", 443),
+                       ("example.com", "198.18.0.76", 443),
+                       ("example.com", "fc00::76", 443)):
+            with (
+                self.subTest(remote_target=target),
+                patch.object(ai_inference, "pinned_target", return_value=target),
+                patch.object(ai_inference, "address_session", return_value=fake_session({"data": [{"id": "m1"}]})) as session,
+                httpx.Client() as client,
+            ):
+                self.assertEqual(ai_inference.verify_model(client, "openai", "m1", KEY,
+                                                           base_url="https://example.com/v1", client_options=proxy), "m1")
+                session.assert_called_once_with(*target, client_options=proxy)
+
+        with (
+            patch.object(ai_inference, "pinned_target", return_value=("example.com", "1.1.1.1", 443)),
+            patch.object(ai_inference, "address_session", return_value=fake_session(reply("openai", '{"ok":true}'))) as session,
+            httpx.Client() as client,
+        ):
+            result = ai_inference.infer(client, "openai", "m1", KEY, system=SYSTEM, text=TEXT,
+                                        base_url="https://example.com/v1", client_options=proxy)
+            self.assertEqual(result.data, {"ok": True})
+            session.assert_called_once_with("example.com", "1.1.1.1", 443, client_options=proxy)
+
+        for target in (("127.0.0.1", "127.0.0.1", 11434),
+                       ("::1", "::1", 11434),
+                       (lan_ip, lan_ip, 11434),
+                       ("fd00::1", "fd00::1", 11434),
+                       ("::ffff:127.0.0.1", "::ffff:127.0.0.1", 11434)):
+            with (
+                self.subTest(local_target=target),
+                patch.object(ai_inference, "pinned_target", return_value=target),
+                patch.object(ai_inference, "address_session", return_value=fake_session({"data": [{"id": "m1"}]})) as session,
+                httpx.Client() as client,
+            ):
+                ai_inference.list_models(client, "openai", KEY, base_url="http://127.0.0.1:11434/v1",
+                                         client_options=proxy)
+                session.assert_called_once_with(*target, client_options=None)
 
     def test_usage_includes_claude_cache_tokens_without_double_counting_chat_completions(self):
         cases = (

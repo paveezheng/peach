@@ -14,7 +14,8 @@ from itsdangerous import BadData, URLSafeTimedSerializer
 from PIL import Image, ImageOps
 
 from . import (ai_connections, ai_credentials, ai_openai_oauth, ai_prompts, web_ai_timeline, ai_usage, catalog_rules, cover_artwork, genre_decisions,
-               genre_taxonomy, sample_images, web_catalog)
+               genre_taxonomy, peach_proxy, sample_images, web_catalog)
+from .ai_endpoints import _is_local_name, is_local_target
 from .ai_inference import (
     PROVIDERS, InferenceError, effort_choices, external_effort_choices, infer, list_models, valid_model, verify_model,
 )
@@ -231,10 +232,19 @@ def configure(state, body):
     return connections(state)
 
 
-def _transport_options(provider, base):
+def _is_local_base(base: str) -> bool:
+    host = (urlsplit(base).hostname or "").casefold().rstrip(".")
+    return bool(host) and (is_local_target(host) or _is_local_name(host))
+
+
+def _transport_options(state, provider, base):
     options = {"base_url": base} if base else {}
     if provider not in PROVIDERS:
         options["external"] = True
+    if base and not _is_local_base(base):
+        root = getattr(getattr(state, "settings", None), "secrets_root", None)
+        if root is not None:
+            options["client_options"] = peach_proxy.client_options(root)
     return options
 
 
@@ -255,7 +265,8 @@ def verify_connection(state, body):
     protocol, base = ai_connections.connection_target(provider, body, saved, key)
     key = key or _saved_key(saved)
     try:
-        model_id = verify_model(state.http_transport.client, protocol, model, key, **_transport_options(provider, base))
+        model_id = verify_model(state.http_transport.client, protocol, model, key,
+                                **_transport_options(state, provider, base))
     except InferenceError as exc:
         raise UserValueError("api.aiLibrary." + exc.code, status_code=502) from None
     return {"model": model_id}
@@ -272,7 +283,8 @@ def connection_models(state, body):
         return {"models": catalog_choices(provider, [{"id": model, "label": model}], protocol=protocol)}
     key = key or _saved_key(saved)
     try:
-        models = list_models(state.http_transport.client, protocol, key, **_transport_options(provider, base))
+        models = list_models(state.http_transport.client, protocol, key,
+                             **_transport_options(state, provider, base))
         return {"models": catalog_choices(provider, models, protocol=_effort_protocol(protocol, base))}
     except InferenceError as exc:
         raise UserValueError("api.aiLibrary." + exc.code, status_code=502) from None
@@ -427,7 +439,6 @@ def task_request(state, task, provider=None, *, allow_oauth=True, selection=None
         ):
             raise UserValueError("api.aiLibrary.customTaskConnection")
         effort_protocol = _effort_protocol(protocol, base)
-        transport_options = _transport_options(provider, base)
         key = _saved_key(connected)
     if selection is None:
         if profile.get("provider") == provider:
@@ -461,7 +472,8 @@ def task_request(state, task, provider=None, *, allow_oauth=True, selection=None
             if protocol != "openai" or not base:
                 raise UserValueError("api.aiLibrary.videoAttachmentUnsupported")
             options["video_url"] = video_url
-        return infer(state.http_transport.client, protocol, model, key, **options, **transport_options)
+        return infer(state.http_transport.client, protocol, model, key, **options,
+                     **_transport_options(state, provider, base))
 
     return provider, request
 

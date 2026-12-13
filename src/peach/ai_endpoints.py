@@ -39,6 +39,14 @@ def is_private_lan(ip):
     return any(ip in network for network in _LAN_V4)
 
 
+def is_local_target(address: str) -> bool:
+    try:
+        ip = _unwrap_ip(address)
+    except ValueError:
+        return False
+    return not _is_fake_ip(ip) and (ip.is_loopback or is_private_lan(ip))
+
+
 def _public(ip):
     return ip.is_global and not (ip.is_multicast or ip.is_reserved)
 
