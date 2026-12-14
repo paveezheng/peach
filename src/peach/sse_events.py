@@ -15,6 +15,13 @@ from .executors import run_in_fast_local
 from .ingest_notices import NOTICES
 
 try:
+    import msgspec as _msgspec
+    _MSGSPEC_ENCODER = _msgspec.json.Encoder()
+except ImportError:  # pragma: no cover
+    _msgspec = None
+    _MSGSPEC_ENCODER = None
+
+try:
     import orjson as _orjson
 except ImportError:  # pragma: no cover
     _orjson = None
@@ -30,6 +37,11 @@ DEFAULT_COALESCE_SECONDS = 0.05
 
 
 def _encode_json(payload: Any) -> bytes:
+    if _MSGSPEC_ENCODER is not None:
+        try:
+            return _MSGSPEC_ENCODER.encode(payload)
+        except TypeError:
+            pass
     if _orjson is not None:
         try:
             return _orjson.dumps(payload)
