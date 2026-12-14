@@ -36,7 +36,7 @@ function WorkPeople({ row }: { row: WorkRow }) {
   const name = row.author_name || row.creator;
   const href = row.author_key ? '/follow?' + new URLSearchParams({ author: row.author_key }) : '';
   return <ListCredits avatar={row.author_avatar_url
-    ? <span data-media-avatar=""><img src={row.author_avatar_url} alt="" loading="lazy" /></span> : null} cast={null}>
+    ? <span data-media-avatar=""><img src={row.author_avatar_url} alt="" loading="lazy" decoding="async" /></span> : null} cast={null}>
     {href ? <a href={href} data-media-who="">{name || row.author_key}</a> : name || '—'}
   </ListCredits>;
 }

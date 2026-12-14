@@ -19,7 +19,7 @@ export const indexState = { peopleIndexLayout: undefined, personAvatar: undefine
 
 export function followWorkMark([key,label,,icon,focus]){
   const fallback=esc(leadingGraphemes(label,2));
-  return icon?`<img src="/work-icon?work=${encodeURIComponent(key)}" width="128" height="128" alt="" loading="lazy"${facePos(focus)}${faceBoxAttrs(focus)}>`:fallback;
+  return icon?`<img src="/work-icon?work=${encodeURIComponent(key)}" width="128" height="128" alt="" loading="lazy" decoding="async"${facePos(focus)}${faceBoxAttrs(focus)}>`:fallback;
 }
 
 export function followListLayout(){return preferencesState.appSettings.followLayout==='table'?'table':'default'}

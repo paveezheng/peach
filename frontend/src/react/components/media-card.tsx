@@ -273,12 +273,13 @@ function VideoCardBody({ item, variant, layout, selected: controlledSelected, se
   const ratio = cardRatio(item, variant, layout);
   const size = jav ? layout.size : 'small';
   const eager = cardIndex != null && cardIndex < 8;
+  const priority = cardIndex != null && cardIndex < 4;
   /* 竖屏格（竖屏带与筛竖屏的网格）只展示竖屏比例的视频，卡面只用视频自己的帧图；番号作品也
      不走官方封面，「JAV 默认封面」设置在这里不起作用：那张封面是整部作品的宣传图，多是横图，
      和这一卷竖屏视频不是同一个画面。没有图时写缺的是什么、为什么缺（`./artwork-gap.tsx`）。 */
   const frameOnly = ratio === PORTRAIT_RATIO && !!item.is_jav;
-  const drawn = frameOnly ? frameArtwork(item, eager) : cardArtwork(item, size, eager, layout.javImage);
-  const identity = frameOnly || size === 'small' ? drawn.html : cardArtwork(item, 'small', eager, layout.javImage).html;
+  const drawn = frameOnly ? frameArtwork(item, eager, priority) : cardArtwork(item, size, eager, layout.javImage, priority);
+  const identity = frameOnly || size === 'small' ? drawn.html : cardArtwork(item, 'small', eager, layout.javImage, priority).html;
   /* 取失败记在当时那段片段上：换了图（补到封面、改了「JAV 默认封面」）就不再算失败。重试给地址
      添一个序号，身份跟着变，`ArtSlot` 才会换一个新元素重新取。 */
   const [failure, setFailure] = useState<{ html: string; gap: ArtworkGap | null } | null>(null);

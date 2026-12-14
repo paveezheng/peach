@@ -12,7 +12,7 @@ import {
   type RefObject,
 } from 'react';
 import { useInfiniteQuery, useQuery, type InfiniteData, type QueryKey } from '@tanstack/react-query';
-import { mixFace as mixArtwork, mixLabel, relayoutCovers, type Artwork } from '@peach/card-art';
+import { mixFace as mixArtwork, mixLabel, relayoutCovers, wireHoverContainer, type Artwork } from '@peach/card-art';
 import { isOverlayPath, peachHistory } from '@peach/history';
 import { requestErrorMessage } from '@peach/legacy/core';
 import { activityStatusHtml, LOAD_MORE_STATUS } from '@peach/legacy/ui';
@@ -321,14 +321,22 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
         helpers={helpers} actions={actions} onOpen={trash ? openResource : open} cardIndex={globalIndex} />
     ), [actions, helpers, layout, open, openResource, props.groupCollapse, props.selectMode, props.selected, props.seekSeconds, trash, useStoreSelection]);
 
-  /* 网格级右键菜单与图片 error 捕获委托：整面网格只挂一份菜单 hook 与一条捕获监听。 */
+  /* 网格级右键菜单、悬停预览与图片 error 捕获委托：整面网格只挂一份菜单 hook、一条悬停监听与一条捕获监听。 */
   const gridMenu = useMediaContextMenu();
   const gridDelegation = useMemo<MediaGridDelegation>(() => ({
+    delegatedHover: true,
     onContextMenu: (event, item, selected, onOpen, onLaterChange) =>
       gridMenu.onContextMenu(event, { item, actions, selected, onOpen, onLaterChange }),
     onKeyDown: (event, item, selected, onOpen, onLaterChange) =>
       gridMenu.onKeyDown(event, { item, actions, selected, onOpen, onLaterChange }),
   }), [actions, gridMenu.onContextMenu, gridMenu.onKeyDown]);
+
+  const itemByIdRef = useRef(new Map<number, MediaItem>());
+  useEffect(() => {
+    const map = new Map<number, MediaItem>();
+    for (const item of shownItems) map.set(item.id, item);
+    itemByIdRef.current = map;
+  }, [shownItems]);
 
   const sectionsHostRef = useRef<HTMLDivElement | null>(null);
   const [artRegistry, setArtRegistry] = useState<ArtErrorRegistry | null>(null);
@@ -339,8 +347,13 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     const node = sectionsHostRef.current;
     if (!node) { setArtRegistry(null); return }
     const created = createArtErrorRegistry(node);
+    const stopHover = wireHoverContainer(node, el => {
+      const id = Number(el.dataset.id);
+      const item = itemByIdRef.current.get(id);
+      return item && (!item.medium || item.medium === 'video') ? item : null;
+    });
     setArtRegistry(created.registry);
-    return () => { created.dispose(); setArtRegistry(null) };
+    return () => { stopHover(); created.dispose(); setArtRegistry(null) };
   }, [result.isPending, !!result.data, tiles.length > 0, props.wall]);
 
   const [sharedMetrics, setSharedMetrics] = useState<VirtualGridMetrics | null>(null);

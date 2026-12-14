@@ -312,7 +312,7 @@ function ChoiceImage({ src, choice, onUnavailable }: {
       className="relative block w-full aspect-avatar-choice overflow-hidden">
       {/* 失败保留来源与重试入口，不把空白格当作可进入框选的图片。 */}
       {lost ? <span className="absolute inset-0 flex items-center justify-center px-3">{t('catalog:avatarPicker.imageNotFound')}</span>
-        : <img ref={image} loading="lazy" alt="" src={src} data-revealed={shown}
+        : <img ref={image} loading="lazy" decoding="async" alt="" src={src} data-revealed={shown}
         onLoad={() => setRevealed(true)} onError={() => { setLost(true); onUnavailable() }}
         className={place
           ? 'reveal-content absolute max-w-none top-(--tile-top) left-(--tile-left) h-(--tile-height) w-(--tile-width)'

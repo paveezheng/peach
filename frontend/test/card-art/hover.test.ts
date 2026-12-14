@@ -1,7 +1,7 @@
 /* 卡片悬停预览：起不起、什么时候进入长悬停、怎么收掉。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { configureHoverPreview, releaseHover, releaseHoverPreviews, wireHover } from '../../src/card-art/hover';
+import { configureHoverPreview, releaseHover, releaseHoverPreviews, wireHover, wireHoverContainer } from '../../src/card-art/hover';
 
 const settings = { hoverDelaySeconds: 0, selecting: false, censored: false, enabled: true };
 
@@ -93,7 +93,7 @@ describe('远端源只扫接触印相', () => {
       enter(el);
       vi.advanceTimersByTime(340);
       expect(el.querySelector('video')).toBeNull();
-      expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=7&c=4');
+      expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/thumb?id=7');
       leave(el);
     }
   });
@@ -120,20 +120,19 @@ describe('远端源只扫接触印相', () => {
     vi.advanceTimersByTime(340);
     expect(first.querySelector('img.ui-hvframes')).toBeNull();
     scrolling.__scrolling = false;
-    // 悬停 340ms 后启动，且移到第二张卡时收掉第一张卡（单活）并清空在途预载
+    // 悬停 340ms 后启动单次 /thumb 3x3 精灵图，零额外预载请求；移到第二张卡时收掉第一张卡（单活）
     enter(first);
     vi.advanceTimersByTime(340);
     const layer = first.querySelector<HTMLImageElement>('img.ui-hvframes')!;
-    expect(layer.getAttribute('src')).toBe('/poster?id=1&c=4');
+    expect(layer.getAttribute('src')).toBe('/thumb?id=1');
     layer.dispatchEvent(new Event('load'));
     vi.advanceTimersByTime(430);
-    expect(preloads).toHaveLength(1);
+    expect(preloads).toHaveLength(0);
     enter(second);
     vi.advanceTimersByTime(340);
     expect(first.querySelector('img.ui-hvframes')).toBeNull();
     expect(layer.getAttribute('src')).toBe('');
-    expect(preloads[0]!.getAttribute('src')).toBe('');
-    expect(second.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=2&c=4');
+    expect(second.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/thumb?id=2');
     delete scrolling.__scrolling;
     vi.unstubAllGlobals();
   });
@@ -146,7 +145,7 @@ describe('远端源只扫接触印相', () => {
     enter(el);
     vi.advanceTimersByTime(340);
     const layer = el.querySelector<HTMLImageElement>('img.ui-hvframes');
-    expect(layer?.getAttribute('src')).toBe('/poster?id=7&c=4');
+    expect(layer?.getAttribute('src')).toBe('/thumb?id=7');
     expect(layer?.hidden).toBe(true);
     layer?.dispatchEvent(new Event('load'));
     expect(layer?.hidden).toBe(false);
@@ -155,9 +154,10 @@ describe('远端源只扫接触印相', () => {
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
   });
 
-  it('下一格先拉到手再换上去；没到手就停在当前这格，取图失败也放开闸', () => {
+  it('不支持 object-view-box 时回退到逐格 /poster，下一格先拉到手再换上去', () => {
     const preloads: HTMLImageElement[] = [];
     const RealImage = globalThis.Image;
+    vi.stubGlobal('CSS', { ...globalThis.CSS, supports: () => false });
     vi.stubGlobal('Image', class { constructor() { const img = new RealImage(); preloads.push(img); return img; } });
     const el = card();
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
@@ -190,14 +190,19 @@ describe('远端源只扫接触印相', () => {
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
   });
 
-  it('首图失败撤掉图层和倒计时，保留封面；重新进入可以再取图', () => {
+  it('首图与回退均失败撤掉图层和倒计时，保留封面；重新进入可以再取图', () => {
     settings.hoverDelaySeconds = 3;
     const el = card();
     el.querySelector('[data-media-pic]')!.innerHTML = '<img class="cover" src="/cover?id=7">';
     wireHover(el, { id: 7, location: '115', has_thumb: true });
     enter(el);
     vi.advanceTimersByTime(340);
-    el.querySelector('img.ui-hvframes')!.dispatchEvent(new Event('error'));
+    const layer = el.querySelector('img.ui-hvframes')!;
+    expect(layer.getAttribute('src')).toBe('/thumb?id=7');
+    layer.dispatchEvent(new Event('error'));
+    // /thumb 失败自动回退到 /poster?id=7&c=4，若回退也失败再撤掉图层。
+    expect(layer.getAttribute('src')).toBe('/poster?id=7&c=4');
+    layer.dispatchEvent(new Event('error'));
     vi.advanceTimersByTime(5000);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
     expect(el.hasAttribute('data-previewing')).toBe(false);
@@ -224,7 +229,7 @@ describe('远端源只扫接触印相', () => {
     enter(el);
     vi.advanceTimersByTime(340);
     expect(el.querySelectorAll('img.ui-hvframes')).toHaveLength(1);
-    expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=9&c=4');
+    expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/thumb?id=9');
   });
 
   it('多选或遮挡时不起', () => {
@@ -254,12 +259,43 @@ describe('本地文件拉真视频', () => {
     expect(first.querySelector('video.hv')).toBeNull();
     vi.advanceTimersByTime(1);
     const video = first.querySelector<HTMLVideoElement>('video.hv');
-    expect(video?.getAttribute('src')).toBe('/stream?id=1');
+    expect(video?.getAttribute('src')).toBe('/hover-preview?id=1');
     expect(video?.muted).toBe(true);
+    // 预切预览尚未生成或失败时无缝回退到 /stream?id=1。
+    video!.dispatchEvent(new Event('error'));
+    expect(video?.getAttribute('src')).toBe('/stream?id=1');
     enter(second);
     vi.advanceTimersByTime(340);
     expect(first.querySelector('video.hv')).toBeNull();
-    expect(second.querySelector('video.hv')).not.toBeNull();
+    expect(second.querySelector('video.hv')?.getAttribute('src')).toBe('/hover-preview?id=2');
+  });
+
+  it('支持 object-view-box 时远端接触印相走单次 /thumb 3x3 精灵步进，支持容器级悬停委托', () => {
+    const origSupports = globalThis.CSS?.supports;
+    vi.stubGlobal('CSS', { ...globalThis.CSS, supports: (prop: string) => prop === 'object-view-box' });
+    const container = document.createElement('div');
+    const el = document.createElement('div');
+    el.dataset.mediaCard = '';
+    el.dataset.id = '42';
+    el.innerHTML = '<div data-media-pic=""></div>';
+    container.append(el);
+    document.body.append(container);
+    const stop = wireHoverContainer(container, cardEl => cardEl === el ? { id: 42, location: 'pikpak', has_thumb: true } : null);
+    try {
+      enter(el);
+      vi.advanceTimersByTime(340);
+      const layer = el.querySelector<HTMLImageElement>('img.ui-hvframes')!;
+      expect(layer.getAttribute('src')).toBe('/thumb?id=42');
+      expect(layer.dataset.hoverSprite).toBe('3x3');
+      const initialBox = layer.style.getPropertyValue('object-view-box');
+      layer.dispatchEvent(new Event('load'));
+      vi.advanceTimersByTime(430);
+      expect(layer.style.getPropertyValue('object-view-box')).not.toBe(initialBox);
+    } finally {
+      stop();
+      if (origSupports) vi.stubGlobal('CSS', { ...globalThis.CSS, supports: origSupports });
+      else vi.unstubAllGlobals();
+    }
   });
 
   it('预览视频取得首帧后才覆盖封面', () => {

@@ -85,32 +85,33 @@ export function setHoverState(el: HTMLElement, name: 'previewing' | 'longhover',
   if (on) el.dataset[name] = ''; else delete el.dataset[name];
 }
 
-/** 给一张卡挂上悬停预览。画面格是卡里的 `[data-media-pic]`，没有就不挂。 */
-export function wireHover(el: HTMLElement, it: HoverItem): void {
+const isCardPreviewTarget = (el: HTMLElement, target: EventTarget | null) =>
+  target instanceof Element && el.contains(target)
+  && !target.closest('[data-media-meta] :is(a[href], button):not([data-media-title], [data-open])');
+
+const supportsObjectViewBox = (): boolean =>
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('object-view-box', 'inset(0%)');
+
+function spriteInset(cell: number): string {
+  const row = Math.floor(cell / 3);
+  const col = cell % 3;
+  const top = ((row * 100) / 3).toFixed(4);
+  const bottom = (((2 - row) * 100) / 3).toFixed(4);
+  const left = ((col * 100) / 3).toFixed(4);
+  const right = (((2 - col) * 100) / 3).toFixed(4);
+  return `inset(${top}% ${right}% ${bottom}% ${left}%)`;
+}
+
+interface HoverSession {
+  start(): void;
+  stop(): void;
+}
+
+/** 创建单张卡的悬停预览会话（供逐卡 wireHover 与容器级委托 wireHoverContainer 共享）。 */
+function createHoverSession(el: HTMLElement, it: HoverItem): HoverSession | null {
   const card = el as HoverCard;
-  card._hoverEvents?.abort(); card._stopHover?.(); delete card._stopHover;
-  const pic = el.querySelector('[data-media-pic]'); if (!pic) return;
-  const events = new AbortController(); card._hoverEvents = events;
-  const isPreviewTarget = (target: EventTarget | null) => target instanceof Element && el.contains(target)
-    && !target.closest('[data-media-meta] :is(a[href], button):not([data-media-title], [data-open])');
-  const watchHover = (start: () => void, stop: () => void) => {
-    const trackedStart = () => {
-      activeHoverCards.add(card);
-      start();
-    };
-    const trackedStop = () => {
-      activeHoverCards.delete(card);
-      stop();
-    };
-    card._stopHover = trackedStop;
-    el.addEventListener('mouseover', event => {
-      const preview = isPreviewTarget(event.target);
-      if (preview === isPreviewTarget(event.relatedTarget)) return;
-      if (preview) trackedStart();
-      else trackedStop();
-    }, { signal: events.signal });
-    el.addEventListener('mouseleave', trackedStop, { signal: events.signal });
-  };
+  const pic = el.querySelector('[data-media-pic]');
+  if (!pic) return null;
   const previewVideo = it.location === 'local' && it.cost !== 'metered';
   el.dataset.hoverMode = previewVideo ? 'video' : 'frames';
   let longTimer: ReturnType<typeof setTimeout> | undefined;
@@ -119,14 +120,9 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
     longTimer = setTimeout(() => { if (config.delaySeconds()) setHoverState(el, 'longhover', true); }, config.delaySeconds() * 1000);
   };
   const clearLong = () => { clearTimeout(longTimer); setHoverState(el, 'previewing', false); setHoverState(el, 'longhover', false); };
+
   if (!previewVideo) {        // 远端或计费来源只使用已有的接触印相。
-    /* 扫视图是叠在画面之上新建的一层，不改任何已有 `<img>` 的 src。JAV 大图和小图
-       版式里画面就是封面本身（`.poster.cover`），改它的 src 等于把封面当场换掉；
-       按类名把封面排掉又等于这两种版式整个没有悬停预览，连 `data-longhover` 都不进，
-       快退快进那三颗也跟着永远不出现。叠一层对三种版式是同一条路。
-       这一层用 contain 加黑底：大图版式的容器是 0.75 的竖比例，16:9 的接触印相格子
-       在里面居中、上下留黑，和本地视频的 `.hv` 同一个口径。 */
-    if (!it.has_thumb) return;        // 没有接触印相就没有可扫的格子
+    if (!it.has_thumb) return null;        // 没有接触印相就没有可扫的格子
     let timer: ReturnType<typeof setTimeout> | undefined;
     let t: ReturnType<typeof setInterval> | undefined;
     let i = 4, layer: HTMLImageElement | null = null, preload: HTMLImageElement | null = null, loading = false;
@@ -136,6 +132,34 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
       preload.removeAttribute('src'); preload.src = '';
       preload = null;
     };
+    const startPosterFallback = (pending: HTMLImageElement) => {
+      pending.style.removeProperty('object-view-box');
+      delete pending.dataset.hoverSprite;
+      let handled = false;
+      pending.addEventListener('load', () => {
+        if (layer !== pending || handled) return;
+        handled = true;
+        pending.hidden = false; armLong();
+        clearInterval(t);
+        t = setInterval(() => {
+          if (layer !== pending || loading || scrolling()) return;
+          const next = (i + 1) % 9, pre = new Image();
+          preload = pre; loading = true;
+          pre.onload = () => {
+            if (preload === pre) preload = null;
+            if (layer === pending) { layer.src = pre.src; i = next; }
+            loading = false;
+          };
+          pre.onerror = () => {
+            if (preload === pre) preload = null;
+            loading = false;
+          };
+          pre.src = `/poster?id=${it.id}&c=${next}`;
+        }, 430);
+      }, { once: true });
+      pending.addEventListener('error', () => { if (layer === pending) stop() }, { once: true });
+      pending.src = `/poster?id=${it.id}&c=${i}`;
+    };
     const start = () => {
       if (disabled() || config.selecting() || config.censored() || scrolling()) return;
       clearTimeout(timer);
@@ -144,32 +168,33 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
         if (disabled() || config.selecting() || config.censored() || scrolling() || layer) return;
         releaseHoverPreviews(document, el);   // 同一时间只保留一个预览，避免远端滑过打满 HTTP/1.1 连接池
         layer = document.createElement('img');
-        layer.className = 'ui-hvframes'; layer.alt = '';
+        layer.className = 'ui-hvframes'; layer.alt = ''; layer.decoding = 'async';
         const pending = layer;
         pending.hidden = true;
-        pending.addEventListener('load', () => {
-          if (layer !== pending) return;
-          pending.hidden = false; armLong();
-          clearInterval(t);
-          t = setInterval(() => {
-            if (layer !== pending || loading || scrolling()) return;
-            const next = (i + 1) % 9, pre = new Image();
-            preload = pre; loading = true;
-            pre.onload = () => {
-              if (preload === pre) preload = null;
-              if (layer === pending) { layer.src = pre.src; i = next; }
-              loading = false;
-            };
-            pre.onerror = () => {
-              if (preload === pre) preload = null;
-              loading = false;
-            };
-            pre.src = `/poster?id=${it.id}&c=${next}`;
-          }, 430);
-        }, { once: true });
-        pending.addEventListener('error', () => { if (layer === pending) stop() });
-        layer.src = `/poster?id=${it.id}&c=${i}`;
         pic.appendChild(layer);
+        // 支持 object-view-box 时直接复用单张 3×3 接触印相 /thumb?id=X，9 次请求缩为 1 次、步进零网络开销；
+        // 不支持或 /thumb 失败时无缝退回单格 /poster?id=X&c=i。
+        if (supportsObjectViewBox()) {
+          pending.dataset.hoverSprite = '3x3';
+          pending.style.setProperty('object-view-box', spriteInset(i));
+          pending.addEventListener('load', () => {
+            if (layer !== pending) return;
+            pending.hidden = false; armLong();
+            clearInterval(t);
+            t = setInterval(() => {
+              if (layer !== pending || scrolling()) return;
+              i = (i + 1) % 9;
+              pending.style.setProperty('object-view-box', spriteInset(i));
+            }, 430);
+          }, { once: true });
+          pending.addEventListener('error', () => {
+            if (layer !== pending) return;
+            startPosterFallback(pending);
+          }, { once: true });
+          pending.src = `/thumb?id=${it.id}`;
+        } else {
+          startPosterFallback(pending);
+        }
       }, 340);                         // 340ms 防抖，与本地视频一致，滑过网格不发请求
     };
     const stop = () => {
@@ -181,9 +206,12 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
       if (layer) { layer.removeAttribute('src'); layer.src = ''; layer.remove(); layer = null; }
       i = 4;
     };
-    watchHover(start, stop);
-    return;
+    return {
+      start() { activeHoverCards.add(card); card._stopHover = () => { activeHoverCards.delete(card); stop() }; start() },
+      stop() { activeHoverCards.delete(card); stop() },
+    };
   }
+
   let timer: ReturnType<typeof setTimeout> | undefined, v: HoverVideo | null = null;
   const start = () => {
     if (disabled() || config.selecting() || config.censored() || scrolling()) return;   // 关了预览、多选、遮挡或滚动中不启动
@@ -193,22 +221,45 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
       const video = document.createElement('video') as HoverVideo;
       v = video;
       video.className = 'hv'; video.muted = true; video.playsInline = true; video.loop = true; video.preload = 'metadata';
-      video.src = '/stream?id=' + it.id;
-      // 分段跳跃：每段放 1.4 秒就跳到下一段，扫完全片，而不是从一个点连续播
-      const SEG = [0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.90]; let si = 0;
+      const SEG = [0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.90];
+      let si = 0;
+      let usingStreamFallback = false;
       const seek = () => { try { video.currentTime = (video.duration || 0) * (SEG[si] ?? 0); } catch { /* 元数据还没到 */ } };
-      video.addEventListener('loadedmetadata', () => {
-        seek();
-      }, { once: true });
-      video.addEventListener('loadeddata', () => {
-        if (v !== video) return;
-        const reveal = () => {
+      const bindStreamPlayback = () => {
+        usingStreamFallback = true;
+        video.dataset.hoverSource = 'stream';
+        video.src = '/stream?id=' + it.id;
+        video.addEventListener('loadedmetadata', () => { if (v === video) seek() }, { once: true });
+        video.addEventListener('loadeddata', () => {
           if (v !== video) return;
+          const reveal = () => {
+            if (v !== video) return;
+            video.classList.add('on'); video.dataset.playing = ''; armLong();
+          };
+          if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(reveal);
+          else video.addEventListener('playing', reveal, { once: true });
+          if (video._hop) clearInterval(video._hop);
+          video._hop = setInterval(() => { si = (si + 1) % SEG.length; seek(); }, 1400);
+        }, { once: true });
+        video.load();
+        video.play().catch(() => {});
+      };
+      // 优先请求 480px 9.8s 预切悬停片（/hover-preview?id=X，~400KB、零随机寻道）；
+      // 尚未生成（202/404）或播放失败时无缝退回 /stream?id=X 的 7 段寻道预览。
+      video.dataset.hoverSource = 'preview';
+      video.src = '/hover-preview?id=' + it.id;
+      video.addEventListener('loadeddata', () => {
+        if (v !== video || usingStreamFallback) return;
+        const reveal = () => {
+          if (v !== video || usingStreamFallback) return;
           video.classList.add('on'); video.dataset.playing = ''; armLong();
         };
         if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(reveal);
         else video.addEventListener('playing', reveal, { once: true });
-        video._hop = setInterval(() => { si = (si + 1) % SEG.length; seek(); }, 1400);
+      }, { once: true });
+      video.addEventListener('error', () => {
+        if (v !== video || usingStreamFallback) return;
+        bindStreamPlayback();
       }, { once: true });
       pic.appendChild(video); video.play().catch(() => {});
     }, 340);                         // 340ms 防抖，鼠标划过不触发
@@ -218,5 +269,78 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
     clearTimeout(timer); timer = undefined;
     if (v) { if (v._hop) clearInterval(v._hop); v.pause(); v.removeAttribute('src'); v.load(); v.remove(); v = null; }
   };
-  watchHover(start, stop);
+  return {
+    start() { activeHoverCards.add(card); card._stopHover = () => { activeHoverCards.delete(card); stop() }; start() },
+    stop() { activeHoverCards.delete(card); stop() },
+  };
+}
+
+/** 容器级悬停预览委托：整面网格只挂一组 mouseover/mouseleave 监听，每张卡不再各自创建 AbortController。 */
+export function wireHoverContainer(
+  container: HTMLElement,
+  lookup: (card: HTMLElement) => HoverItem | null | undefined,
+): () => void {
+  const events = new AbortController();
+  let activeCard: HTMLElement | null = null;
+  let activeSession: HoverSession | null = null;
+
+  const stopActive = () => {
+    activeSession?.stop();
+    activeSession = null;
+    activeCard = null;
+  };
+
+  container.addEventListener('mouseover', event => {
+    const target = event.target instanceof Element ? event.target : null;
+    const card = target?.closest<HTMLElement>('[data-media-card]') ?? null;
+    if (!card || !container.contains(card)) {
+      if (activeCard) stopActive();
+      return;
+    }
+    const inPreview = isCardPreviewTarget(card, target);
+    if (card === activeCard) {
+      if (!inPreview) stopActive();
+      return;
+    }
+    stopActive();
+    if (!inPreview) return;
+    const item = lookup(card);
+    if (!item) return;
+    const session = createHoverSession(card, item);
+    if (!session) return;
+    activeCard = card;
+    activeSession = session;
+    session.start();
+  }, { signal: events.signal });
+
+  container.addEventListener('mouseout', event => {
+    if (!activeCard) return;
+    const related = event.relatedTarget;
+    if (related instanceof Node && activeCard.contains(related) && isCardPreviewTarget(activeCard, related)) return;
+    stopActive();
+  }, { signal: events.signal });
+
+  container.addEventListener('mouseleave', stopActive, { signal: events.signal });
+
+  return () => {
+    events.abort();
+    stopActive();
+  };
+}
+
+/** 给一张卡挂上悬停预览。画面格是卡里的 `[data-media-pic]`，没有就不挂。 */
+export function wireHover(el: HTMLElement, it: HoverItem): void {
+  const card = el as HoverCard;
+  card._hoverEvents?.abort(); card._stopHover?.(); delete card._stopHover;
+  const session = createHoverSession(el, it);
+  if (!session) return;
+  const events = new AbortController(); card._hoverEvents = events;
+  card._stopHover = session.stop;
+  el.addEventListener('mouseover', event => {
+    const preview = isCardPreviewTarget(el, event.target);
+    if (preview === isCardPreviewTarget(el, event.relatedTarget)) return;
+    if (preview) session.start();
+    else session.stop();
+  }, { signal: events.signal });
+  el.addEventListener('mouseleave', session.stop, { signal: events.signal });
 }

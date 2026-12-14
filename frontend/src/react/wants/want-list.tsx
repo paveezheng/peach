@@ -59,7 +59,7 @@ function Cover({ want }: { want: Want }) {
     <span className="relative inline-grid w-card-cover shrink-0 aspect-card-cover place-items-center overflow-hidden rounded-2lg bg-media-placeholder max-sm:w-24">
       <span className="text-caption-1-regular text-text-secondary">{t('catalog:shared.noCover')}</span>
       {want.cover ? (
-        <ImageWithFallback src={want.cover} alt="" loading="lazy" referrerPolicy={want.remote_cover ? 'no-referrer' : undefined}
+        <ImageWithFallback src={want.cover} alt="" loading="lazy" decoding="async" referrerPolicy={want.remote_cover ? 'no-referrer' : undefined}
           className="absolute inset-0 size-full object-cover" />
       ) : null}
     </span>

@@ -76,6 +76,12 @@ const NoThumb = ({ provider }: { provider: string }) => (
   <span data-follow-nothumb="" dangerouslySetInnerHTML={{ __html: sourceMark(provider) }} />
 );
 
+function sizedFollowUrl(url: string): string {
+  if (!url.startsWith('/follow-image?') || url.includes('thumb=')) return url;
+  const tier = (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1) <= 2 ? 2 : 1;
+  return `${url}&thumb=${tier}`;
+}
+
 /** 卡面图片失败时尝试原图代理；数据刷新时允许失败图片重新取图。 */
 function Thumb({ src, fallback, width, height, provider, onLearn, retryKey }: {
   src: string; fallback?: string; width?: number; height?: number; provider: string;
@@ -88,7 +94,7 @@ function Thumb({ src, fallback, width, height, provider, onLearn, retryKey }: {
   useEffect(() => { setBroken(false) }, [retryKey]);
   if (broken) return <NoThumb provider={provider} />;
   return (
-    <img src={proxied ? fallback : src} alt="" loading="lazy" referrerPolicy="no-referrer"
+    <img src={proxied ? fallback : sizedFollowUrl(src)} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer"
       width={width || natural?.width} height={height || natural?.height}
       onError={() => {
         if (fallback && fallback !== src && !proxied) setProxied(true);
@@ -205,7 +211,7 @@ function FollowCardView(props: FollowCardProps) {
             <div data-mix-faces="" hidden={!flip.faces.length}>
               {flip.faces.map((src, index) => (
                 <div key={src} data-mix-face={index === flip.current ? 'on' : index === flip.leaving ? 'off' : ''}>
-                  <img src={src} alt="" loading="eager" referrerPolicy="no-referrer" />
+                  <img src={sizedFollowUrl(src)} alt="" loading="eager" decoding="async" referrerPolicy="no-referrer" />
                 </div>
               ))}
             </div>

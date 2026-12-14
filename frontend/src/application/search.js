@@ -31,7 +31,7 @@ export function hideSearchMenu(){searchState.searchControl?.close()}
 export function searchCoverImage(card){
   const kind=card?javImageKind({...card,is_jav:!!card.code},preferencesState.appSettings.javImage):'';
   return kind==='cover'?coverImage(card,'big')
-    :kind?`<img class="poster still" src="/poster?id=${card.id}&c=4" width="640" height="360" alt="" loading="lazy" data-drop="self">`
+    :kind?`<img class="poster still" src="/poster?id=${card.id}&c=4" width="640" height="360" alt="" loading="lazy" decoding="async" data-drop="self">`
     :`<span class="nopic">${esc(t('shell:artworkGap.noPreview'))}</span>`;
 }
 
@@ -102,7 +102,7 @@ searchState.searchHelpers = {
   rollPlaceholder:(input,next)=>rollPlaceholder(input,next),
   /* `.pic` 是卡片封面那一格（比例、底色、圆角与模糊垫底都认它），和里面那张图一起由壳给。 */
   coverHtml:card=>`<span class="pic">${card?.thumb_url
-    ?`<img src="${esc(card.thumb_url)}" width="640" height="360" alt="" loading="lazy" referrerpolicy="no-referrer" data-drop="self">`
+    ?`<img src="${esc(card.thumb_url)}" width="640" height="360" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-drop="self">`
     :card?.sourceWork?feedNewCoverHtml(card):searchCoverImage(card)}</span>`,
   present:menu=>presentMenu(menu),
   dismiss:menu=>dismissMenu(menu),
