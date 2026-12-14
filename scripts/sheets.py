@@ -77,7 +77,7 @@ COLOR_METADATA_ERROR = frame_capture.COLOR_METADATA_ERROR
 
 
 def _capture_frame(ffmpeg: str, path: str, timestamp: float, destination: Path,
-                   color_override: bool) -> tuple[bool, str]:
+                   color_override: bool, *, input_options: tuple[str, ...] = ()) -> tuple[bool, str]:
     """抽一帧，返回（是否成功, stderr）。stderr 用于判断值不值得重试。
 
     命令本身在 `peach.frame_capture`，时间轴预览走的是同一条。色彩元数据那条重试判据
@@ -85,12 +85,16 @@ def _capture_frame(ffmpeg: str, path: str, timestamp: float, destination: Path,
     「这些片子没有图」，看不出是哪一份少了一条。
     """
     return frame_capture.capture_frame(ffmpeg, path, timestamp, destination,
-                                       width=480, color_override=color_override)
+                                       width=480, color_override=color_override,
+                                       input_options=input_options)
+
+
+_DEFAULT_CAPTURE_FRAME = _capture_frame
 
 
 def make_sheet(ffmpeg: str, path: str, duration: float, destination: Path,
                frames: int) -> tuple[bool, str]:
-    """输入端 seek 抽帧后调用 FFmpeg tile；不线性解码整片。
+    """优先单句柄 PyAV 一次打开容器抽九帧并内存拼图，回退 FFmpeg 输入端 seek；不线性解码整片。
 
     失败时返回可区分的原因，不能只返回「失败」：asset 12510 与 18349 都失败了一整天，
     一个是片源头损坏、一个是账本时长记错，光看计数分不出来，也就没法决定该修哪一边。
@@ -99,17 +103,41 @@ def make_sheet(ffmpeg: str, path: str, duration: float, destination: Path,
         return False, "unsupported_source"
     if not duration or duration < 2:
         return False, "no_duration"
+    if _capture_frame is _DEFAULT_CAPTURE_FRAME:
+        if metadata_only():
+            return False, "previews_disabled"
+        timestamps = [duration * (0.03 + 0.94 * (index + 0.5) / frames) for index in range(frames)]
+        decoded = frame_capture.capture_timestamps_pyav(
+            path, timestamps, width=480, active=lambda: not metadata_only(),
+        )
+        if decoded is not None:
+            valid = [img for img in decoded if img is not None]
+            if len(valid) >= 2:
+                rows = (len(valid) + 2) // 3
+                if frame_capture.tile_images(valid, 3, rows, destination, webp=False):
+                    return True, ""
     temporary = Path(tempfile.mkdtemp(prefix="sheet_"))
     try:
+        decode_options = ()
+        if _capture_frame is _DEFAULT_CAPTURE_FRAME:
+            from peach.hardware_transcode import frame_decode_options
+            decode_options = frame_decode_options(ffmpeg, path)
         captured: list[Path] = []
         for index in range(frames):
             if metadata_only():
                 return False, "previews_disabled"
             timestamp = duration * (0.03 + 0.94 * (index + 0.5) / frames)
             frame = temporary / f"{index:02d}.jpg"
-            ok, stderr = _capture_frame(ffmpeg, path, timestamp, frame, color_override=False)
-            if not ok and COLOR_METADATA_ERROR.search(stderr):
-                ok, _ = _capture_frame(ffmpeg, path, timestamp, frame, color_override=True)
+            if _capture_frame is _DEFAULT_CAPTURE_FRAME:
+                ok, stderr = _capture_frame(ffmpeg, path, timestamp, frame, color_override=False, input_options=decode_options)
+                if not ok and decode_options:
+                    ok, stderr = _capture_frame(ffmpeg, path, timestamp, frame, color_override=False)
+                if not ok and COLOR_METADATA_ERROR.search(stderr):
+                    ok, _ = _capture_frame(ffmpeg, path, timestamp, frame, color_override=True)
+            else:
+                ok, stderr = _capture_frame(ffmpeg, path, timestamp, frame, color_override=False)
+                if not ok and COLOR_METADATA_ERROR.search(stderr):
+                    ok, _ = _capture_frame(ffmpeg, path, timestamp, frame, color_override=True)
             if ok:
                 captured.append(frame)
         if len(captured) < 2:

@@ -959,13 +959,11 @@ def timeline(request: Request, id: int, s: int = 0, source: str = '', args: dict
         if _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
             return Response(status_code=304, headers=headers)
         return response
-    webp_path = timeline_sheets.sheet_dir(contract.timeline_root, id) / f"sheet-{int(s):03d}.webp"
-    if webp_path.is_file():
-        return _image_response(request, webp_path, media_type="image/webp")
-    path = timeline_sheets.sheet_path(contract.timeline_root, id, s)
-    if not path.is_file():
+    path = timeline_sheets.existing_sheet_path(contract.timeline_root, id, s)
+    if path is None:
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    return _image_response(request, path, media_type="image/jpeg")
+    media_type = "image/webp" if path.suffix.lower() == ".webp" else "image/jpeg"
+    return _image_response(request, path, media_type=media_type)
 
 
 _HOVER_PREVIEW_INFLIGHT: set[int] = set()
