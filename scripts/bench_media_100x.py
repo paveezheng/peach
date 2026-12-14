@@ -99,7 +99,7 @@ def _measure_rss_mb_in_subprocess(setup: str, body: str) -> tuple[float, float]:
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     completed = subprocess.run(
         [sys.executable, "-c", wrapper],
-        capture_output=True, text=True, check=True, env=env,
+        capture_output=True, text=True, encoding="utf-8", check=True, env=env,
     )
     data = json.loads(completed.stdout.strip().splitlines()[-1])
     return float(data["ms"]), float(data["rss_mb"])
