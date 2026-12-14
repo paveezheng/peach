@@ -12,6 +12,7 @@ import { ModalFrame, ModalHeader, useModalExit } from '../components/modal-frame
 import { Disclosure } from '../settings/section';
 import { Note } from '../components/note';
 import { Select, SelectItem } from '../components/select';
+import { invalidateEntityProfileQueries } from '../result-updates';
 import { queryClient } from '../query';
 import { busyProps, useAction } from '../settings/use-action';
 import { entityDisplayName, nameScript } from '../../core/entity-names';
@@ -80,7 +81,7 @@ export function ProfileEditor({ kind, entity, portrait, shownPortrait, actions, 
     ...(corrections ? { details: { revision: originalDetails.revision, fields, links } } : {}),
   }, 'POST', signal), result => {
     modal.dismiss(() => {
-      void queryClient.invalidateQueries();
+      void invalidateEntityProfileQueries();
       actions.avatarPicked();
       if (result.name !== expected.name) {
         actions.openEntity(kind, result.name);

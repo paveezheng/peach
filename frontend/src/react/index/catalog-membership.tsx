@@ -21,6 +21,7 @@ import type { MediaPage } from '../catalog-grid/types';
 import { ModalFrame, ModalHeader, useModalExit } from '../components/modal-frame';
 import { Note } from '../components/note';
 import { SEGMENT, SEGMENTED_TRACK, SegmentedRadioGroup } from '../components/segmented';
+import { invalidateEntityProfileQueries } from '../result-updates';
 import { queryClient } from '../query';
 import { busyProps, useAction } from '../settings/use-action';
 import { WorkResultBody, workTitle, type SearchWork } from '../search/assistant-results';
@@ -86,7 +87,7 @@ function CreateProfile({ kind, close, onCreated }: {
   const [transfer, setTransfer] = useState<UploadReading | null>(null);
   const chooseImage = (image: File) => { setFile(image); action.setError('') };
   const finish = (result: MembershipTarget & { created: boolean }) => {
-    void queryClient.invalidateQueries();
+    void invalidateEntityProfileQueries();
     toastHost.receipt(esc(msg(result.created ? 'created' : 'existing', { name: result.name })));
     modal.dismiss(() => onCreated(result));
   };
@@ -193,7 +194,7 @@ export function CatalogAssignment({ kind, targets, close, onAdded }: {
   const save = () => {
     if (!plan?.changed) return;
     void action.run('save', signal => apiSend<AssignmentPlan>(URL, { ...body, operation: 'add', token: plan.token }, 'POST', signal), result => {
-      void queryClient.invalidateQueries();
+      void invalidateEntityProfileQueries();
       toastHost.receipt(msg('added', { count: result.changed }));
       modal.dismiss(onAdded);
     }, cause => { setPlan(null); action.setError(errorMessage(cause)) });

@@ -8,6 +8,7 @@ import type { EntityPageData } from '../entity-page/entity-page';
 import { entityPortraitImg, visiblePortrait, type VisiblePortrait } from '../entity-page/entity-portrait';
 import { ProfileEditButton } from '../library-shortcuts/shortcut-controls';
 import { toastHost } from './tag-operations';
+import { invalidateEntityProfileQueries } from '../result-updates';
 import { queryClient } from '../query';
 
 type Target = { kind: string; id: number; name: string; portrait?: string };
@@ -36,6 +37,6 @@ export function IndexProfileEdit({ className, kind, id, name, portrait = '', ove
       onClick={event => { if (!loading) void edit(event.currentTarget) }} />
     {session ? <ProfileEditor kind={kind} entity={session.entity} shownPortrait={session.portrait}
       portrait={entityPortraitImg(kind, session.entity) || portrait} close={() => setSession(null)}
-      receipt={toastHost.receipt} actions={{ openEntity: () => {}, avatarPicked: () => void queryClient.invalidateQueries() }} /> : null}
+      receipt={toastHost.receipt} actions={{ openEntity: () => {}, avatarPicked: () => void invalidateEntityProfileQueries() }} /> : null}
   </>;
 }

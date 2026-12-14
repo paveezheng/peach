@@ -230,17 +230,21 @@ function EntityOpen({ target }: { target: { segment: string; kind: string; name:
     const shell = actions?.entity;
     if (!actions || !shell) return;
     void (async () => {
+      const params = new URLSearchParams({ kind: target.kind });
+      params.set(/^[0-9]+$/.test(target.name) ? 'id' : 'name', target.name);
+      // 骨架加载与 `/api/entity` 并行发出，且命中 pointerdown 意图预取时在新鲜期内直接复用。
+      const entityRequest = queryClient.fetchQuery({
+        queryKey: ['entity-route', target.kind, target.name],
+        queryFn: ({ signal }) => apiGet<EntityPageData>(`/api/entity?${params}`, signal),
+        staleTime: restoringPage() ? Infinity : 30_000,
+      }).catch(() => null);
       if (fresh || !entityShown()) {
         actions.surfaceChanged('entity', location.pathname);
         await shell.loading(target.kind, target.name, live);
         if (!live()) return;
         void pageNavigationReady(live, indexHost(), { pending: true });
       }
-      const params = new URLSearchParams({ kind: target.kind });
-      params.set(/^[0-9]+$/.test(target.name) ? 'id' : 'name', target.name);
-      const entity = await queryClient.fetchQuery({ queryKey: ['entity-route', target.kind, target.name],
-        queryFn: ({ signal }) => apiGet<EntityPageData>(`/api/entity?${params}`, signal), staleTime: restoringPage() ? Infinity : 0 })
-        .catch(() => null);
+      const entity = await entityRequest;
       if (!live()) return;
       if (entity?.redirect) {
         shellNavigate(entityPath(entity.redirect.kind, entity.redirect.name, entity.redirect.id) + location.search + location.hash,

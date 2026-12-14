@@ -8,8 +8,8 @@
  * 下排。无限滚动见下面的 `LoadMore`：哨兵进入视口下方一屏
  * 内自动取下一页，点它等于手动取；失败在哨兵后面留一条可重试的 Note，之后只有手动才重试。 */
 import {
-  Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode,
-  type RefObject,
+  Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type PointerEvent, type ReactNode, type RefObject,
 } from 'react';
 import { useInfiniteQuery, useQuery, type InfiniteData, type QueryKey } from '@tanstack/react-query';
 import { mixFace as mixArtwork, mixLabel, relayoutCovers, wireHoverContainer, type Artwork } from '@peach/card-art';
@@ -39,6 +39,9 @@ import { EmptyStateView } from '../components/empty-state';
 import { LibraryCompletionPrompt, meteredPreviewIds, missingPreviewIds } from '../library-processing/library-completion';
 import { useCatalogView } from './catalog-view';
 import { queryClient } from '../query';
+import { registerVisiblePages } from '../result-updates';
+import { prefetchItemIntent } from '../item-detail/item-detail';
+import { prefetchEntityIntent } from '../entity-page/entity-page';
 import { CatalogListPage } from './catalog-list-page';
 import { useCatalogListPosition } from './catalog-list-position';
 import { catalogColumns } from './catalog-table-columns';
@@ -363,6 +366,86 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     else sectionResolvers.current.delete(key);
   }, []);
 
+  // 登记视口内的可见页范围，供 result-updates 仅重取可见 1-2 页；滚动回曾标脏的离屏页时按需补刷单页。
+  const dirtyPagesRef = useRef<Set<number>>(new Set());
+  const visiblePageRangeRef = useRef<{ firstPage: number; lastPage: number }>({ firstPage: 0, lastPage: 0 });
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const pageStartsRef = useRef(pageStarts);
+  pageStartsRef.current = pageStarts;
+
+  const pageForTileIndex = useCallback((tileIndex: number): number => {
+    const starts = pageStartsRef.current;
+    if (!starts.length) return 0;
+    let page = 0;
+    for (let i = 0; i < starts.length; i++) {
+      if (starts[i]! <= tileIndex) page = i;
+      else break;
+    }
+    return page;
+  }, []);
+
+  const handleVisibleRange = useCallback((startTile: number, endTile: number) => {
+    const firstPage = pageForTileIndex(startTile);
+    const lastPage = pageForTileIndex(Math.max(startTile, endTile - 1));
+    visiblePageRangeRef.current = { firstPage, lastPage };
+    if (!dirtyPagesRef.current.size) return;
+    const toRefresh: number[] = [];
+    for (let p = firstPage; p <= lastPage; p++) {
+      if (dirtyPagesRef.current.delete(p)) toRefresh.push(p);
+    }
+    if (!toRefresh.length) return;
+    const current = queryRef.current;
+    const cached = queryClient.getQueryData<InfiniteData<GridPage, number>>(current.queryKey);
+    if (!cached) return;
+    void Promise.all(toRefresh.map(async pageIdx => {
+      const param = cached.pageParams[pageIdx];
+      if (param === undefined) return null;
+      try {
+        return { pageIdx, page: await current.queryFn({ pageParam: param, signal: new AbortController().signal }) };
+      } catch {
+        return null;
+      }
+    })).then(entries => {
+      queryClient.setQueryData<InfiniteData<GridPage, number>>(current.queryKey, data => {
+        if (!data) return data;
+        const nextPages = [...data.pages];
+        let changed = false;
+        for (const entry of entries) {
+          if (entry && entry.pageIdx < nextPages.length) {
+            nextPages[entry.pageIdx] = entry.page;
+            changed = true;
+          }
+        }
+        return changed ? { ...data, pages: nextPages } : data;
+      });
+    });
+  }, [pageForTileIndex]);
+
+  useEffect(() => registerVisiblePages(query.queryKey, {
+    get firstPage() { return visiblePageRangeRef.current.firstPage },
+    get lastPage() { return visiblePageRangeRef.current.lastPage },
+    refetchPage: (pageParam) => queryRef.current.queryFn({ pageParam: Number(pageParam ?? 0), signal: new AbortController().signal }),
+    onPagesDirty: dirty => { dirtyPagesRef.current = new Set(dirty) },
+  }), [queryIdentity]);
+
+  // 指针按下时提前预取条目详情或实体资料（比 click 提前 ~80-120ms），命中后舞台零等待即开。
+  const onPointerDownCapture = useCallback((event: PointerEvent<HTMLDivElement>) => {
+    if (props.selectMode || event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const entityEl = target.closest<HTMLElement>('[data-entity-kind]');
+    if (entityEl?.dataset.entityKind && entityEl.dataset.entityName) {
+      prefetchEntityIntent(entityEl.dataset.entityKind, entityEl.dataset.entityName);
+      return;
+    }
+    const cardEl = target.closest<HTMLElement>('[data-media-card][data-id]');
+    if (!cardEl || cardEl.dataset.variant === 'resource') return;
+    const id = Number(cardEl.dataset.id);
+    const item = itemByIdRef.current.get(id);
+    if (item && item.location !== 'online' && item.disposal !== 'trash') prefetchItemIntent(id);
+  }, [props.selectMode]);
+
   const virtualHits = useCallback((box: { left: number; right: number; top: number; bottom: number; host: DOMRect }): string[] | null => {
     if (!sharedMetrics || sharedMetrics.rowHeight <= 0) return null;
     const keys: string[] = [];
@@ -416,6 +499,7 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
         <MediaGridDelegationContext.Provider value={gridDelegation}>
           <ArtErrorDelegationContext.Provider value={artRegistry}>
             <div ref={attachSectionsHost} data-media-sections="" data-select-mode={props.selectMode ? '' : undefined}
+              onPointerDownCapture={onPointerDownCapture}
               {...(props.selectMode ? undefined : gridMenu.touchProps)} {...rectangle}>
               {sections.map((section) => (
                 <Fragment key={section.start}>
@@ -426,6 +510,7 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
                     sharedMetrics={sharedMetrics}
                     onMetrics={setSharedMetrics}
                     registerResolver={registerResolver}
+                    onVisibleRange={handleVisibleRange}
                   />
                   {section.strip ? <ShortsStrip cut={section.strip} props={props} onOpen={openShort} /> : null}
                 </Fragment>

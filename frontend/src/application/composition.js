@@ -244,6 +244,7 @@ buildManageBar();
 (async()=>{
   const boot=await loadBootstrap(effects.signal);
   if(!effects.isActive)return;
+  if(typeof boot?.configurable==='boolean')probeConfigurable();
   const fallback=[];
   if(boot?.sources&&Array.isArray(boot.sources.sources))applySourceStatus(boot.sources);
   else fallback.push(loadSourceStatus());
