@@ -82,8 +82,8 @@ class EventBus:
         self._db_sig: tuple[tuple[int, int] | None, tuple[int, int] | None] | None = None
         if self._db_path is not None:
             self._db_sig = self._read_db_sig()
-        # 共享快照合并缓存：(key -> (seq_tuple, payload_bytes, next_flush_at))
-        self._snapshot_cache: dict[bool, tuple[tuple[Any, ...], bytes, float | None]] = {}
+        # 共享快照合并缓存：(include_task_notices -> (counters, payload_bytes, dedup_key, next_flush_at))
+        self._snapshot_cache: dict[bool, tuple[tuple[Any, ...], bytes, tuple[Any, ...], float | None]] = {}
 
     @property
     def closed(self) -> bool:
@@ -180,24 +180,25 @@ class EventBus:
                 self._subscribers.discard(token)
 
     def _next_throttle_flush(self, contract: Any, now: float) -> float | None:
-        """若存在被 30 秒节流窗暂扣的版本键，计算最早到期时刻以便按时补推。"""
+        """若存在被 30 秒节流窗暂扣的版本键或空闲衔接窗，计算最早到期时刻以便按时补推。"""
         from .web_tasks import RESULT_UPDATE_INTERVAL
 
+        earliest: float | None = None
+        idle_until = getattr(contract, "idle_batch_until", 0.0)
+        if not getattr(contract, "idle_batch_active", False) and idle_until > now:
+            earliest = idle_until
         with contract.cache_lock:
             published = contract.published_versions
         if published is None:
-            return None
+            return earliest
         entries, _ = published
-        if not entries:
-            return None
-        earliest: float | None = None
         for published_at, _ in entries.values():
             due = published_at + RESULT_UPDATE_INTERVAL
             if due > now and (earliest is None or due < earliest):
                 earliest = due
         return earliest
 
-    def _compute_payload(self, contract: Any, *, include_task_notices: bool) -> tuple[bytes, float | None]:
+    def _compute_payload(self, contract: Any, *, include_task_notices: bool) -> tuple[bytes, tuple[Any, ...], float | None]:
         from .web_state import revision_snapshot
         from .web_tasks import q_result_updates
 
@@ -206,14 +207,15 @@ class EventBus:
         with self._lock:
             cached = self._snapshot_cache.get(include_task_notices)
             if cached is not None:
-                cached_counters, cached_bytes, cached_flush = cached
+                cached_counters, cached_bytes, cached_dedup, cached_flush = cached
                 if cached_counters == counters and (cached_flush is None or now < cached_flush):
-                    return cached_bytes, cached_flush
+                    return cached_bytes, cached_dedup, cached_flush
 
         args = {"task_notices": "1"} if include_task_notices else {}
         with revision_snapshot():
             data = q_result_updates(contract, args)
         result_seq, tasks_seq, notices_seq, migration_seq, _, _ = counters
+        dedup_key = (_encode_json(data), tasks_seq, notices_seq, migration_seq)
         payload = {
             **data,
             "tasks_seq": tasks_seq,
@@ -228,8 +230,8 @@ class EventBus:
             else None
         )
         with self._lock:
-            self._snapshot_cache[include_task_notices] = (counters, encoded, next_flush)
-        return encoded, next_flush
+            self._snapshot_cache[include_task_notices] = (counters, encoded, dedup_key, next_flush)
+        return encoded, dedup_key, next_flush
 
     async def stream(
         self,
@@ -244,7 +246,7 @@ class EventBus:
     ) -> AsyncIterator[bytes]:
         """生成 SSE 字节流：首帧立即下发基线，后续仅在状态变化时推送，空闲时每 30 秒发保活帧。"""
         sent_events = 0
-        last_sent_payload: bytes | None = None
+        last_sent_dedup: tuple[Any, ...] | None = None
         last_counters: tuple[Any, ...] | None = None
         next_flush: float | None = None
         last_heartbeat = time.monotonic()
@@ -256,14 +258,14 @@ class EventBus:
                 current_counters = self.snapshot_counters()
                 flush_due = next_flush is not None and now >= next_flush
                 if last_counters is None or current_counters != last_counters or flush_due:
-                    payload, next_flush = await run_in_fast_local(
+                    payload, dedup_key, next_flush = await run_in_fast_local(
                         self._compute_payload,
                         contract,
                         include_task_notices=include_task_notices,
                     )
                     last_counters = self.snapshot_counters()
-                    if payload != last_sent_payload:
-                        last_sent_payload = payload
+                    if dedup_key != last_sent_dedup:
+                        last_sent_dedup = dedup_key
                         last_heartbeat = time.monotonic()
                         yield b"data: " + payload + b"\n\n"
                         sent_events += 1

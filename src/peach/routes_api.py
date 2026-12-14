@@ -301,28 +301,36 @@ async def ai_external_search(request: Request, q: str, _args=Depends(require_aut
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
 
 
-@router.get("/api/ai-library/search-models")
-async def ai_search_models(request: Request, provider: str, _args=Depends(require_auth)):
+def ai_search_models(request: Request, provider: str, _args=Depends(require_auth)):
     shared_only = _ai_access(request, subscription=provider == "openai-oauth")
     try:
         if provider != "openai-oauth":
-            return await run_in_external_net(web_ai_library.connection_models, request.app.state, {"provider": provider})
+            return web_ai_library.connection_models(request.app.state, {"provider": provider})
         if not _oauth_client(request):
             raise HTTPException(403, message_fields("api.configuration.openOnHost"))
-        return await run_in_external_net(web_ai_library.oauth_model_catalog, request.app.state, require_shared=shared_only)
+        return web_ai_library.oauth_model_catalog(request.app.state, require_shared=shared_only)
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
     except web_ai_library.InferenceError as exc:
         return JSONResponse(message_fields("api.aiLibrary." + exc.code, key="error"), status_code=502)
 
 
-@router.post("/api/ai-library/connections/verify")
-async def ai_verify_connection(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+@router.get("/api/ai-library/search-models")
+async def _route_ai_search_models(request: Request, provider: str, _args=Depends(require_auth)):
+    return await run_in_external_net(ai_search_models, request, provider, _args)
+
+
+def ai_verify_connection(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
     _ai_admin(request)
     try:
-        return await run_in_external_net(web_ai_library.verify_connection, request.app.state, _ai_key_payload(request, body))
+        return web_ai_library.verify_connection(request.app.state, _ai_key_payload(request, body))
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/connections/verify")
+async def _route_ai_verify_connection(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_verify_connection, request, body, _args)
 
 
 @router.post("/api/ai-library/task-profile")
@@ -334,13 +342,17 @@ def ai_task_profile(request: Request, body: dict = Body(...), _args=Depends(requ
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
 
 
-@router.post("/api/ai-library/connections/models")
-async def ai_connection_models(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+def ai_connection_models(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
     _ai_admin(request)
     try:
-        return await run_in_external_net(web_ai_library.connection_models, request.app.state, _ai_key_payload(request, body))
+        return web_ai_library.connection_models(request.app.state, _ai_key_payload(request, body))
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/connections/models")
+async def _route_ai_connection_models(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_connection_models, request, body, _args)
 
 
 def _nas_owner(request):
@@ -390,21 +402,25 @@ def ai_openai_sign_in(request: Request, body: dict = Body(...), _args=Depends(re
         return JSONResponse(message_fields("api.aiLibrary." + code, key="error"), status_code=400)
 
 
-@router.post("/api/ai-library/openai/oauth/nas")
-async def ai_manage_nas(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
+def ai_manage_nas(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
     _ai_access(request)
     same_page = (request.headers.get("sec-fetch-site") == "same-origin"
                  or request.headers.get("origin") == str(request.base_url).rstrip("/"))
     if not host_ai_client(request) or not same_page or not chatgpt_transfer.desktop_available():
         raise HTTPException(403, message_fields("api.configuration.openOnHost"))
     try:
-        return await run_in_external_net(chatgpt_transfer.desktop_action, request.app.state.http_transport.client, body)
+        return chatgpt_transfer.desktop_action(request.app.state.http_transport.client, body)
     except web_ai_library.InferenceError as exc:
         code = exc.code if exc.code in {"destination", "nasBusy", "nasPairExpired", "expired", "permission_required",
                                         "oauthCallbackUnavailable"} else "nasConnectionFailed"
     except (OSError, ValueError, subprocess.SubprocessError):
         code = "nasConnectionFailed"
     return JSONResponse(message_fields("api.aiLibrary." + code, key="error"), status_code=400)
+
+
+@router.post("/api/ai-library/openai/oauth/nas")
+async def _route_ai_manage_nas(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_manage_nas, request, body, _args)
 
 
 @router.post("/api/ai-library/openai/oauth/models")
@@ -424,20 +440,23 @@ def ai_asset_detail(request: Request, asset_id: int, _args=Depends(require_auth)
     return web_ai_library.detail(request.app.state.web_contract, asset_id)
 
 
-@router.post("/api/ai-library/assets/{asset_id}")
-async def ai_asset_suggest(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
+def ai_asset_suggest(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
     shared_only = _ai_access(request, subscription=True)
     allow_oauth = _oauth_client(request)
     if body.get("provider") == "openai-oauth" and not allow_oauth:
         raise HTTPException(403, message_fields("api.configuration.openOnHost"))
     try:
-        return await run_in_external_net(
-            web_ai_library.suggest,
+        return web_ai_library.suggest(
             request.app.state, asset_id, body, allow_oauth=allow_oauth, oauth_only=shared_only,
             prompt_language=_ai_language(request, body.get("prompt_language")),
         )
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/assets/{asset_id}")
+async def _route_ai_asset_suggest(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_asset_suggest, request, asset_id, body, _args)
 
 
 @router.post("/api/ai-library/assets/{asset_id}/approve")
@@ -755,15 +774,22 @@ def _not_found(exc: KeyError) -> JSONResponse:
     return JSONResponse({"error": str(exc.args[0])}, status_code=404)
 
 
-@router.get("/api/tasks/{run_id}")
-async def task_run_detail(request: Request, run_id: int,
-                          _args: dict[str, str] = Depends(require_auth)):
+def task_run_detail(request: Request, run_id: int,
+                    _args: dict[str, str] = Depends(require_auth)):
     """任务中心里的某一轮。带路径参数，所以进不了 `web_router` 那两张精确匹配的表。"""
     try:
-        payload = await run_in_fast_local(web_tasks.q_task, request.app.state.web_contract, run_id)
+        return web_tasks.q_task(request.app.state.web_contract, run_id)
     except KeyError as exc:
         return _not_found(exc)
-    return _respond_json(request, payload, cacheable=True)
+
+
+@router.get("/api/tasks/{run_id}")
+async def _route_task_run_detail(request: Request, run_id: int,
+                                 _args: dict[str, str] = Depends(require_auth)):
+    result = await run_in_fast_local(task_run_detail, request, run_id, _args)
+    if isinstance(result, Response):
+        return result
+    return _respond_json(request, result, cacheable=True)
 
 
 @router.post('/api/tasks/{run_id}/control')
@@ -1362,8 +1388,40 @@ def _store_wire_entry(
         return bucket
 
 
+def api_get(request: Request, route: str, args: dict[str, str] = Depends(require_auth)):
+    from . import product_usage, settings_file
+
+    route_path = f"/api/{route}"
+    if route_path in LOCAL_ONLY_ROUTES:
+        request.app.state.local_only(request)
+    features = product_usage.catalog_features(route, args)
+    state = request.app.state
+    sync = state.sync
+    read_only = bool(sync is not None and sync.read_only)
+    cacheable = route_path in CACHEABLE_GET_ROUTES
+    headers = getattr(request, "headers", None)
+    encoding = _negotiate_encoding(headers.get("accept-encoding", "")) if headers else None
+    if_none_match = headers.get("if-none-match") if headers else None
+
+    def _run():
+        return _api_get_sync(
+            request,
+            route,
+            route_path,
+            args,
+            read_only=read_only,
+            cacheable=cacheable,
+            encoding=encoding,
+            if_none_match=if_none_match,
+        )
+
+    if features:
+        return product_usage.observe_response(settings_file.active(), features, _run)
+    return _run()
+
+
 @router.get("/api/{route:path}")
-async def api_get(request: Request, route: str, args: dict[str, str] = Depends(require_auth)):
+async def _route_api_get(request: Request, route: str, args: dict[str, str] = Depends(require_auth)):
     from . import product_usage, settings_file
 
     route_path = f"/api/{route}"
@@ -1508,8 +1566,7 @@ def _api_get_sync(
     )
 
 
-@router.post("/api/{route:path}")
-async def api_post(
+def api_post(
     request: Request,
     route: str,
     body: dict[str, Any] = Body(default_factory=dict),
@@ -1517,14 +1574,22 @@ async def api_post(
 ):
     from . import product_usage, settings_file
 
-    route_path = f"/api/{route}"
     features = product_usage.post_features(route, body)
-    runner = run_in_external_net if route_path in web_router.ACCOUNT_ROUTES else run_in_fast_local
     if features:
-        return await runner(
-            lambda: product_usage.observe_response(settings_file.active(), features, lambda: _api_post(request, route, body))
-        )
-    return await runner(_api_post, request, route, body)
+        return product_usage.observe_response(settings_file.active(), features, lambda: _api_post(request, route, body))
+    return _api_post(request, route, body)
+
+
+@router.post("/api/{route:path}")
+async def _route_api_post(
+    request: Request,
+    route: str,
+    body: dict[str, Any] = Body(default_factory=dict),
+    _args: dict[str, str] = Depends(require_auth),
+):
+    route_path = f"/api/{route}"
+    runner = run_in_external_net if route_path in web_router.ACCOUNT_ROUTES else run_in_fast_local
+    return await runner(api_post, request, route, body, _args)
 
 
 def _api_post(request: Request, route: str, body: dict[str, Any]):
