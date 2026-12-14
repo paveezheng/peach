@@ -14,6 +14,7 @@ import { Button, ButtonLink } from '@/components/base/buttons/button';
 import { errorMessage } from '../../api';
 import { RESOURCE_SYNC_TEXT } from '../../cleanup-tool-skeletons';
 import { useBackgroundJob } from '../background-job';
+import { DisabledReason } from '../components/disabled-reason';
 import { Fieldset, FieldsetTitle } from '../components/fieldset';
 import { Note } from '../components/note';
 import { QueryErrorNote } from '../components/query-error-note';
@@ -28,7 +29,7 @@ import { RiDeleteBinLine, RiEyeOffLine, RiFolderLine, RiDatabase2Line } from '@r
 import { queryClient } from '../query';
 import type { WriterAccess } from '../router/shell-actions';
 import { SourceMark } from '../settings/section';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps, busyProps } from '../settings/use-action';
 import { TRASH_KEY } from './data-cleanup';
 import {
   applyConfirmText, applyLeftovers, applyPlanText, applyText, fetchResourceApply, fetchResourceScan, hasChanges,
@@ -113,7 +114,9 @@ export function ResourceSyncCard(
 
   const state = scan.start.isPending ? undefined : scan.job;
   const scanning = scan.running || scan.start.isPending;
-  const cleaning = apply.running || apply.start.isPending;
+  const applyStarting = apply.start.isPending;
+  const applyRunning = apply.running;
+  const cleaning = applyRunning || applyStarting;
   const actionsReady = !!scan.job && !!apply.job;
   const canApply = actionsReady && writeAccess?.readOnly === false;
   const scanned = state?.status === 'complete' || state?.status === 'failed';
@@ -178,9 +181,12 @@ export function ResourceSyncCard(
         <ScanResult scan={state} />
         {changes
           ? <Note tone="neutral" title={t('cleanup:resourceSync.toClean')} action={
-              <Button variant="secondary" disabled={!canApply} {...busyProps(cleaning)} onClick={() => { if (canApply) runApply(state) }}>
-                {cleaning ? t('cleanup:resourceSync.applyingButton') : APPLY_LABEL}
-              </Button>
+              <DisabledReason reason={applyRunning && !applyStarting ? t('shell:shared.taskRunning') : undefined}>
+                <Button variant="secondary" disabled={!canApply} {...actionStateProps(applyStarting, applyRunning)}
+                  onClick={() => { if (canApply && !cleaning) runApply(state) }}>
+                  {cleaning ? t('cleanup:resourceSync.applyingButton') : APPLY_LABEL}
+                </Button>
+              </DisabledReason>
             }>{applyPlanText(state)}</Note>
           : <p className="mr-auto text-body-regular text-notification-success-foreground">
               {t('cleanup:resourceSync.nothingToClean')}

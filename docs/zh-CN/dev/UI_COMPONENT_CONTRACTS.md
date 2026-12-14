@@ -108,7 +108,7 @@ React 页面使用 BoardUI 的组件、颜色与尺寸（[ADR-0031](../adr/0031-
 
 - 等待按顺序判断：有真实分母就画确定进度（整行宽 `Progress`，图标大小的位置 `ProgressRing`）；没有分母、是用户刚点下的那一下（保存、定位、换页键、搜索框查询）用 Spinner，等待留在触发点；其余后台推进按做的事选 loading.dev 语义动画：排队与等外部 Clock，搜索、检查与探测 Radar，传输 LinearDots（也兼做语义不明的通用后台推进），写入入库 Gather，整理与分析 Blocks。任务类型与后端阶段到动画只查 `frontend/src/activity-kinds.ts`，不在调用处另起判断。
 - Progress 必须有真实 `value/max`、可见单位与 `aria-valuemin/max/now`；分隔线放在完整指标（含进度条）之后。已知总量的任务只显示一套进度与处理数量。估算出来的分母在文案里写明「估算」。
-- Spinner 只反馈用户直接触发的动作，触发器统一调用 `setActionBusy()`（React 用 `busyProps`）：写入 `aria-busy=true` 与 `aria-disabled=true`、视觉变灰、拦截重复触发，同时保持可聚焦；请求等待期不用原生 `disabled`，它只留给缺输入、无权限等动作确实不可执行的状态。Spinner 与语义动画保留可见状态文字；Skeleton 只保留给辅助技术的状态名。三者都尊重减少动态效果：语义动画与骨架微光停在静帧。
+- Spinner 只反馈用户直接触发的动作，触发器统一调用 `setActionBusy()`（React 用 `busyProps`）：写入 `aria-busy=true` 与 `aria-disabled=true`、视觉变灰、拦截重复触发，同时保持可聚焦；`aria-busy=true` 只用于本次点击发起的在途请求，后台任务正在运行并占用入口（或前提未满足且要说明原因）时改用 `actionStateProps` / `occupiedProps` 只标 `aria-disabled=true`，用 `DisabledReason`（或动作菜单的 `triggerTooltip`）在悬停与键盘聚焦时给出原因，需要时在点击时发回执说明，不挂 `aria-busy` 也不落等待光标。请求等待期不用原生 `disabled`，它只留给缺输入、无权限等无需悬停说明的状态。Spinner 与语义动画保留可见状态文字；Skeleton 只保留给辅助技术的状态名。三者都尊重减少动态效果：语义动画与骨架微光停在静帧。
 - 后台任务的进度提示全站一套结构 `TaskProgress`：一行说明，加横条或语义动画，失败时同一位置换成 `Note`；独立任务带框，卡片或分区里的任务用所在容器。遗留层不能直接用 React 组件时，只给出要画的内容，由页面用同一组件画。
 - 语义动画与小环形的尺寸跟所在那一行的字号走：行内与旁边的图标同为 `--icon-inline`，区块正中的等待大一档，封面格按卡片角标的档并随网格密度变；颜色取强调色。封面网格里只有正在抓的卡片在动，排队的卡片是静止的 Clock。
 - 「换一批」描线、资源同步「检查文件」与链接检查键的忙态动画是按钮自带的例外；沉浸页等媒体加载与播放器缓冲共用一枚转圈。

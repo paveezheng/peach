@@ -46,6 +46,7 @@ import { CollapseChevron, CollapseRegion } from '../components/collapse-region';
 import { TableSelectionHeader } from '../components/table-selection-header';
 import { SortDirectionIcon } from '../components/icon-swap';
 import { EmptyState } from '../components/empty-state';
+import { DisabledReason } from '../components/disabled-reason';
 import { clickedBlank } from '../components/row-click';
 import { Note } from '../components/note';
 import { TaskProgress } from '../components/task-progress';
@@ -53,7 +54,7 @@ import { activityKind } from '../../activity-kinds';
 import { runBulkAction, type BulkAction, type Receipt } from '../components/bulk-action';
 import { exitPageSelection } from '../components/page-selection';
 import { SelectionDock } from '../components/selection-dock';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps, busyProps } from '../settings/use-action';
 import { radioGroupKeys, radioKey } from '../components/radio-keys';
 import {
   authorGroups, authorName, checkedText, checkEvidenceGap, checkFailures, checkReceipt, checkSummary,
@@ -99,15 +100,26 @@ const TOOLBAR_COMPACT_PX = 740;
 function useCompactToolbar(): [(node: HTMLDivElement | null) => void, boolean] {
   const [compact, setCompact] = useState(false);
   const observer = useRef<ResizeObserver | null>(null);
-  const attach = useCallback((node: HTMLDivElement | null) => {
+  const frame = useRef(0);
+  const clear = useCallback(() => {
     observer.current?.disconnect();
-    if (!node) { observer.current = null; return }
-    const watch = new ResizeObserver(() => setCompact(node.clientWidth < TOOLBAR_COMPACT_PX));
+    observer.current = null;
+    if (frame.current) { cancelAnimationFrame(frame.current); frame.current = 0 }
+  }, []);
+  const attach = useCallback((node: HTMLDivElement | null) => {
+    clear();
+    if (!node) return;
+    const measure = () => setCompact(node.clientWidth < TOOLBAR_COMPACT_PX);
+    const schedule = () => {
+      if (frame.current) return;
+      frame.current = requestAnimationFrame(() => { frame.current = 0; measure() });
+    };
+    const watch = new ResizeObserver(schedule);
     watch.observe(node);
     observer.current = watch;
-    setCompact(node.clientWidth < TOOLBAR_COMPACT_PX);
-  }, []);
-  useEffect(() => () => observer.current?.disconnect(), []);
+    measure();
+  }, [clear]);
+  useEffect(() => clear, [clear]);
   return [attach, compact];
 }
 
@@ -133,6 +145,7 @@ interface RowHandlers {
   toggle(source: FollowSource, enabled: boolean): void;
   remove(source: FollowSource): void;
   busy: boolean;
+  occupied: boolean;
   readOnly: boolean;
 }
 
@@ -145,7 +158,7 @@ function sourceOperations(source: FollowSource, selected: boolean, onToggle: (on
     run: () => { window.open(source.url, '_blank', 'noopener,noreferrer') } });
   if (!handlers.readOnly) operations.push(
     { id: 'check', label: t('follow:sourceList.checkNamed', { name: source.label }), icon: RiRefreshLine,
-      disabled: !source.enabled || handlers.busy, run: () => handlers.check([source.id]) },
+      disabled: !source.enabled || handlers.busy || handlers.occupied, run: () => handlers.check([source.id]) },
     { id: 'enabled', label: t(source.enabled ? 'follow:shared.pause' : 'follow:shared.enable'),
       icon: source.enabled ? RiPauseLine : RiPlayLine, run: () => handlers.toggle(source, !source.enabled) },
     { id: 'remove', label: t('follow:sourceList.unfollow'), icon: DeleteIcon, danger: true, run: () => handlers.remove(source) },
@@ -217,10 +230,12 @@ function SourceRow(
         <Switch aria-label={t('follow:shared.enableNamed', { name: source.label })} isSelected={source.enabled}
           isDisabled={handlers.readOnly} onChange={(on) => handlers.toggle(source, on)} />
         <span className="flex shrink-0 items-center gap-1">
-          <Button variant="secondary" size="small" iconOnly leadingIcon={RiRefreshLine}
-            aria-label={t('follow:sourceList.checkNamed', { name: source.label })}
-            disabled={!source.enabled || handlers.readOnly} {...busyProps(handlers.busy)}
-            onClick={() => handlers.check([source.id])} />
+          <DisabledReason reason={handlers.occupied && !handlers.busy ? t('shell:shared.taskRunning') : undefined}>
+            <Button variant="secondary" size="small" iconOnly leadingIcon={RiRefreshLine}
+              aria-label={t('follow:sourceList.checkNamed', { name: source.label })}
+              disabled={!source.enabled || handlers.readOnly} {...actionStateProps(handlers.busy, handlers.occupied)}
+              onClick={() => handlers.check([source.id])} />
+          </DisabledReason>
           <Button variant="secondary" size="small" iconOnly leadingIcon={DeleteIcon}
             aria-label={t('follow:shared.removeNamed', { name: source.label })} disabled={handlers.readOnly}
             onClick={() => handlers.remove(source)} />
@@ -273,9 +288,11 @@ function AuthorCard(
           </span>
         </span>
         <span data-follow-author-controls="" className="flex flex-none items-center gap-2 max-sm:w-full max-sm:justify-end">
-          <Button variant="secondary" size="small" iconOnly leadingIcon={RiRefreshLine}
-            aria-label={t('follow:sourceList.checkGroup', { name })} disabled={!enabled.length || handlers.readOnly}
-            {...busyProps(handlers.busy)} onClick={() => handlers.check(enabled)} />
+          <DisabledReason reason={handlers.occupied && !handlers.busy ? t('shell:shared.taskRunning') : undefined}>
+            <Button variant="secondary" size="small" iconOnly leadingIcon={RiRefreshLine}
+              aria-label={t('follow:sourceList.checkGroup', { name })} disabled={!enabled.length || handlers.readOnly}
+              {...actionStateProps(handlers.busy, handlers.occupied)} onClick={() => handlers.check(enabled)} />
+          </DisabledReason>
           <Button variant="secondary" size="small" aria-expanded={open} aria-controls={panel}
             leadingIcon={CollapseChevron}
             aria-label={t(open ? 'follow:sourceList.collapseGroup' : 'follow:sourceList.expandGroup', { name })}
@@ -466,13 +483,14 @@ export function SourceList(props: SourceListProps) {
     toggleEnabled.mutate({ id: source.id, enabled });
 
   const handlers = useRef<RowHandlers>({
-    check: startChecking, toggle: toggleSourceRow, remove: removeSourceRow, busy: false, readOnly,
+    check: startChecking, toggle: toggleSourceRow, remove: removeSourceRow, busy: false, occupied: false, readOnly,
   });
   handlers.current = {
     check: startChecking,
     toggle: toggleSourceRow,
     remove: removeSourceRow,
-    busy: running || check.isPending,
+    busy: check.isPending,
+    occupied: running,
     readOnly,
   };
   const rowHandlers = handlers.current;
@@ -543,11 +561,13 @@ export function SourceList(props: SourceListProps) {
             <Switch aria-label={t('follow:shared.enableNamed', { name: context.row.original.source.label })}
               isSelected={context.row.original.source.enabled} isDisabled={rowHandlers.readOnly}
               onChange={(on) => handlers.current.toggle(context.row.original.source, on)} />
-            <Button variant="secondary" size="small" iconOnly leadingIcon={RiRefreshLine}
-              aria-label={t('follow:sourceList.checkNamed', { name: context.row.original.source.label })}
-              disabled={!context.row.original.source.enabled || rowHandlers.readOnly}
-              {...busyProps(rowHandlers.busy)}
-              onClick={() => handlers.current.check([context.row.original.source.id])} />
+            <DisabledReason reason={rowHandlers.occupied && !rowHandlers.busy ? t('shell:shared.taskRunning') : undefined}>
+              <Button variant="secondary" size="small" iconOnly leadingIcon={RiRefreshLine}
+                aria-label={t('follow:sourceList.checkNamed', { name: context.row.original.source.label })}
+                disabled={!context.row.original.source.enabled || rowHandlers.readOnly}
+                {...actionStateProps(rowHandlers.busy, rowHandlers.occupied)}
+                onClick={() => handlers.current.check([context.row.original.source.id])} />
+            </DisabledReason>
             <Button variant="secondary" size="small" iconOnly leadingIcon={DeleteIcon}
               aria-label={t('follow:shared.removeNamed', { name: context.row.original.source.label })} disabled={rowHandlers.readOnly}
               onClick={() => handlers.current.remove(context.row.original.source)} />
@@ -640,11 +660,15 @@ export function SourceList(props: SourceListProps) {
         </span>
         <div data-toolbar-search=""><IndexSearch fullWidth label={t('follow:sourceList.search')} value={query} onQuery={value => { setQuery(value); onPage(1) }} /></div>
         <div data-follow-toolbar-actions="" data-toolbar-actions="">
-        {failedSourceIds.length ? <Button variant="secondary" disabled={readOnly}
-          {...busyProps(rowHandlers.busy)} onClick={() => startChecking(failedSourceIds)}>{t('follow:sourceList.checkFailed')}</Button> : null}
-        <Button variant="primary" leadingIcon={RiRefreshLine} disabled={readOnly}
-          aria-label={t('follow:sourceList.checkAll')} iconOnly={compact}
-          {...busyProps(rowHandlers.busy)} onClick={() => startChecking([])}>{t('follow:sourceList.checkAll')}</Button>
+        {failedSourceIds.length ? <DisabledReason reason={rowHandlers.occupied && !rowHandlers.busy ? t('shell:shared.taskRunning') : undefined}>
+          <Button variant="secondary" disabled={readOnly}
+            {...actionStateProps(rowHandlers.busy, rowHandlers.occupied)} onClick={() => startChecking(failedSourceIds)}>{t('follow:sourceList.checkFailed')}</Button>
+        </DisabledReason> : null}
+        <DisabledReason reason={rowHandlers.occupied && !rowHandlers.busy ? t('shell:shared.taskRunning') : undefined}>
+          <Button variant="primary" leadingIcon={RiRefreshLine} disabled={readOnly}
+            aria-label={t('follow:sourceList.checkAll')} iconOnly={compact}
+            {...actionStateProps(rowHandlers.busy, rowHandlers.occupied)} onClick={() => startChecking([])}>{t('follow:sourceList.checkAll')}</Button>
+        </DisabledReason>
         <span data-follow-toolbar-controls="" className="contents">
           <span data-button-group role="radiogroup" aria-label={t('follow:sourceList.layout')} onKeyDown={radioGroupKeys}>
             <Button variant="ghost" iconOnly
@@ -711,8 +735,10 @@ export function SourceList(props: SourceListProps) {
         <SelectionDock label={t('follow:sourceList.bulkActions')} visible={chosen.length > 0} count={t('follow:sourceList.selectedCount', { count: chosen.length })}
           actions={[enableMany(true), enableMany(false), deleteMany].map((bulkAction) => ({
             action: bulkAction, items: chosen, host, disabled: readOnly || bulk.isPending }))}
-          leading={<Button variant="secondary" size="small" disabled={readOnly}
-            {...busyProps(rowHandlers.busy)} onClick={() => startChecking(chosen)}>{t('follow:sourceList.checkSelected')}</Button>}>
+          leading={<DisabledReason reason={rowHandlers.occupied && !rowHandlers.busy ? t('shell:shared.taskRunning') : undefined}>
+            <Button variant="secondary" size="small" disabled={readOnly}
+              {...actionStateProps(rowHandlers.busy, rowHandlers.occupied)} onClick={() => startChecking(chosen)}>{t('follow:sourceList.checkSelected')}</Button>
+          </DisabledReason>}>
           <Button variant="ghost" size="small" onClick={exitPageSelection}>{t('follow:shared.clearSelection')}</Button>
         </SelectionDock>
 

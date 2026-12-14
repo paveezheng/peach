@@ -36,4 +36,4 @@ export function useAction(initialError = '') {
   return { run, busy, error, setError, cancel };
 }
 
-export { busyProps } from './busy-props';
+export { actionStateProps, busyProps, occupiedProps } from './busy-props';

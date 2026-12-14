@@ -438,6 +438,8 @@ it('amane 桥：检查上游只填「上游最新版本」那一行，重建跟�
   await settle();
   expect(calls[FIRST_SCREEN.length + 1]).toMatchObject({ path: '/api/scraping/amane-bridge/rebuild', method: 'POST' });
   expect(bridge.textContent).toContain('正在重建运行环境');
+  expect(buttonNamed('重新安装', bridge)?.getAttribute('aria-disabled')).toBe('true');
+  expect(buttonNamed('重新安装', bridge)?.getAttribute('aria-busy')).toBeNull();
   await tick(2000);
   expect(bridge.textContent).toContain('amane 桥已按 79ecfa763cc7 重建');
   expect(toast).toHaveBeenCalledTimes(1);

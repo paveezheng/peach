@@ -30,6 +30,7 @@ import type { DockAction } from '../components/selection-dock';
 import { BoardTabs } from '../components/board-tabs';
 import { CountBadge } from '../components/status-label';
 import { SnapshotStat } from '../components/snapshot-stat';
+import { DisabledReason } from '../components/disabled-reason';
 import { EmptyState } from '../components/empty-state';
 import { cardClass } from '../components/card';
 import { LINK_OVERVIEW_LAYOUT, LINK_SUMMARY_WIDTH } from '../../cleanup-tool-skeletons';
@@ -43,7 +44,7 @@ import { spriteGlyph } from '../components/sprite-glyph';
 import { LEGACY_AVATAR_IMG } from '../components/legacy-avatar';
 import { LinkCheckIcon } from './link-check-icon';
 import { queryClient } from '../query';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps, busyProps } from '../settings/use-action';
 import {
   checkLine, fetchLinkCheck, fetchLinkPrune, fetchLinkStats, LINK_CHECK_KEY, LINK_KINDS,
   LINK_PRUNE_KEY, LINKS_KEY, pruneText, startLinkCheck, startLinkPrune,
@@ -161,8 +162,12 @@ export function LinkManager() {
   const checkId = state?.check_id ?? '';
   useEffect(() => { setPicked([]); setGonePicked([]); setGroup(null) }, [checkId]);
 
-  const running = check.running || check.start.isPending;
-  const removing = prune.running || prune.start.isPending;
+  const checkStarting = check.start.isPending;
+  const checkRunning = check.running;
+  const running = checkRunning || checkStarting;
+  const pruneStarting = prune.start.isPending;
+  const pruneRunning = prune.running;
+  const removing = pruneRunning || pruneStarting;
   const pruneJob = prune.running ? prune.job : undefined;
   const actionsReady = !!check.job && !!prune.job;
   const done = state?.status === 'complete';
@@ -245,9 +250,11 @@ export function LinkManager() {
                 picked={gonePicked} onPick={setGonePicked} confirmed
                 footer={done && <>
                   <p className="mr-auto min-w-0 text-caption-1-regular text-text-secondary">{PRUNE_HINT}</p>
-                  <Button variant="secondary" disabled={!actionsReady || running} {...busyProps(removing)} onClick={removeAll}>
-                    {t('cleanup:links.deleteDeadCount', { count: gone.length })}
-                  </Button>
+                  <DisabledReason reason={pruneRunning && !pruneStarting ? t('shell:shared.taskRunning') : undefined}>
+                    <Button variant="secondary" disabled={!actionsReady || running} {...actionStateProps(pruneStarting, pruneRunning)} onClick={removeAll}>
+                      {t('cleanup:links.deleteDeadCount', { count: gone.length })}
+                    </Button>
+                  </DisabledReason>
                 </>}
                 actions={(chosen) => [{ action: removeGone(t('cleanup:links.deleteSelected', { count: chosen.length })),
                   items: chosen, host, disabled: !actionsReady || !done || running || removing,
@@ -259,12 +266,16 @@ export function LinkManager() {
               <LinkTable title={t('cleanup:links.unreached')} items={unclear} hint={UNCLEAR_HINT} picked={picked} onPick={setPicked}
                 retry={done ? id => run([id]) : undefined} retrying={!actionsReady || running || removing}
                 footer={retryable.length > 0 && (
-                  <Button variant="primary" leadingIcon={RETRY} disabled={!actionsReady || removing} {...busyProps(running)}
-                    onClick={() => run(retryable.map((item) => item.id))}>{t('cleanup:links.retryAll', { count: retryable.length })}</Button>
+                  <DisabledReason reason={checkRunning && !checkStarting ? t('shell:shared.taskRunning') : undefined}>
+                    <Button variant="primary" leadingIcon={RETRY} disabled={!actionsReady || removing} {...actionStateProps(checkStarting, checkRunning)}
+                      onClick={() => run(retryable.map((item) => item.id))}>{t('cleanup:links.retryAll', { count: retryable.length })}</Button>
+                  </DisabledReason>
                 )}
                 controls={retryable.length > 0 && (
-                  <Button variant="secondary" leadingIcon={RETRY} disabled={!actionsReady || removing || !selectedRetryable.length}
-                    {...busyProps(running)} onClick={() => run(selectedRetryable)}>{pickedLabel}</Button>
+                  <DisabledReason reason={checkRunning && !checkStarting ? t('shell:shared.taskRunning') : undefined}>
+                    <Button variant="secondary" leadingIcon={RETRY} disabled={!actionsReady || removing || !selectedRetryable.length}
+                      {...actionStateProps(checkStarting, checkRunning)} onClick={() => run(selectedRetryable)}>{pickedLabel}</Button>
+                  </DisabledReason>
                 )} />
             ) : <EmptyState size="compact" icon={RiCheckboxCircleLine} title={t('cleanup:links.noRetry')}>{null}</EmptyState>)}
           </div>

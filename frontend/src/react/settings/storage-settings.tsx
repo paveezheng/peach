@@ -23,6 +23,7 @@ import { bodyFieldErrors, codedText, serverLabel, serverText } from '../../core/
 import type { StorageCategory, StorageRelocation, StorageState } from '../bundle';
 import { AnimatedNumber } from '../components/animated-number';
 import { cardClass } from '../components/card';
+import { DisabledReason } from '../components/disabled-reason';
 import { SETTINGS_ROW } from '../components/settings-row';
 import { cx } from '@/utils/cx';
 import { ActivityStatus } from '../components/activity-motion';
@@ -31,7 +32,7 @@ import { pickServerFolder, type FolderReply } from '../components/server-path-di
 import { Progress } from '../components/progress';
 import { CommandSteps, Disclosure, ErrorText, Fact, FactList, Footer, Help, Stack, Section, translateWithNodes } from './section';
 import { CATEGORY_SWATCH, REST_SWATCH, StorageOverview } from './storage-charts';
-import { busyProps, useAction } from './use-action';
+import { actionStateProps, busyProps, occupiedProps, useAction } from './use-action';
 import { StorageBudgetSettings } from './storage-budget-settings';
 import { pollUntil } from '../../polling';
 import { interfaceLanguage, joinList, t } from '../../i18n';
@@ -273,18 +274,22 @@ export function StorageSettings({ initial, receipt, active = true }: { initial: 
       </Stack>
       <Footer status={status ? <p role={accepted ? 'status' : undefined}>{status}</p> : null}>
         {usage ? <>
-          <Button variant="secondary" disabled={locked || !chosen.length}
-            {...busyProps(storage.job.state === 'cleaning' && chosen.length > 0)}
-            onClick={() => clean(chosen, t('settings:storageSpace.cleanSelectedTitle'))}>{t('settings:storageSpace.cleanSelected')}</Button>
+          <DisabledReason reason={running && chosen.length > 0 ? t('shell:shared.taskRunning') : undefined}>
+            <Button variant="secondary" disabled={Boolean(accepted) || !chosen.length}
+              {...occupiedProps(running)}
+              onClick={() => { if (!locked && chosen.length) clean(chosen, t('settings:storageSpace.cleanSelectedTitle')) }}>{t('settings:storageSpace.cleanSelected')}</Button>
+          </DisabledReason>
           <Button variant="secondary" disabled={locked || !available.length}
             onClick={() => clean(available, t('settings:storageSpace.cleanAllTitle'))}>{t('settings:storageSpace.cleanAll')}</Button>
         </> : null}
         {storage.relocation.available ? <Button variant="secondary" disabled={locked || !usage}
           onClick={relocate} {...busyProps(action.busy === 'relocate')}>{t('settings:diskUsage.changeLocation')}</Button> : null}
-        <Button disabled={Boolean(accepted) || storage.job.state === 'cleaning'} onClick={measure}
-          {...busyProps(action.busy === 'measure' || storage.job.state === 'measuring')}>
-          {usage ? t('settings:diskUsage.measureAgain') : t('settings:diskUsage.measure')}
-        </Button>
+        <DisabledReason reason={running && action.busy !== 'measure' ? t('shell:shared.taskRunning') : undefined}>
+          <Button disabled={Boolean(accepted)} onClick={() => { if (!locked) measure() }}
+            {...actionStateProps(action.busy === 'measure', running)}>
+            {usage ? t('settings:diskUsage.measureAgain') : t('settings:diskUsage.measure')}
+          </Button>
+        </DisabledReason>
       </Footer>
     </Section>
     {storage.budget ? <StorageBudgetSettings initial={storage.budget} after={setStorage} receipt={receipt} /> : null}

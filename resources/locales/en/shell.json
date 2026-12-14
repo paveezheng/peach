@@ -941,6 +941,7 @@
     "series": "Series",
     "sort": "Sort",
     "studios": "Studios",
+    "taskRunning": "The current task hasn't finished. Start again after it finishes.",
     "trash": "Trash",
     "undo": "Undo",
     "untitledLibrary": "Untitled library",

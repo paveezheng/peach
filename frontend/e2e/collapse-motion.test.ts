@@ -90,9 +90,8 @@ describe('折叠正文与箭头共用动画', () => {
       });
       try {
         await opened.page.locator('#toasts [data-processing-dock]').waitFor();
-        // 此任务由夹具保持运行，补全入口的忙态不会在本用例中结束。
-        const taskButtons = '[data-library-completion] [data-split-button] > button[aria-busy="true"]';
-        await settle(opened.page, 'body', { except: taskButtons });
+        // 后台任务占用时补全入口只标 aria-disabled、不再挂 aria-busy，页面可直接 settle。
+        await settle(opened.page, 'body');
         await motion(opened.page, opened.page.locator('#toasts [data-processing-dock] button[aria-controls]'));
         await opened.page.locator('#tutorialBtn').click();
         await opened.page.locator('label').filter({ has: opened.page.getByRole('radio', { name: '界面导览', exact: true }) }).click();

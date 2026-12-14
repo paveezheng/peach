@@ -11,11 +11,12 @@ import { SettingsRow } from '@/components/application/settings/settings-rows';
 import { Button } from '@/components/base/buttons/button';
 
 import { apiGet, apiSend } from '../../api';
+import { DisabledReason } from '../components/disabled-reason';
 import { TaskProgress } from '../components/task-progress';
 import { activityKind } from '../../activity-kinds';
 import { ledgerBackupsSkeleton } from '../../configuration-skeleton';
 import { ErrorText, Footer, Help, Rows, Section, SectionSkeleton, Stack, TaskCenterLink } from './section';
-import { busyProps, useAction } from './use-action';
+import { actionStateProps, useAction } from './use-action';
 import { codedText, jobText, serverLabel, stageText } from '../../core/server-text';
 import { pollUntil } from '../../polling';
 import { interfaceLanguage, t } from '../../i18n';
@@ -169,8 +170,10 @@ export function LedgerBackupSettings({ receipt }: { receipt(message: string): vo
           </div>
         : null}
       <Footer status={<p>{status}</p>}>
-        <Button disabled={running} onClick={backup}
-          {...busyProps(action.busy === 'backup' || backingUp)}>{t('settings:databaseBackups.backUpNow')}</Button>
+        <DisabledReason reason={running && action.busy !== 'backup' ? t('shell:shared.taskRunning') : undefined}>
+          <Button onClick={() => { if (!running) backup() }}
+            {...actionStateProps(action.busy === 'backup', running)}>{t('settings:databaseBackups.backUpNow')}</Button>
+        </DisabledReason>
       </Footer>
     </Section>
   );

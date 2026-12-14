@@ -652,6 +652,12 @@ describe('作品卡', () => {
     await click(document.querySelector('[data-confirm-modal] [data-modal-confirm]'));
     await vi.waitFor(() => expect(posts()).toHaveLength(1));
     expect(JSON.parse(String(posts()[0]![1]!.body))).toEqual({ stage: 'previews', asset_ids: [33], allow_metered: true });
+    // 请求落地进入后台运行后，卡面按钮只标 aria-disabled、不再挂 aria-busy。
+    await vi.waitFor(() => {
+      const button = buttonNamed('补全中', host);
+      expect(button?.getAttribute('aria-disabled')).toBe('true');
+      expect(button?.getAttribute('aria-busy')).toBeNull();
+    });
     queryClient.removeQueries({ queryKey: ['library-processing'] });
   });
 
