@@ -36,7 +36,7 @@ export function useFolderStickyOffset(active: boolean, target?: HTMLElement) {
       const filterHeight = filter?.getBoundingClientRect().height ?? 0;
       const offset = Math.round((Number.isFinite(top) ? top : 0) + filterHeight + 16);
       const treeTop = tree?.getBoundingClientRect().top ?? offset;
-      const viewport = visualViewport;
+      const viewport = window.visualViewport;
       const bottom = viewport ? viewport.offsetTop + viewport.height : innerHeight;
       const noticeTop = document.querySelector('[data-demo-notice]')?.getBoundingClientRect().top;
       const edge = Math.min(bottom - cachedBottomPadding, noticeTop ?? bottom);
@@ -64,8 +64,8 @@ export function useFolderStickyOffset(active: boolean, target?: HTMLElement) {
     if (host) mutation.observe(host, { childList: true, subtree: true });
     addEventListener('resize', onResize);
     addEventListener('scroll', schedule, { passive: true });
-    visualViewport?.addEventListener('resize', onResize);
-    visualViewport?.addEventListener('scroll', schedule);
+    window.visualViewport?.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('scroll', schedule);
     readBottomPadding();
     measure();
     return () => {
@@ -74,8 +74,8 @@ export function useFolderStickyOffset(active: boolean, target?: HTMLElement) {
       cancelAnimationFrame(frame);
       removeEventListener('resize', onResize);
       removeEventListener('scroll', schedule);
-      visualViewport?.removeEventListener('resize', onResize);
-      visualViewport?.removeEventListener('scroll', schedule);
+      window.visualViewport?.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('scroll', schedule);
       clearTreeVars(lastTree);
       lastTree = null;
     };
