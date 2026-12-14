@@ -503,6 +503,9 @@ describe('作品卡', () => {
     expect(selecting.card.querySelector('[data-media-later]')).toBeNull();
     expect(selecting.card.querySelector('[data-media-seek]')).toBeNull();
     expect(selecting.card.querySelector('[data-media-check]')).not.toBeNull();
+    // 常态懒卸载悬停控件，移入卡片后同步挂载。
+    expect(plain.card.querySelector('[data-media-later]')).toBeNull();
+    await act(async () => { plain.card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) });
     expect(plain.card.querySelector('[data-media-later]')).not.toBeNull();
     await click(selecting.host.querySelector('[data-media-title]'));
     expect(selecting.actions.toggleSelection).toHaveBeenCalledWith(10, false);
@@ -523,7 +526,9 @@ describe('作品卡', () => {
   });
 
   it('悬停控件各用只代表自己的那枚字形：快退、快进是转向箭头，打开详情是信息图标', async () => {
-    const { host } = await render(item(13));
+    const { card, host } = await render(item(13));
+    expect(host.querySelector('[data-media-seek]')).toBeNull();
+    await act(async () => { card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) });
     const glyphs = [...host.querySelectorAll('[data-media-seek] button')]
       .map((button) => [button.getAttribute('aria-label'), button.querySelector('use')?.getAttribute('href')]);
     expect(glyphs).toEqual([
@@ -683,7 +688,8 @@ describe('作品卡', () => {
   });
 
   it('稍后看只写这一条，不打开详情；写成后按钮按下', async () => {
-    const { host, actions, onOpen } = await render(item(16));
+    const { card, host, actions, onOpen } = await render(item(16));
+    await act(async () => { card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) });
     await click(host.querySelector('[data-later]'));
     expect(actions.watchLater).toHaveBeenCalledWith(expect.objectContaining({ id: 16 }), expect.any(Function));
     expect(onOpen).not.toHaveBeenCalled();

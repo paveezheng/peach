@@ -54,7 +54,7 @@ interface View {
 
 let host: StageHost | null = null;
 let view: View | null = null;
-let pageReturn: StageReturnPosition | null = null;
+let pageReturn: (StageReturnPosition & { cardId?: string | undefined }) | null = null;
 const listeners = new Set<() => void>();
 let generation = 0;
 let controller: AbortController | null = null;
@@ -259,10 +259,11 @@ function swappable(kind: StageRequest['kind']): HTMLDialogElement | null {
 }
 
 async function open(request: StageRequest, returnPosition?: StageReturnPosition | null): Promise<void> {
-  pageReturn ??= returnPosition ?? null;
-  if (!pageReturn && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
-    pageReturn = { left:window.scrollX, top:window.scrollY, anchor:document.activeElement };
-  }
+  const captured = returnPosition ?? (document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+    ? { left: window.scrollX, top: window.scrollY, anchor: document.activeElement } : null);
+  pageReturn ??= captured
+    ? { ...captured, cardId: captured.anchor.closest<HTMLElement>('[data-media-card][data-id]')?.dataset.id }
+    : null;
   const current = swappable(request.kind);
   if (current) { await swap(request, current); return }
   if (view) dispose({ miniplayer: false });
@@ -408,14 +409,21 @@ function dispose({ miniplayer = true }: { miniplayer?: boolean } = {}): void {
   document.body.removeAttribute('data-detail-open');
   const returning = pageReturn;
   pageReturn = null;
-  const restorePosition = () => {
-    if (!view && returning?.anchor.isConnected && returning.anchor.getClientRects().length) {
-      window.scrollTo({ left:returning.left, top:returning.top, behavior:'instant' });
+  const restorePosition = (restoreFocus = false) => {
+    if (view || !returning) return;
+    const connected = returning.anchor.isConnected && returning.anchor.getClientRects().length > 0;
+    if (connected || returning.cardId) {
+      window.scrollTo({ left: returning.left, top: returning.top, behavior: 'instant' });
+    }
+    if (restoreFocus && !connected && returning.cardId) {
+      const card = document.querySelector<HTMLElement>(`[data-media-card][data-id="${CSS.escape(returning.cardId)}"]`);
+      const focusTarget = card?.querySelector<HTMLElement>('[data-media-open]') ?? card;
+      focusTarget?.focus({ preventScroll: true });
     }
   };
-  restorePosition();
-  // 背景列表接管布局后的滚动锚定也回到打开详情时的位置。
-  requestAnimationFrame(restorePosition);
+  restorePosition(false);
+  // 背景虚拟网格按恢复的滚动位置挂回目标行后，再将键盘焦点归还到对应卡片。
+  requestAnimationFrame(() => restorePosition(true));
 }
 
 function update(patch: StagePatch): void {

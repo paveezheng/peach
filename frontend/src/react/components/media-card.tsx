@@ -18,7 +18,7 @@
  *
  * 点击的分流：多选与修饰键优先，然后是打开、实体链接、未归属、
  * 标签，其余落到整张卡上就是打开。 */
-import { memo, useCallback, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react';
+import { createContext, memo, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { hasSelectionModifier } from '../../selection';
 import { cardRatio as layoutRatio } from '@peach/appearance';
 import {
@@ -111,6 +111,16 @@ export function cardRatio(_item: MediaItem, variant: MediaCardVariant, layout: M
   return variant === 'short' ? PORTRAIT_RATIO : layoutRatio(layout);
 }
 
+export interface MediaGridDelegation {
+  /** 容器级统一接管悬停预览，单卡不再各自创建 AbortController 与监听器。 */
+  delegatedHover?: boolean;
+  /** 容器级统一接管右键/长按/键盘菜单，单卡不再各自挂载菜单 hooks。 */
+  onContextMenu(event: MouseEvent<HTMLElement>, item: MediaItem, selected: boolean, onOpen: (item: MediaItem, anchor: HTMLElement) => void, onLaterChange?: (on: boolean) => void): void;
+  onKeyDown(event: KeyboardEvent<HTMLElement>, item: MediaItem, selected: boolean, onOpen: (item: MediaItem, anchor: HTMLElement) => void, onLaterChange?: (on: boolean) => void): void;
+}
+
+export const MediaGridDelegationContext = createContext<MediaGridDelegation | null>(null);
+
 export interface MediaCardProps {
   item: MediaItem;
   variant: MediaCardVariant;
@@ -126,6 +136,8 @@ export interface MediaCardProps {
   /** 这张卡代表整组分卷或版本（「合并分卷与版本」开着）。关着时一卷一张卡，卡面只写这一个文件的
    *  名字、时长与大小，不标整组卷数；打开时照旧按条目上的分组进分卷或版本队列。默认开。 */
   grouped?: boolean;
+  /** 卡片在当前网格中的序号，用于前 8 张首屏急载与前 4 张高优先级 LCP 提示。 */
+  cardIndex?: number;
 }
 
 /** 署名：头像和名字落到同一个身份上（`cardIdentity`）。共演只写第一位再给总人数。 */
@@ -200,26 +212,57 @@ function seekPreview(card: HTMLElement | null, delta: number) {
   video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
 }
 
-function VideoCard({ item, variant, layout, selected: controlledSelected, selectMode, seekSeconds, helpers, actions, onOpen, grouped = true }: MediaCardProps) {
+/** 悬停/聚焦态懒挂载延迟卸载时长（ms），覆盖 150ms CSS 淡出动画，确保退场逐帧一致。 */
+const HOVER_CHROME_LEAVE_MS = 160;
+
+function VideoCardBody({ item, variant, layout, selected: controlledSelected, selectMode, seekSeconds, helpers, actions, onOpen, grouped = true, cardIndex, localContext, delegated }: MediaCardProps & {
+  localContext?: ReturnType<typeof useMediaContextMenu>;
+  delegated: MediaGridDelegation | null;
+}) {
   const selected = useCardSelected(item.id, controlledSelected, 'catalog');
-  const context = useMediaContextMenu();
   useCardEntityNames(item);
   const card = useRef<HTMLElement | null>(null);
   const [written, setWritten] = useState<{ id: number; on: boolean } | null>(null);
-  const contextProps = { item, actions, selected, onOpen, onLaterChange: (on: boolean) => setWritten({ id: item.id, on }) };
+  const onLaterChange = useCallback((on: boolean) => setWritten({ id: item.id, on }), [item.id]);
   const later = written?.id === item.id ? written.on : !!item.watch_later;
   const hasTint = useLibraryHasTint(item.library_id);
   const library = hasTint && item.library_id ? item.library_id : undefined;
   const flaggedBy = [Number(item.liked) > 0 ? t('shell:mediaCard.flagLiked') : '', Number(item.o_count) > 0 ? t('shell:mediaCard.hasOCount') : ''].filter(Boolean);
+
+  /* 悬停控件（倒计时圈、稍后看、快退/快进）平时 opacity:0 不可见：仅在指针移入或键盘聚焦时同步挂载，
+   * 移出/失焦后保留 160ms 完成 CSS 淡出过渡再卸载，常态每张卡节省 20+ DOM 节点与子组件 hooks。 */
+  const [chromeActive, setChromeActive] = useState(false);
+  const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activateChrome = useCallback(() => {
+    if (leaveTimer.current != null) { clearTimeout(leaveTimer.current); leaveTimer.current = null; }
+    setChromeActive(true);
+  }, []);
+  const deactivateChrome = useCallback(() => {
+    if (leaveTimer.current != null) clearTimeout(leaveTimer.current);
+    leaveTimer.current = setTimeout(() => {
+      leaveTimer.current = null;
+      const el = card.current;
+      if (el && (el.matches(':hover') || el.contains(document.activeElement) || el.hasAttribute('data-longhover'))) return;
+      setChromeActive(false);
+    }, HOVER_CHROME_LEAVE_MS);
+  }, []);
+  useEffect(() => () => { if (leaveTimer.current != null) clearTimeout(leaveTimer.current) }, []);
+  const onBlur = useCallback((event: FocusEvent<HTMLElement>) => {
+    const next = event.relatedTarget as Node | null;
+    if (next && card.current?.contains(next)) return;
+    deactivateChrome();
+  }, [deactivateChrome]);
+
   const latest = useRef(item);
   latest.current = item;
-  /* 资源身份或缩略图能力变化时重绑；wireHover 先清理旧事件，避免虚拟卡片复用旧资源。 */
+  const delegatedHover = !!delegated?.delegatedHover;
+  /* 容器已统一委托悬停时跳过逐卡绑定；独立渲染时保持原 wireHover 行为。 */
   const attach = useCallback((el: HTMLElement | null) => {
     const current = latest.current;
-    if (card.current && card.current !== el) releaseHover(card.current);
+    if (!delegatedHover && card.current && card.current !== el) releaseHover(card.current);
     card.current = el;
-    if (el && (!current.medium || current.medium === 'video')) wireHover(el, current);
-  }, [item.id, item.location, item.cost, item.has_thumb, item.medium]);
+    if (!delegatedHover && el && (!current.medium || current.medium === 'video')) wireHover(el, current);
+  }, [delegatedHover, item.id, item.location, item.cost, item.has_thumb, item.medium]);
 
   /* 按画幅筛的列表里，接口只算同画幅的卷与版本，组可能只剩一卷或一个版本：那张卡就是这一个
      文件自己，不叠纸边、不标卷数或版本数。 */
@@ -229,12 +272,13 @@ function VideoCard({ item, variant, layout, selected: controlledSelected, select
   const jav = layout.active && !!item.is_jav;
   const ratio = cardRatio(item, variant, layout);
   const size = jav ? layout.size : 'small';
+  const eager = cardIndex != null && cardIndex < 8;
   /* 竖屏格（竖屏带与筛竖屏的网格）只展示竖屏比例的视频，卡面只用视频自己的帧图；番号作品也
      不走官方封面，「JAV 默认封面」设置在这里不起作用：那张封面是整部作品的宣传图，多是横图，
      和这一卷竖屏视频不是同一个画面。没有图时写缺的是什么、为什么缺（`./artwork-gap.tsx`）。 */
   const frameOnly = ratio === PORTRAIT_RATIO && !!item.is_jav;
-  const drawn = frameOnly ? frameArtwork(item, false) : cardArtwork(item, size, false, layout.javImage);
-  const identity = frameOnly || size === 'small' ? drawn.html : cardArtwork(item, 'small', false, layout.javImage).html;
+  const drawn = frameOnly ? frameArtwork(item, eager) : cardArtwork(item, size, eager, layout.javImage);
+  const identity = frameOnly || size === 'small' ? drawn.html : cardArtwork(item, 'small', eager, layout.javImage).html;
   /* 取失败记在当时那段片段上：换了图（补到封面、改了「JAV 默认封面」）就不再算失败。重试给地址
      添一个序号，身份跟着变，`ArtSlot` 才会换一个新元素重新取。 */
   const [failure, setFailure] = useState<{ html: string; gap: ArtworkGap | null } | null>(null);
@@ -296,8 +340,8 @@ function VideoCard({ item, variant, layout, selected: controlledSelected, select
         : <ArtSlot artwork={artwork} identity={`${identity}#${attempt}`} relayout={(root) => relayoutCovers(root, size)}
           onFailed={onFailed} />}
       <div data-media-badge="" dangerouslySetInnerHTML={{ __html: helpers.badgeHtml(item.location || '', item.cost || '') }} />
-      <span data-media-check=""><Icon name="check" /></span>
-      <span data-media-trash-mark=""><Icon name="trash" /><b>{t('shell:shared.trash')}</b></span>
+      {selectMode || selected ? <span data-media-check=""><Icon name="check" /></span> : null}
+      {trash ? <span data-media-trash-mark=""><Icon name="trash" /><b>{t('shell:shared.trash')}</b></span> : null}
       {parts && !editions ? <span data-media-group="">{t('shell:mediaCard.partCount', { count: Number(parts.count) })}</span> : null}
       {editions
         ? <span data-media-group="" title={editionNames(editions)}>{t('shell:mediaCard.editionCount', { count: Number(editions.count) })}</span>
@@ -317,7 +361,7 @@ function VideoCard({ item, variant, layout, selected: controlledSelected, select
             </div>
           )
           : null}
-      <PreviewCounter />
+      {chromeActive && !trash && !selectMode ? <PreviewCounter /> : null}
       {later || flaggedBy.length
         ? (
           <div data-media-status="">
@@ -328,8 +372,8 @@ function VideoCard({ item, variant, layout, selected: controlledSelected, select
           </div>
         )
         : null}
-      {!selectMode ? <LaterButton item={item} actions={actions} on={later} onChange={on => setWritten({ id: item.id, on })} /> : null}
-      {!selectMode ? <div data-media-seek="">
+      {chromeActive && !trash && !selectMode ? <LaterButton item={item} actions={actions} on={later} onChange={onLaterChange} /> : null}
+      {chromeActive && !trash && !selectMode ? <div data-media-seek="">
         <button type="button" onClick={(event) => { event.stopPropagation(); seekPreview(card.current, -seekSeconds) }}
           title={t('shell:mediaCard.seekBack', { count: seekSeconds })} aria-label={t('shell:mediaCard.seekBack', { count: seekSeconds })}><Icon name="rotate-ccw" /></button>
         <button type="button" onClick={(event) => { event.stopPropagation(); seekPreview(card.current, seekSeconds) }}
@@ -339,6 +383,15 @@ function VideoCard({ item, variant, layout, selected: controlledSelected, select
     </div>
   );
 
+  const handleContextMenu = (event: MouseEvent<HTMLElement>) => {
+    if (delegated) delegated.onContextMenu(event, item, selected, onOpen, onLaterChange);
+    else localContext?.onContextMenu(event, { item, actions, selected, onOpen, onLaterChange });
+  };
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (delegated) delegated.onKeyDown(event, item, selected, onOpen, onLaterChange);
+    else localContext?.onKeyDown(event, { item, actions, selected, onOpen, onLaterChange });
+  };
+
   return (
     <article ref={attach} data-media-card="" data-id={item.id} data-variant={variant}
       data-guide-video={item.location !== 'online' && !String(item.name || '').toLowerCase().endsWith('.iso') ? '' : undefined}
@@ -346,9 +399,11 @@ function VideoCard({ item, variant, layout, selected: controlledSelected, select
       data-jav-item={item.is_jav ? '' : undefined}
       data-part-seed={parts ? parts.seed_id : undefined} data-stacked={stacked ? '' : undefined}
       data-pending-delete={trash ? '' : undefined} data-jav-card={trash ? '' : undefined} data-selected={selected ? '' : undefined}
-      {...(selectMode ? undefined : context.touchProps)} onClick={click} onMouseDown={suppressShiftTextSelection}
-      onContextMenu={event => context.onContextMenu(event, contextProps)} onKeyDown={event => context.onKeyDown(event, contextProps)}>
-      {context.menu}
+      {...(!selectMode && localContext ? localContext.touchProps : undefined)}
+      onPointerEnter={activateChrome} onMouseEnter={activateChrome} onPointerLeave={deactivateChrome} onMouseLeave={deactivateChrome} onFocus={activateChrome} onBlur={onBlur}
+      onClick={click} onMouseDown={suppressShiftTextSelection}
+      onContextMenu={handleContextMenu} onKeyDown={handleKeyDown}>
+      {localContext?.menu}
       <button type="button" data-media-open="" data-open="" aria-pressed={selectMode ? selected : undefined}
         aria-label={t(selectMode ? 'shell:mediaCard.selectNamed' : editions ? 'shell:mediaCard.openEditionsNamed' : parts ? 'shell:mediaCard.openPartsNamed' : 'shell:mediaCard.openDetailsNamed', { name: shownName })} />
       {stacked ? <div data-media-stack="">{pic}</div> : pic}
@@ -378,12 +433,18 @@ function VideoCard({ item, variant, layout, selected: controlledSelected, select
   );
 }
 
+function StandaloneVideoCard(props: MediaCardProps) {
+  const localContext = useMediaContextMenu();
+  return <VideoCardBody {...props} delegated={null} localContext={localContext} />;
+}
+
 /** 回收站里不是视频的那些：图片、音频、压缩包和网址快捷方式。封面格放类型字形或缩略图，
  *  卡底同视频卡一颗「还原」，点了就写 ledger，做完给一颗撤销键。 */
-function ResourceCard({ item, selected: controlledSelected, selectMode, helpers, actions, onOpen }: MediaCardProps) {
+function ResourceCardBody({ item, selected: controlledSelected, selectMode, helpers, actions, onOpen, localContext, delegated }: MediaCardProps & {
+  localContext?: ReturnType<typeof useMediaContextMenu>;
+  delegated: MediaGridDelegation | null;
+}) {
   const selected = useCardSelected(item.id, controlledSelected, 'catalog');
-  const context = useMediaContextMenu();
-  const contextProps = { item, actions, selected, onOpen };
   const trash = item.disposal === 'trash';
   const card = useRef<HTMLElement | null>(null);
   const image = item.medium === 'image' && item.location !== 'online';
@@ -400,22 +461,30 @@ function ResourceCard({ item, selected: controlledSelected, selectMode, helpers,
     }
     onOpen(item, card.current);
   };
+  const handleContextMenu = (event: MouseEvent<HTMLElement>) => {
+    if (delegated) delegated.onContextMenu(event, item, selected, onOpen);
+    else localContext?.onContextMenu(event, { item, actions, selected, onOpen });
+  };
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (delegated) delegated.onKeyDown(event, item, selected, onOpen);
+    else localContext?.onKeyDown(event, { item, actions, selected, onOpen });
+  };
   return (
     <article ref={card} data-media-card="" data-id={item.id} data-variant="resource" data-medium={item.medium || 'other'}
       data-pending-delete={trash ? '' : undefined} data-jav-card={trash ? '' : undefined} data-selected={selected ? '' : undefined}
-      {...(selectMode ? undefined : context.touchProps)} onClick={click} onMouseDown={suppressShiftTextSelection}
-      onContextMenu={event => context.onContextMenu(event, contextProps)} onKeyDown={event => context.onKeyDown(event, contextProps)}>
-      {context.menu}
+      {...(!selectMode && localContext ? localContext.touchProps : undefined)} onClick={click} onMouseDown={suppressShiftTextSelection}
+      onContextMenu={handleContextMenu} onKeyDown={handleKeyDown}>
+      {localContext?.menu}
       <div data-media-pic="" style={{ '--card-ratio': String(16 / 9) } as CSSProperties}>
         <span data-media-glyph=""><Icon name={glyph} /><b>{label}</b></span>
         {image
           ? <span data-media-art="thumb" dangerouslySetInnerHTML={{
-            __html: `<img class="poster" src="/photo-thumb?id=${item.id}" width="640" height="360" alt="" loading="lazy" data-drop="self">`,
+            __html: `<img class="poster" src="/photo-thumb?id=${item.id}" width="640" height="360" alt="" loading="lazy" decoding="async" data-drop="self">`,
           }} />
           : null}
         <div data-media-badge="" dangerouslySetInnerHTML={{ __html: helpers.badgeHtml(item.location || '', item.cost || '') }} />
-        <span data-media-check=""><Icon name="check" /></span>
-        <span data-media-trash-mark=""><Icon name="trash" /><b>{t('shell:shared.trash')}</b></span>
+        {selectMode || selected ? <span data-media-check=""><Icon name="check" /></span> : null}
+        {trash ? <span data-media-trash-mark=""><Icon name="trash" /><b>{t('shell:shared.trash')}</b></span> : null}
       </div>
       <div data-media-meta="">
         <span data-media-avatar="" data-media-kind-glyph="" aria-hidden="true"><Icon name={glyph} /></span>
@@ -437,9 +506,17 @@ function ResourceCard({ item, selected: controlledSelected, selectMode, helpers,
   );
 }
 
+function StandaloneResourceCard(props: MediaCardProps) {
+  const localContext = useMediaContextMenu();
+  return <ResourceCardBody {...props} delegated={null} localContext={localContext} />;
+}
+
 function MediaCardView(props: MediaCardProps) {
-  if (props.variant === 'resource') return <ResourceCard {...props} />;
-  return <VideoCard {...props} />;
+  const delegated = useContext(MediaGridDelegationContext);
+  if (props.variant === 'resource') {
+    return delegated ? <ResourceCardBody {...props} delegated={delegated} /> : <StandaloneResourceCard {...props} />;
+  }
+  return delegated ? <VideoCardBody {...props} delegated={delegated} /> : <StandaloneVideoCard {...props} />;
 }
 
 /** 一屏几十上百张，选择与版式之外的重画不该连带每一张：比较的都是引用，壳递进来的

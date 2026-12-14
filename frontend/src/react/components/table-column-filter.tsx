@@ -53,9 +53,14 @@ export function ColumnFilterPopover({ id, label, triggerLabel, triggerButton, co
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
   const inToolbar = toolbar || !!view;
   const drag = useContext(ToolbarFieldDrag);
-  const changeOpen = (next: boolean) => { setOpen(next); view?.onOpenChange(next) };
+  const changeOpen = (next: boolean) => {
+    if (next) setMounted(true);
+    setOpen(next);
+    view?.onOpenChange(next);
+  };
   const Trigger = inToolbar ? 'button' : triggerButton ? Button : LinkButton;
   const appearance = inToolbar ? {} : {
     variant: active ? 'primary' as const : 'secondary' as const,
@@ -80,11 +85,11 @@ export function ColumnFilterPopover({ id, label, triggerLabel, triggerButton, co
       onClick={event => { if (event.altKey) return; event.stopPropagation(); changeOpen(true) }}>
       <span className="truncate" data-copy-key={copyKey}>{label}</span>
     </Trigger>
-    <Popover triggerRef={trigger} isOpen={open} onOpenChange={changeOpen} placement="bottom start" offset={inToolbar ? FILTER_TOOLBAR_POPOVER_OFFSET : 4}
+    {mounted || open ? <Popover triggerRef={trigger} isOpen={open} onOpenChange={changeOpen} placement="bottom start" offset={inToolbar ? FILTER_TOOLBAR_POPOVER_OFFSET : 4}
       shouldCloseOnInteractOutside={shouldCloseOnInteractOutside}
       className={cx(MENU_POPOVER_SURFACE, 'peach-react w-80 overflow-hidden p-0')}>
       {children(() => changeOpen(false))}
-    </Popover>
+    </Popover> : null}
   </>;
 }
 

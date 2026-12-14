@@ -28,6 +28,7 @@ import { spriteGlyph } from '../components/sprite-glyph';
 import { useViewGlide } from '../components/use-view-glide';
 import { radioGroupKeys, radioKey } from '../components/radio-keys';
 import { useMasonryGrid } from '../components/use-masonry-grid';
+import { useVirtualGrid } from '../components/use-virtual-grid';
 import { SELECTION_STORE_SET, setLogicalCardOrder } from '../../application/selection-store';
 import { Segments, Shuffle, SortKeys } from '../entity-filter/entity-filter-page';
 import type { SegmentOption } from '../entity-filter/entity-filter';
@@ -579,7 +580,19 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
   const write = useFollowWrite(props);
   const masonry = images && props.photoLayout === 'masonry';
   const wall = images ? { 'data-size': props.photoSize, 'data-layout': props.photoLayout, 'data-images-only': String(props.imagesOnly) } : {};
-  const { ref: wallRef, columns: masonryColumns, gap: masonryGap } = useMasonryGrid(masonry);
+  const { ref: masonryRef, columns: masonryColumns, gap: masonryGap } = useMasonryGrid(masonry);
+  const virtual = useVirtualGrid({
+    count: facets.visible.length,
+    estimatedRowHeight: images ? 260 : 300,
+    estimatedGap: images ? 14 : 24,
+    overscanRows: 2,
+    minVirtualizeCount: 40,
+    disabled: masonry,
+  });
+  const setWallRef = useCallback((node: HTMLDivElement | null) => {
+    masonryRef.current = node;
+    virtual.ref.current = node;
+  }, [masonryRef, virtual.ref]);
   const useStoreSelection = props.selected === SELECTION_STORE_SET;
   useEffect(() => {
     const ids = facets.visible.map(group => cardId(group, view));
@@ -609,7 +622,10 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
         </div>
       ));
     } else {
-      body = facets.visible.map(renderCard);
+      const visibleGroups = virtual.startIndex === 0 && virtual.endIndex === facets.visible.length
+        ? facets.visible
+        : facets.visible.slice(virtual.startIndex, virtual.endIndex);
+      body = visibleGroups.map(renderCard);
     }
   } else {
     body = <Empty data={data} filtered={!!(view.status || facets.author || facets.provider || view.work || view.tags.length || view.durMin || view.durMax || view.q)}
@@ -617,7 +633,8 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
         media: data.groups.length ? (data.groups.some(group => groupMediaKinds(group).has('video')) ? 'videos' : 'images') : view.media })} />;
   }
   return (
-    <div ref={wallRef} data-follow-list="" data-follow-wall={images ? '' : undefined} {...wall} {...rectangle}>
+    <div ref={setWallRef} data-follow-list="" data-follow-wall={images ? '' : undefined}
+      style={masonry ? undefined : virtual.style} {...wall} {...rectangle}>
       {body}
     </div>
   );

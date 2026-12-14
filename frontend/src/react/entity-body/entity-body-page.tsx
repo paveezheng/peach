@@ -20,6 +20,7 @@ import type {
 } from './entity-body';
 import { t } from '../../i18n';
 import { useRectangleSelection } from '../components/rectangle-selection';
+import { useVirtualGrid } from '../components/use-virtual-grid';
 import { useSelectionSet } from '../../application/selection-store';
 
 export function EntityBodyPage(props: EntityBodyProps) {
@@ -148,6 +149,21 @@ function PhotoSection({ photos, props }: { photos: EntityPhotos; props: EntityBo
     return { set, from };
   });
   const localStart = start;
+  const visibleLocalPhotos = useMemo(
+    () => photos.items.map((item, i) => ({ item, wallIndex: localStart + i })).filter(entry => !lost.has(entry.wallIndex)),
+    [photos.items, localStart, lost],
+  );
+  const localVirtual = useVirtualGrid({
+    count: visibleLocalPhotos.length,
+    estimatedRowHeight: size === 'big' ? 320 : 210,
+    estimatedGap: 10,
+    overscanRows: 2,
+    minVirtualizeCount: 48,
+    disabled: layout === 'masonry',
+  });
+  const localSlice = localVirtual.startIndex === 0 && localVirtual.endIndex === visibleLocalPhotos.length
+    ? visibleLocalPhotos
+    : visibleLocalPhotos.slice(localVirtual.startIndex, localVirtual.endIndex);
   return (
     <>
       {groups.map(({ set, from }) => (
@@ -158,8 +174,8 @@ function PhotoSection({ photos, props }: { photos: EntityPhotos; props: EntityBo
         </Fragment>
       ))}
       {groups.length && photos.total ? <GroupHead label={t('catalog:entityPhotos.localImages')} meta={t('catalog:entityPhotos.imageCount', { count: photos.total })} /> : null}
-      <div {...wallAttrs} data-local-wall="" {...rectangle}>
-        {photos.items.map((item, i) => (lost.has(localStart + i) ? null : cell(item, localStart + i)))}
+      <div ref={localVirtual.ref} {...wallAttrs} style={localVirtual.style} data-local-wall="" {...rectangle}>
+        {localSlice.map(({ item, wallIndex }) => cell(item, wallIndex))}
       </div>
       {photos.hasMore ? (
         <LoadMore key={photos.items.length} entity load={actions.loadMorePhotos}

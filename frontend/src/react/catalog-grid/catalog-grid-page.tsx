@@ -22,7 +22,10 @@ import { PLAYBACK_PROGRESS_EVENT, type PlaybackProgress } from '../../player/tel
 import { LOAD_MORE_MARGIN, RetryNote } from '../components/grid-reveal';
 import { SkeletonContent } from '../components/skeleton-content';
 import { CatalogColumnFilterChips } from '../components/column-filter-chips';
-import { cardRatio, MediaCard, type MediaCardVariant } from '../components/media-card';
+import { cardRatio, MediaCard, MediaGridDelegationContext, type MediaCardVariant, type MediaGridDelegation } from '../components/media-card';
+import { ArtErrorDelegationContext, createArtErrorRegistry, type ArtErrorRegistry } from '../components/art-slot';
+import { useMediaContextMenu } from '../components/media-actions';
+import { useVirtualGrid, type VirtualGridBox, type VirtualGridMetrics } from '../components/use-virtual-grid';
 import { MIX_FLIP_FACES, MixCard } from '../components/mix-card';
 import {
   SHORTS_BATCH, arrangeTiles, catalogCardProps, catalogListScope, catalogParams, catalogQuery, catalogSummary, collapseGroups, entityQuery, latestCatalogPages, mixHasPicture,
@@ -81,6 +84,76 @@ function MediaGrid({ children, selectMode }: { children: ReactNode; selectMode?:
   }, []);
   return <div ref={grid} data-media-grid="" data-catalog-view-mode="cards" data-single-column={single ? '' : undefined}
     data-select-mode={selectMode ? '' : undefined}>{children}</div>;
+}
+
+interface SectionHitResolver {
+  node(): HTMLElement | null;
+  hitKeys(box: VirtualGridBox): string[];
+}
+
+/** 虚拟化卡片网格段：保留真实 CSS Grid 与间距，仅挂载视口及上下预渲染行。 */
+function VirtualizedMediaGrid({
+  tiles,
+  startOffset,
+  renderTile,
+  sharedMetrics,
+  onMetrics,
+  registerResolver,
+  onVisibleRange,
+}: {
+  tiles: readonly Tile[];
+  startOffset: number;
+  renderTile(tile: Tile, globalIndex: number): ReactNode;
+  sharedMetrics: VirtualGridMetrics | null;
+  onMetrics(metrics: VirtualGridMetrics): void;
+  registerResolver(key: number, resolver: SectionHitResolver | null): void;
+  onVisibleRange?(start: number, end: number): void;
+}) {
+  const virtual = useVirtualGrid({
+    count: tiles.length,
+    estimatedRowHeight: 290,
+    estimatedGap: 24,
+    overscanRows: 2,
+    minVirtualizeCount: 36,
+    sharedMetrics,
+    onMetrics,
+    onVisibleRangeChange: onVisibleRange
+      ? (start, end) => onVisibleRange(startOffset + start, startOffset + end)
+      : undefined,
+  });
+  const tilesRef = useRef(tiles);
+  tilesRef.current = tiles;
+  const hitRef = useRef(virtual.hitIndicesInBox);
+  hitRef.current = virtual.hitIndicesInBox;
+
+  useEffect(() => {
+    registerResolver(startOffset, {
+      node: () => virtual.ref.current,
+      hitKeys: box => {
+        const indices = hitRef.current(box);
+        const list = tilesRef.current;
+        const keys: string[] = [];
+        for (const i of indices) {
+          const tile = list[i];
+          if (tile && tile.kind === 'card') keys.push(String(tile.item.id));
+        }
+        return keys;
+      },
+    });
+    return () => registerResolver(startOffset, null);
+  }, [registerResolver, startOffset, virtual.ref]);
+
+  const visibleTiles = virtual.startIndex === 0 && virtual.endIndex === tiles.length
+    ? tiles
+    : tiles.slice(virtual.startIndex, virtual.endIndex);
+
+  return (
+    <div ref={virtual.ref} data-media-grid="" data-catalog-view-mode="cards"
+      data-single-column={virtual.singleColumn ? '' : undefined}
+      style={virtual.style}>
+      {visibleTiles.map((tile, i) => renderTile(tile, startOffset + virtual.startIndex + i))}
+    </div>
+  );
 }
 
 /** 壳手上已有的一批（详情页的接着看）：不取数，只画卡。`next` 那一排的卡直接排进壳的横排。 */
@@ -239,18 +312,69 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
   }, [result.fetchNextPage]);
 
   const useStoreSelection = props.selected === SELECTION_STORE_SET;
-  const card = (tile: Tile) => tile.kind === 'mix'
+  const card = useCallback((tile: Tile, globalIndex: number) => tile.kind === 'mix'
     ? <HomeMix key={`mix:${tile.seed.id}`} seed={tile.seed} layout={layout} helpers={helpers} actions={actions} />
     : (
       <MediaCard key={tile.item.id} item={tile.item} grouped={props.groupCollapse !== false}
         variant={trash && tile.item.medium && tile.item.medium !== 'video' ? 'resource' : 'grid'} layout={layout}
         selected={useStoreSelection ? undefined : props.selected.has(tile.item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
-        helpers={helpers} actions={actions} onOpen={trash ? openResource : open} />
-    );
+        helpers={helpers} actions={actions} onOpen={trash ? openResource : open} cardIndex={globalIndex} />
+    ), [actions, helpers, layout, open, openResource, props.groupCollapse, props.selectMode, props.selected, props.seekSeconds, trash, useStoreSelection]);
+
+  /* 网格级右键菜单与图片 error 捕获委托：整面网格只挂一份菜单 hook 与一条捕获监听。 */
+  const gridMenu = useMediaContextMenu();
+  const gridDelegation = useMemo<MediaGridDelegation>(() => ({
+    onContextMenu: (event, item, selected, onOpen, onLaterChange) =>
+      gridMenu.onContextMenu(event, { item, actions, selected, onOpen, onLaterChange }),
+    onKeyDown: (event, item, selected, onOpen, onLaterChange) =>
+      gridMenu.onKeyDown(event, { item, actions, selected, onOpen, onLaterChange }),
+  }), [actions, gridMenu.onContextMenu, gridMenu.onKeyDown]);
+
+  const sectionsHostRef = useRef<HTMLDivElement | null>(null);
+  const [artRegistry, setArtRegistry] = useState<ArtErrorRegistry | null>(null);
+  const attachSectionsHost = useCallback((node: HTMLDivElement | null) => {
+    sectionsHostRef.current = node;
+  }, []);
+  useEffect(() => {
+    const node = sectionsHostRef.current;
+    if (!node) { setArtRegistry(null); return }
+    const created = createArtErrorRegistry(node);
+    setArtRegistry(created.registry);
+    return () => { created.dispose(); setArtRegistry(null) };
+  }, [result.isPending, !!result.data, tiles.length > 0, props.wall]);
+
+  const [sharedMetrics, setSharedMetrics] = useState<VirtualGridMetrics | null>(null);
+  const sectionResolvers = useRef(new Map<number, SectionHitResolver>());
+  const registerResolver = useCallback((key: number, resolver: SectionHitResolver | null) => {
+    if (resolver) sectionResolvers.current.set(key, resolver);
+    else sectionResolvers.current.delete(key);
+  }, []);
+
+  const virtualHits = useCallback((box: { left: number; right: number; top: number; bottom: number; host: DOMRect }): string[] | null => {
+    if (!sharedMetrics || sharedMetrics.rowHeight <= 0) return null;
+    const keys: string[] = [];
+    for (const resolver of sectionResolvers.current.values()) {
+      const el = resolver.node();
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      const dx = rect.left - box.host.left;
+      const dy = rect.top - box.host.top;
+      const localBox = {
+        left: box.left - dx,
+        right: box.right - dx,
+        top: box.top - dy,
+        bottom: box.bottom - dy,
+      };
+      if (localBox.right <= 0 || localBox.bottom <= 0) continue;
+      keys.push(...resolver.hitKeys(localBox));
+    }
+    return keys;
+  }, [sharedMetrics]);
 
   const rectangle = useRectangleSelection(!result.isPlaceholderData && actions.selectCardRectangle
     ? (keys, add) => actions.selectCardRectangle?.(keys.map(Number), add) : undefined,
     { selecting: props.selectMode, cacheGeometry: true,
+      virtualHits: sharedMetrics && sharedMetrics.rowHeight > 0 ? virtualHits : undefined,
       items: ':scope > [data-media-grid] > [data-media-card][data-id]', start: '[data-media-grid]' });
   const content = () => {
     if (wallAvailable && props.wall) return <VideoWall
@@ -275,14 +399,27 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     }
     return (
       <>
-        <div data-media-sections="" data-select-mode={props.selectMode ? '' : undefined} {...rectangle}>
-          {sections.map((section) => (
-            <Fragment key={section.start}>
-              <MediaGrid>{section.tiles.map(card)}</MediaGrid>
-              {section.strip ? <ShortsStrip cut={section.strip} props={props} onOpen={openShort} /> : null}
-            </Fragment>
-          ))}
-        </div>
+        {gridMenu.menu}
+        <MediaGridDelegationContext.Provider value={gridDelegation}>
+          <ArtErrorDelegationContext.Provider value={artRegistry}>
+            <div ref={attachSectionsHost} data-media-sections="" data-select-mode={props.selectMode ? '' : undefined}
+              {...(props.selectMode ? undefined : gridMenu.touchProps)} {...rectangle}>
+              {sections.map((section) => (
+                <Fragment key={section.start}>
+                  <VirtualizedMediaGrid
+                    tiles={section.tiles}
+                    startOffset={section.start}
+                    renderTile={card}
+                    sharedMetrics={sharedMetrics}
+                    onMetrics={setSharedMetrics}
+                    registerResolver={registerResolver}
+                  />
+                  {section.strip ? <ShortsStrip cut={section.strip} props={props} onOpen={openShort} /> : null}
+                </Fragment>
+              ))}
+            </div>
+          </ArtErrorDelegationContext.Provider>
+        </MediaGridDelegationContext.Provider>
         {result.hasNextPage
           ? <LoadMore key={result.data.pages.length} entity={entity} load={loadNext}
             enabled={() => !result.isPlaceholderData && props.canLoadMore?.() !== false} />
