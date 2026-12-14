@@ -440,7 +440,7 @@ class PosixShapeTests(_ScanCase):
                 raise InterruptedError('simulated service exit')
         options = dict(declared_roots={'local': ('R:\\media',)},
                        mounts={'local': (self.media,)}, windows=False)
-        with self.assertRaises(InterruptedError):
+        with patch.object(scan, 'CHECKPOINT_INTERVAL_SECONDS', 0), self.assertRaises(InterruptedError):
             self._scan('R:\\media', save_checkpoint=save, **options)
         first_seen = saved['scan_first_seen']
         self.assertTrue(first_seen.endswith('Z'))

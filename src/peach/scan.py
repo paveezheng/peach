@@ -128,8 +128,12 @@ class ScanPathConflict(ScanTargetError):
                          {'ids': [str(value) for value in self.asset_ids], 'path': self.paths[0]})
 
 
-def _registered_paths(connection, location, root):
-    """既有路径按 Windows 语义分组，歧义记录单列供复核。"""
+#: 批量提交阈值与断点定时间隔：万级单影片子目录不再每目录提交两次 SQLite 与整份断点 JSON。
+CHECKPOINT_INTERVAL_SECONDS = 5.0
+
+
+def _registered_paths_with_ids(connection, location, root):
+    """既有路径按 Windows 语义分组，同时保留 `(casefold_path -> asset_id)` 省去逐文件 SELECT。"""
     declared = PureWindowsPath(root)
     groups = {}
     for asset_id, path in connection.execute(
@@ -139,8 +143,16 @@ def _registered_paths(connection, location, root):
             continue
         key = str(target).casefold()
         groups.setdefault(key, []).append((asset_id, path))
-    return ({key: entries[0][1] for key, entries in groups.items() if len(entries) == 1},
-            {key: ScanPathConflict(entries) for key, entries in groups.items() if len(entries) > 1})
+    registered = {key: entries[0][1] for key, entries in groups.items() if len(entries) == 1}
+    registered_ids = {key: entries[0][0] for key, entries in groups.items() if len(entries) == 1}
+    conflicts = {key: ScanPathConflict(entries) for key, entries in groups.items() if len(entries) > 1}
+    return registered, conflicts, registered_ids
+
+
+def _registered_paths(connection, location, root):
+    """既有路径按 Windows 语义分组，歧义记录单列供复核。"""
+    registered, conflicts, _ids = _registered_paths_with_ids(connection, location, root)
+    return registered, conflicts
 
 
 def _open_ledger(db_path):
@@ -163,7 +175,7 @@ def _cannot_open(error: sqlite3.OperationalError) -> bool:
     return "unable to open database file" in str(error)
 
 
-def _upsert_records(connection, batch, registered, conflicts, *, registered_added=None):
+def _upsert_records(connection, batch, registered, conflicts, *, registered_added=None, registered_ids=None):
     rows = []
     inserted = {}
     for location, path, *values in batch:
@@ -179,14 +191,18 @@ def _upsert_records(connection, batch, registered, conflicts, *, registered_adde
                 registered_added.append(key)
         stored = registered.setdefault(key, path)
         rows.append((location, stored, *values))
-    connection.executemany(_UPSERT, rows)
+    if rows:
+        connection.executemany(_UPSERT, rows)
     ids = []
     for location, paths in inserted.items():
         for offset in range(0, len(paths), 900):
             portion = paths[offset:offset+900]
-            ids.extend(row[0] for row in connection.execute(
-                'SELECT id FROM asset WHERE location=? AND path IN ('
-                + ','.join('?'*len(portion))+')', (location, *portion)))
+            for asset_id, stored_path in connection.execute(
+                'SELECT id, path FROM asset WHERE location=? AND path IN ('
+                + ','.join('?'*len(portion))+')', (location, *portion)):
+                ids.append(asset_id)
+                if registered_ids is not None:
+                    registered_ids[str(PureWindowsPath(stored_path)).casefold()] = asset_id
     return ids
 
 
@@ -597,52 +613,122 @@ def _relative_directory(directory, top):
             if isinstance(top, SmbResource) else Path(directory).relative_to(top).parts)
 
 
-def _walk_smb(top, pending, onerror, timings):
-    """SMB 版 `_walk`：整趟遍历共用一条连接。
+SMB_WALK_WORKERS = 4
 
-    逐目录新建连接时，TCP 握手、会话认证与挂载共享的开销远大于列目录本身。
-    连接断开或请求超时就换一条新连接重试一次；单个路径不存在或无权访问不影响连接，照常跳过。
-    """
+
+def _walk_smb(top, pending, onerror, timings):
+    """SMB 版 `_walk`：使用连接池与 4 路有界并发预取子目录，兼顾确定性顺序与单目录重试。"""
+    from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
+    from .smb_media import SmbResource, _DEFAULT_SMB_TRANSPORT
     from .smb_transport import PATH_ERRNOS
+
     stack = pending if pending is not None else [str(top)]
-    transport = top._transport()
-    try:
+    queued = set(stack)
+    use_parallel = type(top)._transport is _DEFAULT_SMB_TRANSPORT
+
+    def _list_one(directory: str, shared_transport=None):
+        resource = top.joinpath(*_relative_directory(directory, top))
+        if shared_transport is not None:
+            try:
+                return resource, timings.call('directory_read', resource.scandir, shared_transport), shared_transport
+            except OSError as error:
+                if error.errno in PATH_ERRNOS:
+                    raise
+                shared_transport.close()
+                fresh = top._transport()
+                return resource, timings.call('directory_read', resource.scandir, fresh), fresh
+        transport, pooled = top._acquire_transport()
+        healthy = False
+        try:
+            try:
+                entries = timings.call('directory_read', resource.scandir, transport)
+                healthy = True
+                return resource, entries, None
+            except OSError as error:
+                if error.errno in PATH_ERRNOS:
+                    healthy = True
+                    raise
+                SmbResource._release_transport(transport, pooled, healthy=False)
+                transport, pooled = top._acquire_transport()
+                entries = timings.call('directory_read', resource.scandir, transport)
+                healthy = True
+                return resource, entries, None
+        finally:
+            SmbResource._release_transport(transport, pooled, healthy=healthy)
+
+    if not use_parallel:
+        transport = top._transport()
+        try:
+            while stack:
+                checkpoint('scan')
+                directory = stack.pop()
+                queued.discard(directory)
+                if system_path(directory):
+                    continue
+                try:
+                    resource, entries, transport = _list_one(directory, shared_transport=transport)
+                except OSError as error:
+                    if directory == str(top):
+                        raise ScanRootUnreadable(directory, error) from error
+                    onerror(error)
+                    continue
+                files, children = [], []
+                for entry in entries:
+                    if entry.is_symlink:
+                        continue
+                    path = str(resource / entry.name)
+                    if entry.is_dir:
+                        if not system_directory(entry.name):
+                            children.append(path)
+                    else:
+                        stat = SimpleNamespace(st_size=entry.size, st_mtime=entry.mtime, st_mtime_ns=entry.mtime_ns)
+                        files.append(SimpleNamespace(name=entry.name, path=path, stat=lambda value=stat: value))
+                for path in sorted(children, reverse=True):
+                    if path not in queued:
+                        stack.append(path)
+                        queued.add(path)
+                yield directory, sorted(files, key=lambda entry: entry.name)
+        finally:
+            transport.close()
+        return
+
+    with ThreadPoolExecutor(max_workers=SMB_WALK_WORKERS, thread_name_prefix="peach-smb-scan") as pool:
         while stack:
             checkpoint('scan')
-            directory = stack.pop()
-            if system_path(directory):
+            wave: list[str] = []
+            while stack and len(wave) < SMB_WALK_WORKERS:
+                directory = stack.pop()
+                queued.discard(directory)
+                if not system_path(directory):
+                    wave.append(directory)
+            if not wave:
                 continue
-            resource = top.joinpath(*_relative_directory(directory, top))
-            try:
+            futures = [(directory, pool.submit(_list_one, directory)) for directory in wave]
+            for directory, future in futures:
                 try:
-                    entries = timings.call('directory_read', resource.scandir, transport)
+                    resource, entries, _ = future.result()
                 except OSError as error:
-                    if error.errno in PATH_ERRNOS:
-                        raise
-                    transport.close()
-                    transport = top._transport()
-                    entries = timings.call('directory_read', resource.scandir, transport)
-            except OSError as error:
-                if directory == str(top):
-                    raise ScanRootUnreadable(directory, error) from error
-                onerror(error)
-                continue
-            files, children = [], []
-            for entry in entries:
-                if entry.is_symlink:
+                    if directory == str(top):
+                        raise ScanRootUnreadable(directory, error) from error
+                    onerror(error)
                     continue
-                path = str(resource / entry.name)
-                if entry.is_dir:
-                    if not system_directory(entry.name):
-                        children.append(path)
-                else:
-                    stat = SimpleNamespace(st_size=entry.size, st_mtime=entry.mtime, st_mtime_ns=entry.mtime_ns)
-                    files.append(SimpleNamespace(name=entry.name, path=path, stat=lambda value=stat: value))
-            stack.extend(path for path in sorted(children, reverse=True) if path not in stack)
-            yield directory, sorted(files, key=lambda entry: entry.name)
-    finally:
-        transport.close()
+                files, children = [], []
+                for entry in entries:
+                    if entry.is_symlink:
+                        continue
+                    path = str(resource / entry.name)
+                    if entry.is_dir:
+                        if not system_directory(entry.name):
+                            children.append(path)
+                    else:
+                        stat = SimpleNamespace(st_size=entry.size, st_mtime=entry.mtime, st_mtime_ns=entry.mtime_ns)
+                        files.append(SimpleNamespace(name=entry.name, path=path, stat=lambda value=stat: value))
+                for path in sorted(children, reverse=True):
+                    if path not in queued:
+                        stack.append(path)
+                        queued.add(path)
+                yield directory, sorted(files, key=lambda entry: entry.name)
 
 
 class _ScanProgress:
@@ -761,7 +847,7 @@ def _scan_file_stat(connection, identities, registered, observations, location, 
         native = Path(directory) / entry.name
         if direct and not stat.st_ino:
             stat = native.stat()
-        if identities.relocate(connection, location, ledger_path, native, stat):
+        if identities.relocate(connection, location, ledger_path, native, stat, registered=registered):
             registered[ledger_path.casefold()] = ledger_path
         observations.append((location, ledger_path, native, stat))
     if (ledger_path.casefold() not in registered and medium_of(entry.name) == "video"
@@ -770,44 +856,63 @@ def _scan_file_stat(connection, identities, registered, observations, location, 
     return stat
 
 
-def _commit_scan_records(connection, batch, registered, conflicts, identities, observations, registered_added):
+def _commit_scan_records(connection, batch, registered, conflicts, identities, observations, registered_added,
+                         *, registered_ids=None, pending_subtitles=None, location=None, now=None):
     from .library_new_assets import enqueue
-    inserted = _upsert_records(connection, batch, registered, conflicts, registered_added=registered_added)
+    inserted = _upsert_records(
+        connection, batch, registered, conflicts,
+        registered_added=registered_added, registered_ids=registered_ids,
+    )
     if identities is not None:
-        for location, path, native, stat in observations:
-            identities.observe(connection, location, registered.get(path.casefold(), path), native, stat)
+        for loc, path, native, stat in observations:
+            key = path.casefold()
+            stored = registered.get(key, path)
+            asset_id = registered_ids.get(key) if registered_ids is not None else None
+            identities.observe(connection, loc, stored, native, stat, asset_id=asset_id)
+    sub_tracks = 0
+    sub_orphans = 0
+    if pending_subtitles:
+        for ledger_dir, here in pending_subtitles:
+            dir_tracks, dir_orphans = _record_directory_subtitles(
+                connection, location, ledger_dir, here, conflicts, now)
+            sub_tracks += dir_tracks
+            sub_orphans += dir_orphans
     enqueue(connection, inserted)
-    connection.commit()
+    if connection.in_transaction or batch or pending_subtitles:
+        connection.commit()
     if identities is not None:
         identities.save()
     batch.clear()
     observations.clear()
-    return inserted
+    if pending_subtitles is not None:
+        pending_subtitles.clear()
+    return inserted, sub_tracks, sub_orphans
 
 
-def _commit_reopening(connection, db_path, batch, registered, conflicts, identities, observations, relocator):
-    """提交当前批次，返回（之后要用的连接, 新建的行 id）。
-
-    开写事务时打不开事务侧文件就重开连接，按原样重试这一批。只在这一批是本事务第一批写入时
-    重试：之前已有未提交的写入（大小写改名、身份接回）随回滚一起丢掉，重放这一批也补不回来，
-    那种情况照原样报出。
-    """
+def _commit_reopening(connection, db_path, batch, registered, conflicts, identities, observations, relocator,
+                      *, registered_ids=None, pending_subtitles=None, location=None, now=None):
+    """提交当前批次，返回（之后要用的连接, 新建的行 id, 新增字幕条数, 孤立字幕条数）。"""
     for delay in (*REOPEN_DELAYS, None):
         pending = connection.in_transaction
         registered_added = []
         local = bool(batch and batch[0][0] == 'local')
         try:
-            inserted = _commit_scan_records(connection, batch, registered, conflicts,
-                                            identities, observations, registered_added)
+            inserted, sub_tracks, sub_orphans = _commit_scan_records(
+                connection, batch, registered, conflicts,
+                identities, observations, registered_added,
+                registered_ids=registered_ids, pending_subtitles=pending_subtitles,
+                location=location, now=now,
+            )
         except sqlite3.OperationalError as error:
             if delay is None or pending or not _cannot_open(error):
-                # 重开过的连接调用方拿不到，在这里关掉；原连接关两次无妨。
                 connection.close()
                 raise
             LOGGER.warning("Scan write could not open the ledger journal (%s); reopening and retrying "
                            "%d rows in %.1fs", error, len(batch), delay)
             for key in registered_added:
                 del registered[key]
+                if registered_ids is not None:
+                    registered_ids.pop(key, None)
             connection.close()
             time.sleep(delay)
             connection = _open_ledger(db_path)
@@ -816,7 +921,7 @@ def _commit_reopening(connection, db_path, batch, registered, conflicts, identit
             if local and inserted:
                 from .loudness_background import LoudnessQueue
                 LoudnessQueue(db_path).enqueue_assets(connection, inserted)
-            return connection, inserted
+            return connection, inserted, sub_tracks, sub_orphans
 
 
 def _scan_location(
@@ -871,12 +976,15 @@ def _scan_location(
     # 写事务只在每批 upsert 到 commit 之间打开，遍历与 stat 都在两次 commit 之间，不持锁。
     connection = _open_ledger(db_path)
     try:
-        registered, conflicts = timings.call('ledger_index', _registered_paths, connection, location, root)
+        registered, conflicts, registered_ids = timings.call(
+            'ledger_index', _registered_paths_with_ids, connection, location, root)
         from .file_identity import FileIdentityIndex
         identities = FileIdentityIndex(db_path) if location == 'local' and not remote else None
         relocator = record_rehome.CodeRelocator(connection, location, root, walk_root,
                                                 moved=previous.get('relocated_ids', ()))
         observations = []
+        pending_subtitles: list[tuple[PureWindowsPath, dict]] = []
+        last_flush = time.monotonic()
         for conflict in conflicts.values():
             onerror(conflict)
             report(str(conflict))
@@ -924,29 +1032,45 @@ def _scan_location(
                 total += stat.st_size
                 timings.call('progress_update', progress, files, total)
                 if len(batch) >= BATCH_SIZE:
-                    connection, inserted_ids = timings.call(
+                    connection, inserted_ids, dir_tracks, dir_orphans = timings.call(
                         'ledger_write', _commit_reopening, connection, db_path, batch, registered, conflicts,
-                        identities, observations, relocator)
+                        identities, observations, relocator,
+                        registered_ids=registered_ids, pending_subtitles=pending_subtitles,
+                        location=location, now=now)
                     discovered.update(inserted_ids)
+                    tracks += dir_tracks
+                    orphans += dir_orphans
                     save_directory(directory, name, here)
+                    last_flush = time.monotonic()
                     report(interface_text.text("server:labels.scan.progress", {
                         "seconds": f"{time.time() - started:5.0f}", "files": f"{files:,}",
                         "size": f"{total / 1024 ** 4:.2f}"}, interface_text.local_language()))
-            writing = time.monotonic()
-            connection, inserted_ids = _commit_reopening(connection, db_path, batch, registered, conflicts,
-                                                         identities, observations, relocator)
-            directory_tracks, directory_orphans = _record_directory_subtitles(
-                connection, location, ledger_root.joinpath(*relative), here, conflicts, now)
-            connection.commit()
-            timings.record('ledger_write', writing)
+            if any(subtitles.subtitle_format(file_name) for file_name in here):
+                pending_subtitles.append((ledger_root.joinpath(*relative), here))
+            now_mono = time.monotonic()
+            if len(batch) >= BATCH_SIZE or (now_mono - last_flush >= CHECKPOINT_INTERVAL_SECONDS):
+                writing = time.monotonic()
+                connection, inserted_ids, dir_tracks, dir_orphans = _commit_reopening(
+                    connection, db_path, batch, registered, conflicts,
+                    identities, observations, relocator,
+                    registered_ids=registered_ids, pending_subtitles=pending_subtitles,
+                    location=location, now=now)
+                timings.record('ledger_write', writing)
+                discovered.update(inserted_ids)
+                tracks += dir_tracks
+                orphans += dir_orphans
+                save_directory()
+                last_flush = time.monotonic()
+        if batch or pending_subtitles or observations or connection.in_transaction:
+            connection, inserted_ids, dir_tracks, dir_orphans = timings.call(
+                'ledger_write', _commit_reopening, connection, db_path, batch, registered, conflicts,
+                identities, observations, relocator,
+                registered_ids=registered_ids, pending_subtitles=pending_subtitles,
+                location=location, now=now)
             discovered.update(inserted_ids)
-            tracks += directory_tracks
-            orphans += directory_orphans
+            tracks += dir_tracks
+            orphans += dir_orphans
             save_directory()
-        connection, inserted_ids = timings.call(
-            'ledger_write', _commit_reopening, connection, db_path, batch, registered, conflicts,
-            identities, observations, relocator)
-        discovered.update(inserted_ids)
         from .media_folders import path_predicate
         scope, parameters = path_predicate(location, root)
         new_ids = tuple(sorted(discovered))

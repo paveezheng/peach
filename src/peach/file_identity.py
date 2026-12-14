@@ -1,13 +1,15 @@
-"""本机文件身份缓存：改名或同卷移动后保留影片 ID，不按文件名与大小合并。"""
+"""本机文件身份缓存：改名或同卷移动后保留影片 ID，不按文件名与大小合并。
+
+使用独立本地 WAL SQLite 表按脏行增量写入，彻底消除万级目录扫描时整份 JSON 反复读写产生的 O(D²) 写放大；
+首次打开时自动兼容迁移旧版 `local-file-identities.json`。
+"""
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 
-from filelock import FileLock
-
-from .fsutil import atomic_write_text
 from .update_tasks import state_for
 from .user_messages import UserValueError
-
 
 
 def fingerprint(stat):
@@ -32,16 +34,36 @@ def missing(path):
     return False
 
 
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS file_identity ("
+    "asset_id TEXT PRIMARY KEY, "
+    "location TEXT NOT NULL, "
+    "path TEXT NOT NULL, "
+    "native TEXT NOT NULL, "
+    "identity_json TEXT NOT NULL)"
+)
+
+
 class FileIdentityIndex:
     def __init__(self, db):
-        self.path = state_for(Path(db)).parent / 'local-file-identities.json'
+        state_dir = state_for(Path(db)).parent
+        self.path = state_dir / 'local-file-identities.json'
+        self.db_path = state_dir / 'local-file-identities.sqlite'
         self.rows = self._read()
         self.dirty = {}
         self.identities = {}
         for key, row in self.rows.items():
             self.identities.setdefault(tuple(row['identity']), {})[key] = row
 
-    def _read(self):
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(_SCHEMA)
+        return conn
+
+    def _read_legacy_json(self) -> dict:
         try:
             result = json.loads(self.path.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -50,9 +72,36 @@ class FileIdentityIndex:
             raise UserValueError('errors.fileIdentity.invalidCache')
         return result
 
-    def relocate(self, connection, location, path, native, stat, *, previous=None):
+    def _read(self):
+        rows: dict = {}
+        if self.db_path.is_file():
+            try:
+                with closing(self._connect()) as conn:
+                    for asset_id, location, path, native, identity_json in conn.execute(
+                        "SELECT asset_id, location, path, native, identity_json FROM file_identity"
+                    ):
+                        identity = json.loads(identity_json)
+                        rows[asset_id] = dict(
+                            id=int(asset_id) if asset_id.isdigit() else asset_id,
+                            location=location,
+                            path=path,
+                            native=native,
+                            identity=identity,
+                        )
+                return rows
+            except (sqlite3.Error, ValueError):
+                rows = {}
+        legacy = self._read_legacy_json()
+        if legacy:
+            return legacy
+        return rows
+
+    def relocate(self, connection, location, path, native, stat, *, previous=None, registered=None):
         """只接回唯一、旧路径已消失的系统文件身份或本机移动事件。"""
-        if connection.execute('SELECT 1 FROM asset WHERE location=? AND path=?', (location, path)).fetchone():
+        if registered is not None:
+            if path.casefold() in registered:
+                return False
+        elif connection.execute('SELECT 1 FROM asset WHERE location=? AND path=?', (location, path)).fetchone():
             return False
         identity = fingerprint(stat)
         matches = list(self.identities.get(tuple(identity), {}).values()) if identity is not None else []
@@ -71,14 +120,16 @@ class FileIdentityIndex:
             (location, path, Path(native).name, row['id'], row['location'], row['path'])).rowcount
         return bool(changed)
 
-    def observe(self, connection, location, path, native, stat):
+    def observe(self, connection, location, path, native, stat, *, asset_id=None):
         identity = fingerprint(stat)
         if identity is None:
             return
-        row = connection.execute('SELECT id FROM asset WHERE location=? AND path=?', (location, path)).fetchone()
-        if row:
-            value = dict(id=row[0], location=location, path=path, native=str(native), identity=identity)
-            key = str(row[0])
+        if asset_id is None:
+            row = connection.execute('SELECT id FROM asset WHERE location=? AND path=?', (location, path)).fetchone()
+            asset_id = row[0] if row else None
+        if asset_id is not None:
+            value = dict(id=asset_id, location=location, path=path, native=str(native), identity=identity)
+            key = str(asset_id)
             if value != self.rows.get(key):
                 old = self.rows.get(key)
                 if old:
@@ -89,9 +140,14 @@ class FileIdentityIndex:
     def save(self):
         if not self.dirty:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(str(self.path) + '.lock'):
-            rows = self._read()
-            rows.update(self.dirty)
-            atomic_write_text(self.path, json.dumps(rows, ensure_ascii=False))
+        payload = [
+            (key, row['location'], row['path'], row['native'], json.dumps(row['identity']))
+            for key, row in self.dirty.items()
+        ]
+        with closing(self._connect()) as conn, conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO file_identity(asset_id, location, path, native, identity_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                payload,
+            )
         self.dirty.clear()
