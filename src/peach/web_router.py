@@ -10,7 +10,10 @@
 """
 from __future__ import annotations
 
+import math
+import os
 from contextlib import nullcontext
+from pathlib import Path
 
 from . import media_libraries, settings_file
 from .follow_discovery import MAX_SUGGESTIONS, MAX_TERM_LENGTH
@@ -23,7 +26,16 @@ from .web_activity import (
     w_quality_goal,
     w_watch_later,
 )
-from .web_batch import q_ads, q_duplicates, w_ads_dispose_all, w_ads_restore_all, w_batch, w_empty_trash
+from .web_batch import (
+    DUPLICATE_TABLES,
+    JUNK_SCORE_TABLES,
+    q_ads,
+    q_duplicates,
+    w_ads_dispose_all,
+    w_ads_restore_all,
+    w_batch,
+    w_empty_trash,
+)
 from .web_entity_batch import q_entity_batch_plan, w_entity_batch
 from .web_performer_delete import q_performer_delete_candidates, q_performer_delete_plan, w_performer_delete
 from .web_tags import q_tag_management, w_tag_management, w_tag_preview
@@ -31,7 +43,9 @@ from .taste_history import history_source_count
 from .taste_browsing import q_taste_signals
 from .web_catalog import (
     CATALOG_ANY_FIELDS,
+    CATALOG_TOTAL_TABLES,
     FACETS_TABLES,
+    GROUP_TABLES,
     catalog_filter,
     catalog_root_predicate,
     column_page,
@@ -48,6 +62,7 @@ from .web_item_edit import w_item_edit
 from .web_catalog_membership import q_catalog_assignment_videos, w_catalog_membership, w_catalog_membership_preview
 from .web_entity import (
     FEED_SHAPE_TABLES,
+    INDEX_TABLES,
     SUGGEST_GROUP_LIMIT,
     SUGGEST_KIND_LIMIT,
     entity_shape_feed,
@@ -350,20 +365,39 @@ def _get_review(contract, args):
     return payload
 
 
+#: D6：收窄实体页形状的非订阅表依赖，避免起播计数、关注写入、搜索历史与活动事件反复击穿缓存。
+ENTITY_SHAPE_REST_TABLES = (
+    "asset_catalog",
+    "asset_entity",
+    "entity",
+    "entity_alias",
+    "entity_classification",
+    "performer_profile",
+    "entity_external_ref",
+)
 ENTITY_SHAPE_FEED_TABLES = FEED_SHAPE_TABLES + ("asset_catalog", "profile", "genre_decision")
+ENTITY_SHAPE_ALL_TABLES = tuple(dict.fromkeys(ENTITY_SHAPE_REST_TABLES + ENTITY_SHAPE_FEED_TABLES))
 
 
 def _get_entity_shapes(contract, args):
     # 每一页开头都要这一份（骨架照它留位），全部来自账本，账本不变就一直用同一份。后台采集每几秒
-    # 写一次订阅表，只让新作那一小份跟着重算；其余部分按订阅表以外的表失效。
+    # 写一次订阅表，只让新作那一小份跟着重算；合并结果按 `(id(rest), id(feed))` 缓存，免去每次
+    # 请求重复拷贝上千个实体字典。
     rest = contract.cached_until_changed(
         "entity-shapes", lambda: entity_shape_rest(contract),
-        tables=contract.ledger_tables_except(FEED_SHAPE_TABLES))
+        tables=ENTITY_SHAPE_REST_TABLES)
     feed = contract.cached_until_changed(
         "entity-shapes-feed", lambda: entity_shape_feed(contract),
         path_version(contract.cover_root),
         tables=ENTITY_SHAPE_FEED_TABLES)
-    return entity_shapes(rest, feed)
+    with contract.cache_lock:
+        contract.revision_cache_keys.add("entity-shapes-combined")
+    return contract.cached(
+        "entity-shapes-combined",
+        lambda: entity_shapes(rest, feed),
+        ttl=math.inf,
+        version=(id(rest), id(feed)),
+    )
 
 
 #: 安装教程每一项只读这几个字段。载荷形状由 `test_post_setup_tutorial_only_carries_progress_counts`
@@ -622,6 +656,147 @@ READ_ONLY_POST_ROUTES = frozenset({
 #: 用户主动打开的入口直接使用已保存会话。启用后备的后台来源先匿名取页。
 ACCOUNT_ROUTES = frozenset({"/api/resources/search", "/api/jav/detail", "/api/jav/reviews", "/api/jav/resources", "/api/wants/magnets",
                             "/api/feeds/lookup", "/api/feeds/suggest", "/api/jav/catalog"})
+
+
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _landed_sum(contract: WebContract, tables: tuple[str, ...]) -> int:
+    with contract.cache_lock:
+        landed = contract.cache_landed
+        return sum(landed.get(table, 0) for table in tables)
+
+
+def route_wire_version(
+    contract: WebContract,
+    path: str,
+    args: dict[str, str],
+    *,
+    read_only: bool = False,
+) -> tuple | None:
+    """为高频确定性只读路由计算版本键，供 HTTP 线级缓存与 ETag/304 在计算载荷前直接短路。
+
+    返回 None 表示该路由（或当前参数组合，如无固定 seed 的随机排序）不适合计算前短路，
+    仍可走响应体哈希 ETag 与压缩缓存。
+    """
+    if path == "/api/entity/shapes":
+        rev_rest = contract.ledger_revision(ENTITY_SHAPE_REST_TABLES)
+        rev_feed = contract.ledger_revision(ENTITY_SHAPE_FEED_TABLES)
+        if rev_rest is None or rev_feed is None:
+            return None
+        return (
+            path,
+            rev_rest,
+            rev_feed,
+            _landed_sum(contract, ENTITY_SHAPE_ALL_TABLES),
+            path_version(contract.cover_root),
+        )
+    if path == "/api/review":
+        if str(args.get("counts") or "") in {"1", "true"}:
+            return None
+        rev = contract.ledger_revision(REVIEW_TABLES)
+        if rev is None:
+            return None
+        return (
+            path,
+            rev,
+            _landed_sum(contract, REVIEW_TABLES),
+            candidate_root_version(contract.candidate_root),
+            path_version(contract.cover_root),
+            contract.avatar_entity_version(),
+            read_only,
+        )
+    clean_args = tuple(sorted((k, v) for k, v in args.items() if k != "t"))
+    if path == "/api/facets":
+        rev = contract.ledger_revision(FACETS_TABLES)
+        if rev is None:
+            return None
+        library = (
+            repr(media_libraries.predicate(settings_file.active(), args["library"]))
+            if args.get("library")
+            else repr(catalog_root_predicate(contract))
+        )
+        return (
+            path,
+            clean_args,
+            rev,
+            _landed_sum(contract, FACETS_TABLES),
+            library,
+            tuple(contract.database.media_roots),
+        )
+    if path == "/api/index":
+        rev = contract.ledger_revision(INDEX_TABLES)
+        if rev is None:
+            return None
+        return (
+            path,
+            clean_args,
+            rev,
+            _landed_sum(contract, INDEX_TABLES),
+            path_version(contract.cover_root),
+            contract.avatar_entity_version(),
+            path_version(contract.logo_root),
+            tuple(contract.database.media_roots),
+        )
+    if path == "/api/items":
+        sort = str(args.get("sort") or "")
+        if sort == "rand" and not args.get("seed"):
+            return None
+        tables = tuple(dict.fromkeys(GROUP_TABLES + CATALOG_TOTAL_TABLES))
+        rev = contract.ledger_revision(tables)
+        if rev is None:
+            return None
+        library = (
+            repr(media_libraries.predicate(settings_file.active(), args["library"]))
+            if args.get("library")
+            else repr(catalog_root_predicate(contract))
+        )
+        db_sig = (_file_sig(contract.db_path), _file_sig(Path(f"{contract.db_path}-wal")))
+        return (
+            path,
+            clean_args,
+            rev,
+            _landed_sum(contract, tables),
+            db_sig,
+            library,
+            tuple(contract.database.media_roots),
+            path_version(contract.cover_root),
+            contract.avatar_entity_version(),
+            path_version(contract.logo_root),
+            contract.local_poster_version,
+            path_version(contract.snapshot_root) if contract.snapshot_root is not None else None,
+        )
+    if path == "/api/duplicates":
+        rev = contract.ledger_revision(DUPLICATE_TABLES)
+        if rev is None:
+            return None
+        return (
+            path,
+            clean_args,
+            rev,
+            _landed_sum(contract, DUPLICATE_TABLES),
+            path_version(contract.cover_root),
+            contract.avatar_entity_version(),
+            contract.local_poster_version,
+        )
+    if path == "/api/ads":
+        rev = contract.ledger_revision(JUNK_SCORE_TABLES)
+        if rev is None:
+            return None
+        return (
+            path,
+            clean_args,
+            rev,
+            _landed_sum(contract, JUNK_SCORE_TABLES),
+            path_version(contract.cover_root),
+            contract.local_poster_version,
+        )
+    return None
 
 
 def dispatch_api_get(contract: WebContract, path, args):
