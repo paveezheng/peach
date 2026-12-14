@@ -510,6 +510,16 @@ _COVERAGE_SORT = {
 }
 
 
+def _content_tag_sql(connection, asset_expr: str, tag_expr: str) -> tuple[str, list]:
+    """与 `_CONTENT_TAG` 语义等价的快速 SQL 判据：使用 `tag_not_hidden_sql` 消除五表 UNION 相关子查询。"""
+    from .web_catalog import tag_not_hidden_sql
+    vis_clause, vis_params = tag_not_hidden_sql(connection, asset_expr, tag_expr)
+    base = tag_is_not_a_performer_name(tag_expr)
+    if vis_clause == "1":
+        return base, []
+    return f"({base} AND {vis_clause})", vis_params
+
+
 def q_stats_items(contract: WebContract, args):
     """资料覆盖数字对应的库存行。每个文件算一项，与统计页的分子、分母一致。"""
     field = args.get("field", "")
@@ -518,10 +528,7 @@ def q_stats_items(contract: WebContract, args):
         raise ValueError("invalid coverage filter")
     page_size = min(max(int(args.get("limit", "20")), 1), 100)
     requested_page = max(1, int(args.get("page", "1")))
-    predicate = _COVERAGE_FIELDS[field]
     scope, scope_params = _catalog_scope(contract)
-    where = f" FROM asset a WHERE a.medium='video' AND {scope}" + (
-        f" AND NOT ({predicate})" if state == "missing" else f" AND ({predicate})")
     sort = args.get("sort", "")
     direction = args.get("dir", "asc")
     if (sort and sort not in _COVERAGE_SORT) or direction not in {"asc", "desc"}:
@@ -529,19 +536,41 @@ def q_stats_items(contract: WebContract, args):
     order = "a.id DESC"
     if sort:
         order = f"{_COVERAGE_SORT[sort]} COLLATE NOCASE {direction.upper()}, {order}"
-    values = tuple(scope_params)
     needle = str(args.get("q") or "").strip()
-    if needle:
-        where += " AND (" + " OR ".join(
-            f"instr(lower(a.{column}), lower(?)) > 0" for column in ("catalog_title", "name", "code")) + ")"
-        values += (needle,) * 3
     with contract.read_connection() as c:
+        if field == "tags":
+            tag_clause, tag_params = _content_tag_sql(c, "t.asset_id", "peach_normalize(t.tag)")
+            predicate = f"EXISTS (SELECT 1 FROM asset_tag t WHERE t.asset_id=a.id AND {tag_clause})"
+        else:
+            predicate = _COVERAGE_FIELDS[field]
+            tag_params = []
+        where = f" FROM asset a WHERE a.medium='video' AND {scope}" + (
+            f" AND NOT ({predicate})" if state == "missing" else f" AND ({predicate})")
+        values = (*scope_params, *tag_params)
+        if needle:
+            where += " AND (" + " OR ".join(
+                f"instr(lower(a.{column}), lower(?)) > 0" for column in ("catalog_title", "name", "code")) + ")"
+            values += (needle,) * 3
         c.execute("BEGIN")
         total = c.execute("SELECT count(*)" + where, values).fetchone()[0]
         page = min(requested_page, max(1, (total + page_size - 1) // page_size))
-        items = [dict(row) for row in c.execute(
-            CATALOG_LIST_SELECT + where
-            + f" ORDER BY {order} LIMIT ? OFFSET ?", (*values, page_size, (page - 1) * page_size))]
+        # 两阶段分页：先只按排序取出 <=limit 条主键 id，再补齐宽列与 `EFFECTIVE_REGION_SQL`。
+        page_ids = [
+            int(row[0])
+            for row in c.execute(
+                "SELECT a.id" + where + f" ORDER BY {order} LIMIT ? OFFSET ?",
+                (*values, page_size, (page - 1) * page_size),
+            )
+        ]
+        if page_ids:
+            marks = ",".join("?" for _ in page_ids)
+            by_id = {
+                int(row["id"]): dict(row)
+                for row in c.execute(CATALOG_LIST_SELECT + f"FROM asset a WHERE a.id IN ({marks})", page_ids)
+            }
+            items = [by_id[aid] for aid in page_ids if aid in by_id]
+        else:
+            items = []
     attach_catalog_list_fields(contract, items)
     return {"total": total, "page": page, "items": items}
 
@@ -650,19 +679,80 @@ def q_stats(contract: WebContract):
     return out
 
 
+def _format_bands(counts: dict[str, int], order: tuple[str, ...],
+                  codes: dict[str, str] | None = None) -> list[dict[str, object]]:
+    extra = sorted(key for key in counts if key not in order)
+    codes = codes or {}
+    return [{"k": key, "n": counts.get(key, 0), **({"label_code": codes[key]} if key in codes else {})}
+            for key in (*order, *extra)]
+
+
+def _aggregate_asset_distributions(c, clause: str, params: list) -> tuple[dict, tuple[int, int, int, int]]:
+    """单遍扫描 `asset` 同时汇总位置、介质、时长、画质分布与视频覆盖标量。"""
+    loc_agg: dict[str, list[int]] = {}
+    med_agg: dict[str, list[int]] = {}
+    len_agg: dict[str, int] = {}
+    qual_agg: dict[str, int] = {}
+    vid_total = vid_code = vid_thumb = vid_dur = 0
+    for medium, loc, ctx_len, ctx_qual, cnt, bsum, c_code, c_thumb, c_dur in c.execute(
+        "SELECT a.medium, a.location, a.ctx_length, a.ctx_quality, "
+        "count(*), COALESCE(sum(a.size),0), "
+        "SUM(CASE WHEN a.medium='video' AND NULLIF(a.code,'') IS NOT NULL THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN a.medium='video' AND a.snapshot_path IS NOT NULL THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN a.medium='video' AND a.duration IS NOT NULL THEN 1 ELSE 0 END) "
+        f"FROM asset a WHERE {clause} "
+        "GROUP BY a.medium, a.location, a.ctx_length, a.ctx_quality",
+        params,
+    ):
+        n_int = int(cnt)
+        b_int = int(bsum or 0)
+        is_vid = medium == "video"
+        la = loc_agg.get(loc)
+        if la is None:
+            loc_agg[loc] = [n_int, b_int, n_int if is_vid else 0]
+        else:
+            la[0] += n_int
+            la[1] += b_int
+            if is_vid:
+                la[2] += n_int
+        ma = med_agg.get(medium)
+        if ma is None:
+            med_agg[medium] = [n_int, b_int]
+        else:
+            ma[0] += n_int
+            ma[1] += b_int
+        if is_vid:
+            vid_total += n_int
+            vid_code += int(c_code or 0)
+            vid_thumb += int(c_thumb or 0)
+            vid_dur += int(c_dur or 0)
+            if ctx_len is not None:
+                len_agg[ctx_len] = len_agg.get(ctx_len, 0) + n_int
+            if ctx_qual is not None:
+                qual_agg[ctx_qual] = qual_agg.get(ctx_qual, 0) + n_int
+    distributions = {
+        "by_loc": [
+            {"k": k, "n": v[0], "bytes": v[1], "videos": v[2]}
+            for k, v in sorted(loc_agg.items(), key=lambda item: (-item[1][1], item[0]))
+        ],
+        "by_medium": [
+            {"k": k, "n": v[0], "bytes": v[1]}
+            for k, v in sorted(med_agg.items(), key=lambda item: (-item[1][1], item[0]))
+        ],
+        "by_length": _format_bands(len_agg, LENGTH_BANDS),
+        "by_quality": _format_bands(qual_agg, QUALITY_BANDS, QUALITY_LABEL_CODES),
+    }
+    return distributions, (vid_total, vid_code, vid_thumb, vid_dur)
+
+
 def _ledger_stats(contract: WebContract, scope: tuple[str, list], libraries) -> dict:
+    from .entities import normalize_entity_name
+    from .web_catalog import _hidden_tag_state, tag_not_hidden_sql
+
     clause, params = scope
     with contract.read_connection() as c:
-        out = {}
-        out["by_loc"] = [dict(r) for r in c.execute(
-            "SELECT a.location k, count(*) n, COALESCE(sum(a.size),0) bytes, "
-            "SUM(CASE WHEN a.medium='video' THEN 1 ELSE 0 END) videos "
-            f"FROM asset a WHERE {clause} GROUP BY a.location ORDER BY bytes DESC", params)]
-        out["by_medium"] = [dict(r) for r in c.execute(
-            "SELECT a.medium k, count(*) n, COALESCE(sum(a.size),0) bytes "
-            f"FROM asset a WHERE {clause} GROUP BY a.medium ORDER BY bytes DESC", params)]
-        out["by_length"] = _bands(c, scope, "ctx_length", LENGTH_BANDS)
-        out["by_quality"] = _bands(c, scope, "ctx_quality", QUALITY_BANDS, QUALITY_LABEL_CODES)
+        out, (vid_total, vid_code, vid_thumb, vid_dur) = _aggregate_asset_distributions(c, clause, params)
+
         out["by_library"] = []
         for library, (library_clause, library_params) in libraries:
             counts = c.execute(
@@ -671,39 +761,140 @@ def _ledger_stats(contract: WebContract, scope: tuple[str, list], libraries) -> 
             ).fetchone()
             out["by_library"].append({"k": library["id"], "name": library["name"],
                                       "icon": library["icon"], **dict(counts)})
-        fields = ", ".join(f"count(*) FILTER (WHERE {condition}) AS {name}"
-                           for name, condition in _COVERAGE_FIELDS.items())
-        out["attribution"] = dict(c.execute(
-            f"SELECT count(*) videos, {fields} FROM asset a WHERE a.medium='video' AND {clause}",
-            params).fetchone())
-        def one(sql, *a):
-            r = c.execute(sql, a).fetchone()
-            return r[0] if r else 0
+
+        # 单次关联聚合 creator 与 studio 覆盖视频数（取代逐行 2 次 EXISTS 相关子查询）。
+        ent_cov = {"creator": 0, "studio": 0}
+        for kind, cnt in c.execute(
+            "SELECT e.kind, count(DISTINCT ae.asset_id) "
+            "FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
+            "JOIN asset a ON a.id=ae.asset_id "
+            f"WHERE e.kind IN ('creator','studio') AND a.medium='video' AND {clause} "
+            "GROUP BY e.kind",
+            params,
+        ):
+            ent_cov[kind] = int(cnt)
+
         out["tag_source"] = [dict(r) for r in c.execute(
             "SELECT source k, count(*) n, count(DISTINCT asset_id) assets "
             "FROM asset_tag GROUP BY source ORDER BY n DESC")]
-        content_tags = ("FROM asset_tag t JOIN asset a ON a.id=t.asset_id "
-                        f"WHERE a.medium='video' AND {clause} AND {_CONTENT_TAG} ")
-        out["tag_cov"] = out["attribution"]["tags"]
-        out["top_tags"] = [dict(r, cat=tag_cat(r["k"])) for r in c.execute(
-            "SELECT t.tag k, count(*) n " + content_tags + "GROUP BY t.tag ORDER BY n DESC LIMIT 30", params)]
+
+        # 预取女优规范名与隐藏状态：彻底移除 `asset_tag` 上每行一次的 5 表 UNION 相关子查询与 40 万次 UDF 调用。
+        performer_names = {
+            str(r[0]) for r in c.execute("SELECT normalized_name FROM entity WHERE kind='performer'")
+        }
+        hidden_state = _hidden_tag_state(c)
+        if hidden_state is not None and not hidden_state[1]:
+            hidden_names = set(hidden_state[0])
+            raw_tag_counts = c.execute(
+                "SELECT t.tag, count(*) FROM asset_tag t JOIN asset a ON a.id=t.asset_id "
+                f"WHERE a.medium='video' AND {clause} GROUP BY t.tag",
+                params,
+            ).fetchall()
+            excluded_tags: list[str] = []
+            visible_tags: list[tuple[str, int]] = []
+            for raw_tag, cnt in raw_tag_counts:
+                norm = normalize_entity_name(raw_tag)
+                if norm in performer_names or norm in hidden_names:
+                    excluded_tags.append(raw_tag)
+                else:
+                    visible_tags.append((raw_tag, int(cnt)))
+            visible_tags.sort(key=lambda item: (-item[1], item[0]))
+            out["top_tags"] = [{"k": k, "n": n, "cat": tag_cat(k)} for k, n in visible_tags[:30]]
+            if not visible_tags:
+                tag_cov = 0
+            elif not excluded_tags:
+                tag_cov = int(c.execute(
+                    "SELECT count(DISTINCT t.asset_id) FROM asset_tag t JOIN asset a ON a.id=t.asset_id "
+                    f"WHERE a.medium='video' AND {clause}",
+                    params,
+                ).fetchone()[0])
+            elif len(excluded_tags) <= 800:
+                marks = ",".join("?" for _ in excluded_tags)
+                tag_cov = int(c.execute(
+                    "SELECT count(DISTINCT t.asset_id) FROM asset_tag t JOIN asset a ON a.id=t.asset_id "
+                    f"WHERE a.medium='video' AND {clause} AND t.tag NOT IN ({marks})",
+                    (*params, *excluded_tags),
+                ).fetchone()[0])
+            else:
+                tag_vis, tag_vis_params = tag_not_hidden_sql(c, "t.asset_id", "peach_normalize(t.tag)")
+                content_cond = tag_is_not_a_performer_name("peach_normalize(t.tag)") + (
+                    f" AND {tag_vis}" if tag_vis != "1" else ""
+                )
+                tag_cov = int(c.execute(
+                    "SELECT count(DISTINCT t.asset_id) FROM asset_tag t JOIN asset a ON a.id=t.asset_id "
+                    f"WHERE a.medium='video' AND {clause} AND {content_cond}",
+                    (*params, *tag_vis_params),
+                ).fetchone()[0])
+        else:
+            content_cond, content_params = _content_tag_sql(c, "t.asset_id", "peach_normalize(t.tag)")
+            tag_cov = int(c.execute(
+                "SELECT count(DISTINCT t.asset_id) FROM asset_tag t JOIN asset a ON a.id=t.asset_id "
+                f"WHERE a.medium='video' AND {clause} AND {content_cond}",
+                (*params, *content_params),
+            ).fetchone()[0])
+            out["top_tags"] = [dict(r, cat=tag_cat(r["k"])) for r in c.execute(
+                "SELECT t.tag k, count(*) n FROM asset_tag t JOIN asset a ON a.id=t.asset_id "
+                f"WHERE a.medium='video' AND {clause} AND {content_cond} "
+                "GROUP BY t.tag ORDER BY n DESC LIMIT 30",
+                (*params, *content_params),
+            )]
+
+        out["attribution"] = {
+            "videos": vid_total,
+            "tags": tag_cov,
+            "creator": ent_cov["creator"],
+            "code": vid_code,
+            "studio": ent_cov["studio"],
+            "thumb": vid_thumb,
+            "duration": vid_dur,
+        }
+        out["tag_cov"] = tag_cov
     return out
 
 
 def _playback_stats(contract: WebContract, scope: tuple[str, list]) -> dict:
     clause, params = scope
     with contract.read_connection() as c:
-        out = {}
+        out: dict = {}
         def one(sql, *args):
             row = c.execute(sql, args).fetchone()
             return row[0] if row else 0
-        def works(condition):
-            return one(f"SELECT count(*) FROM asset a WHERE {condition} AND {clause}", *params)
         tables = {row[0] for row in c.execute(
             "SELECT name FROM sqlite_schema WHERE type='table'"
         )}
-        library_played = works(state_predicate("played"))
-        library_seconds = one("SELECT COALESCE(sum(play_seconds),0) FROM asset")
+        # 将原先 8 次独立 `asset` 扫表合并为 2 次（全库聚合 + 范围聚合），消除 5 万行重复扫描。
+        global_row = c.execute(
+            "SELECT COALESCE(sum(play_seconds),0), COALESCE(sum(o_count),0), "
+            "SUM(CASE WHEN disposal='trash' THEN 1 ELSE 0 END) FROM asset"
+        ).fetchone()
+        library_seconds = global_row[0] or 0
+        o_total = global_row[1] or 0
+        trash_count = int(global_row[2] or 0)
+
+        scoped_row = c.execute(
+            "SELECT "
+            f"SUM(CASE WHEN {state_predicate('played')} THEN 1 ELSE 0 END), "
+            f"SUM(CASE WHEN {state_predicate('dislike')} THEN 1 ELSE 0 END), "
+            f"SUM(CASE WHEN {state_predicate('seen')} THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN a.duration>0 AND a.play_seconds>0 AND a.max_reached>0.6 "
+            "AND a.play_seconds/a.duration < a.max_reached-0.25 THEN 1 ELSE 0 END) "
+            f"FROM asset a WHERE {clause}",
+            params,
+        ).fetchone()
+        library_played = int(scoped_row[0] or 0)
+        dislike_count = int(scoped_row[1] or 0)
+        seen_count = int(scoped_row[2] or 0)
+        skimmed_count = int(scoped_row[3] or 0)
+
+        liked_count = (
+            int(c.execute(
+                "SELECT count(*) FROM asset_preference p JOIN asset a ON a.id=p.asset_id "
+                f"WHERE p.profile_id='{DEFAULT_PROFILE_ID}' AND p.liked=1 AND {clause}",
+                params,
+            ).fetchone()[0])
+            if "asset_preference" in tables else 0
+        )
+
         online_played = 0
         online_seconds = 0
         has_follow = "follow_playback" in tables
@@ -723,20 +914,19 @@ def _playback_stats(contract: WebContract, scope: tuple[str, list]) -> dict:
             "play_seconds": library_seconds + online_seconds,
             "library_play_seconds": library_seconds,
             "online_play_seconds": online_seconds,
-            "o_total": one("SELECT COALESCE(sum(o_count),0) FROM asset"),
+            "o_total": o_total,
             # 与首页 `?state=` 同一判据：点进去列出的就是这几部。
-            "liked": works(state_predicate("liked")) if "asset_preference" in tables else 0,
-            "dislike": works(state_predicate("dislike")),
-            "seen": works(state_predicate("seen")),
-            "trash": one("SELECT count(*) FROM asset WHERE disposal='trash'"),
-            "skimmed": works("a.duration>0 AND a.play_seconds>0 AND a.max_reached>0.6 "
-                             "AND a.play_seconds/a.duration < a.max_reached-0.25"),
+            "liked": liked_count,
+            "dislike": dislike_count,
+            "seen": seen_count,
+            "trash": trash_count,
+            "skimmed": skimmed_count,
         }
         recent = [dict(r, kind="library") for r in c.execute(
             "SELECT id,name,creator,play_seconds,duration,max_reached,leave_ratio,o_count,"
             "CAST(last_played AS REAL) last_played FROM asset WHERE last_played IS NOT NULL "
             "ORDER BY CAST(last_played AS REAL) DESC LIMIT 12")]
-        if "follow_playback" in tables:
+        if has_follow:
             recent.extend(dict(r, kind="online", leave_ratio=None, o_count=0) for r in c.execute(
                 "SELECT fi.id,fi.title name,fs.label creator,fp.play_seconds,fi.duration,"
                 "fp.max_reached,fp.last_played FROM follow_playback fp "

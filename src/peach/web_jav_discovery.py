@@ -22,17 +22,22 @@ def _identity(connection, kind, name):
     return int(found["id"]) if found else f"name:{entities.normalize_entity_name(name)}"
 
 
-def _cached_movie(code, contract, *, remember=True):
+def _cached_movie_and_fields(code, contract, metadata, *, remember=True):
+    """单次 peek 同时取得来源详情与元数据状态字段，避免 `_external` 每条作品重复读盘。"""
     from .javdb_public import PUBLIC_API, public_cache_scope, cache_checked_at
-    metadata = discovery_metadata(contract)
-    stored, _ = metadata.peek(code)
+    stored, metadata_fields = metadata.peek(code)
     if stored:
-        return stored
+        return stored, metadata_fields
     with public_cache_scope(contract.cover_root.parent / 'jav-public'):
         source = PUBLIC_API.peek_movie(code)
         if source and remember:
             metadata.remember(code, source, checked_at=cache_checked_at('movie:' + code + ':'))
-    return source or {}
+            _, metadata_fields = metadata.peek(code)
+    return source or {}, metadata_fields
+
+
+def _cached_movie(code, contract, *, remember=True):
+    return _cached_movie_and_fields(code, contract, discovery_metadata(contract), remember=remember)[0]
 
 
 def _external(connection, contract, *, new_releases=False):
@@ -41,11 +46,13 @@ def _external(connection, contract, *, new_releases=False):
         "SELECT d.* FROM feed_discovery d WHERE d.ignored_at IS NULL AND "
         + " AND ".join(listed) + " ORDER BY d.id")]
     identities = {}
+    creator_exists: dict[str, bool] = {}
     excluded = entities.male_performer_ids(connection)
     decisions = load_genre_decisions(connection)
     original_tags = read_settings(connection).get("sourceTagsOriginal") is True
+    metadata = discovery_metadata(contract)
     for row in rows:
-        detail = _cached_movie(row["code"], contract)
+        detail, metadata_fields = _cached_movie_and_fields(row["code"], contract, metadata)
         row['cover_url'] = discovery_cover_url(row, detail)
         projection = _source_fields(detail, decisions)
         tags = [tag["name"] for tag in projection["tag_refs"]]
@@ -54,7 +61,6 @@ def _external(connection, contract, *, new_releases=False):
         row["source_tags"] = projection["tags"]
         row["tag_refs"] = projection["tag_refs"]
         row["source_score"] = source_number(detail.get("score"))
-        _, metadata_fields = discovery_metadata(contract).peek(row["code"])
         row.update(metadata_fields)
         series = detail.get("series_name") or ""
         if detail.get("maker_name"):
@@ -79,25 +85,49 @@ def _external(connection, contract, *, new_releases=False):
                     identities[key] = _identity(connection, kind, name)
                 features[kind].add(identities[key])
         row["entities"] = features
-        features["creator"] = {_identity(connection, "creator", name) for name in actors
-                               if entities.resolve_entity(connection, "creator", name)}
+        creators_set = set()
+        for name in actors:
+            if name not in creator_exists:
+                creator_exists[name] = entities.resolve_entity(connection, "creator", name) is not None
+            if creator_exists[name]:
+                key = ("creator", name)
+                if key not in identities:
+                    identities[key] = _identity(connection, "creator", name)
+                creators_set.add(identities[key])
+        features["creator"] = creators_set
         row["tags"] = [tag["name"] for tag in projection["tag_refs"]] if original_tags else tags
         row["asset_id"] = None
     return rows
 
 
-def _library(connection):
+def _library(connection, contract=None):
     # 完播作品和反复观看作品不属于「少看」；未知时长只按已有观看次数判断。
-    rows = [dict(row) for row in connection.execute(
-        "SELECT a.id,a.location,a.name,COALESCE(NULLIF(a.catalog_title,''),NULLIF(a.original_title,''),a.name) AS title,a.creator,a.studio,a.code,"
-        "a.release_date,a.duration,a.snapshot_path,a.play_count,a.max_reached,a.region,"
-        + web_catalog.EFFECTIVE_REGION_SQL + " AS effective_region FROM asset a WHERE "
-        + web_catalog.JAV_ASSET_PREDICATE
-        + " AND a.medium='video' AND a.disposal IS NULL AND COALESCE(a.feedback,'') NOT IN ('dislike','seen')"
-        " AND COALESCE(a.play_count,0)<=1 AND (COALESCE(a.duration,0)<=0"
-        " OR COALESCE(a.max_reached,0)<a.duration*0.5) ORDER BY a.id")]
+    # 用 MATERIALIZED CTE 将 `EFFECTIVE_REGION_SQL` 压成每行一次（免去 SELECT 与 JAV_ASSET_PREDICATE 重复算两遍），
+    # 并在 `asset_entity` 标签查询中改用 `tag_not_hidden_sql` 消除五表 UNION 相关子查询。
+    sql = (
+        "WITH scoped AS MATERIALIZED ("
+        "SELECT a.id,a.location,a.name,"
+        "COALESCE(NULLIF(a.catalog_title,''),NULLIF(a.original_title,''),a.name) AS title,"
+        "a.creator,a.studio,a.code,a.release_date,a.duration,a.snapshot_path,"
+        "a.play_count,a.max_reached,a.region,"
+        + web_catalog.EFFECTIVE_REGION_SQL + " AS effective_region "
+        "FROM asset a WHERE a.medium='video' AND a.disposal IS NULL "
+        "AND COALESCE(a.feedback,'') NOT IN ('dislike','seen') "
+        "AND COALESCE(a.play_count,0)<=1 "
+        "AND (COALESCE(a.duration,0)<=0 OR COALESCE(a.max_reached,0)<a.duration*0.5) "
+        "AND a.code IS NOT NULL AND a.code<>'' AND is_jav_code(normalise_code_key(a.code))) "
+        "SELECT s.* FROM scoped s WHERE s.effective_region IN ('','jp') AND ("
+        "upper(trim(s.code)) LIKE 'FC2%' OR COALESCE(trim(s.studio),'')<>'' "
+        "OR COALESCE(trim(s.release_date),'')<>'' OR EXISTS("
+        "SELECT 1 FROM asset_entity jav_ae JOIN entity jav_e ON jav_e.id=jav_ae.entity_id "
+        "WHERE jav_ae.asset_id=s.id AND jav_e.kind IN ('performer','studio','series'))) "
+        "ORDER BY s.id"
+    )
+    rows = [dict(row) for row in connection.execute(sql)]
     by_id = {row["id"]: row for row in rows}
     excluded = entities.male_performer_ids(connection)
+    tag_vis, tag_vis_params = web_catalog.tag_not_hidden_sql(connection, "ae.asset_id", "e.normalized_name")
+    tag_cond = f" AND (e.kind<>'tag' OR {tag_vis})" if tag_vis != "1" else ""
     for row in rows:
         row.update({"entities": {}, "tags": [], "asset_id": row["id"], "cover_url": "", "link": "",
                     "source_score": None, "metadata_state": "ready", "metadata_fields": {}})
@@ -107,8 +137,10 @@ def _library(connection):
         for aid, identity, kind, name in connection.execute(
             "SELECT ae.asset_id,e.id,e.kind,e.canonical_name FROM asset_entity ae"
             " JOIN entity e ON e.id=ae.entity_id WHERE ae.asset_id IN (" + marks + ")"
-            " AND e.kind IN ('performer','creator','tag','studio','series') AND (e.kind<>'tag' OR "
-            + web_catalog.tag_not_hidden("ae.asset_id", "e.normalized_name") + ") ORDER BY e.canonical_name", ids):
+            " AND e.kind IN ('performer','creator','tag','studio','series')"
+            + tag_cond + " ORDER BY e.canonical_name",
+            (*ids, *tag_vis_params),
+        ):
             if identity in excluded:
                 continue
             row = by_id[aid]
@@ -379,7 +411,7 @@ def q_jav_releases(contract, args):
             query, offset, limit = web_catalog.column_page(args)
             return _release_facet(contract, rows, facet, matches, query=query, offset=offset, limit=limit, paged=True)
         facets = {facet: _release_facet(contract, rows, facet, matches) for facet in RELEASE_FACETS}
-        picked = shown[(page - 1) * size:page * size]
+        picked = [dict(row) for row in shown[(page - 1) * size:page * size]]
         wanted = wants.wanted_keys(connection, (web_catalog.normalise_code_key(row["code"]) for row in picked))
     states = feed_followup.cover_states(contract, picked)
     web_catalog.attach_studio_refs(contract, picked)
@@ -440,24 +472,34 @@ def w_jav_release_metadata(contract, body):
 
 
 def _release_rows(contract, connection, *, taste):
-    """新作候选：「发现」那批去重，出演换成解析后的规范名、厂牌换成规范名；按口味筛选或排序时计算口味分。"""
-    unique = {}
-    for row in _external(connection, contract, new_releases=True):
-        unique.setdefault(web_catalog.normalise_code_key(row["code"]) or row["id"], row)
-    rows = list(unique.values())
-    if taste:
-        strengths, names, evidence = preference_profile(connection, contract.taste_history_store)
-        for row in rows:
-            row["taste_score"], row["reasons"] = preference_score(row, strengths, names, evidence)
-    refs = web_feeds._discovery_performers(connection, contract, rows)
-    studios = {name: web_feeds._studio_name(connection, name) for name in {row["studio"] for row in rows if row["studio"]}}
-    for row in rows:
-        row.pop("_source_actors", None)
-        row.pop("entities", None)
-        row["performer_refs"] = refs[int(row["id"])]
-        row["performers"] = "、".join(ref["name"] for ref in row["performer_refs"])
-        row["studio"] = studios.get(row["studio"], row["studio"])
-    return rows
+    """新作候选：「发现」那批去重，按账本与元数据修订号缓存，翻页和筛选不再整库重算。"""
+    def compute():
+        with contract.read_connection() as own_conn, entities.memoized_resolution():
+            unique = {}
+            for row in _external(own_conn, contract, new_releases=True):
+                unique.setdefault(web_catalog.normalise_code_key(row["code"]) or row["id"], row)
+            rows = list(unique.values())
+            if taste:
+                strengths, names, evidence = preference_profile(own_conn, contract.taste_history_store)
+                for row in rows:
+                    row["taste_score"], row["reasons"] = preference_score(row, strengths, names, evidence)
+            refs = web_feeds._discovery_performers(own_conn, contract, rows)
+            studios = {
+                name: web_feeds._studio_name(own_conn, name)
+                for name in {row["studio"] for row in rows if row["studio"]}
+            }
+            for row in rows:
+                row.pop("_source_actors", None)
+                row.pop("entities", None)
+                row["performer_refs"] = refs[int(row["id"])]
+                row["performers"] = "、".join(ref["name"] for ref in row["performer_refs"])
+                row["studio"] = studios.get(row["studio"], row["studio"])
+            return rows
+
+    return contract.cached_until_changed(
+        repr(("jav-releases", bool(taste))), compute, *_ranking_inputs(contract, "external"),
+        tables=contract.ledger_tables_except(RANKING_UNREAD_TABLES), allow_stale=False,
+    )
 
 
 def _code_filter_key(value):
