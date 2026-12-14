@@ -18,12 +18,42 @@ import secrets
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 
 from filelock import FileLock
 from itsdangerous import BadData, URLSafeSerializer
 
+from .executors import run_background
 from .fsutil import atomic_write_text
 from .user_messages import UserValueError
+
+try:
+    import msgspec as _msgspec
+except ImportError:  # pragma: no cover
+    _msgspec = None
+
+_ORIG_JSON_LOADS = json.loads
+
+if _msgspec is not None:
+    class _PolicySchema(_msgspec.Struct, forbid_unknown_fields=False):
+        mode: str
+        revision: str
+        key: str
+        salt: str | None = None
+        hash: str | None = None
+
+    class _SessionsDocSchema(_msgspec.Struct, forbid_unknown_fields=False):
+        revision: str
+        sessions: dict[str, dict]
+        revoked: dict[str, int]
+
+    _POLICY_DECODER = _msgspec.json.Decoder(_PolicySchema)
+    _SESSIONS_DECODER = _msgspec.json.Decoder(_SessionsDocSchema)
+    _JSON_ENCODER = _msgspec.json.Encoder()
+else:  # pragma: no cover
+    _POLICY_DECODER = None
+    _SESSIONS_DECODER = None
+    _JSON_ENCODER = None
 
 COOKIE = "peach_session"
 SESSIONS = "browser-sessions.json"
@@ -34,6 +64,220 @@ ACTIVITY_INTERVAL = 60
 _POLICY_CACHE_LOCK = threading.Lock()
 _POLICY_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], dict]] = OrderedDict()
 _POLICY_CACHE_MAX = 64
+
+
+class _VerifiedCookie(NamedTuple):
+    policy_sig: tuple[int, int, int] | None
+    sessions_sig: tuple[int, int, int] | None
+    policy_rev: str
+    policy_mode: str
+    password_login: bool
+    expires: int
+    session_key: str
+    last_seen: int
+    checked_at: float
+    watch_gen: int
+    mutation_gen: int
+
+
+_VERIFIED_LOCK = threading.Lock()
+_VERIFIED_COOKIES: OrderedDict[tuple[Path | None, str], _VerifiedCookie] = OrderedDict()
+_VERIFIED_MAX = 512
+_ACCESS_MUTATION_GEN = 0
+_SECRETS_WATCH_RECHECK = 1.0
+#: watchdog 监听 secrets/ 目录时的代数读取表：abs_dir -> (observer, generation_list)。
+_SECRETS_WATCHERS: dict[str, tuple[object, list[int]]] = {}
+_SECRETS_WATCH_LOCK = threading.Lock()
+#: 异步刷盘期间的内存最近活动覆层：(sessions_path, session_key) -> (revision, last_seen, device, network, remote)。
+_PENDING_LAST_SEEN: dict[tuple[Path, str], tuple[str, int, str, str, bool]] = {}
+
+
+def _stat_sig(path: Path | None) -> tuple[int, int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _secrets_watch_gen(policy_path: Path | None) -> int:
+    if policy_path is None:
+        return -1
+    key = os.path.abspath(os.fspath(policy_path.parent))
+    entry = _SECRETS_WATCHERS.get(key)
+    return entry[1][0] if entry is not None else -1
+
+
+def start_secrets_watcher(policy_path: Path | None) -> None:
+    """在应用生命周期内用 watchdog 监听 secrets/ 目录，使热鉴权路径跳过 stat。"""
+    if policy_path is None:
+        return
+    directory = policy_path.parent
+    if not directory.is_dir():
+        return
+    key = os.path.abspath(os.fspath(directory))
+    with _SECRETS_WATCH_LOCK:
+        if key in _SECRETS_WATCHERS:
+            return
+        try:
+            from watchdog.events import FileSystemEventHandler
+            from watchdog.observers import Observer
+        except Exception:
+            return
+        gen = [0]
+
+        class _Handler(FileSystemEventHandler):
+            def on_any_event(self, event) -> None:
+                gen[0] += 1
+                invalidate_auth_cache(directory)
+
+        observer = Observer()
+        try:
+            observer.schedule(_Handler(), key, recursive=False)
+            observer.daemon = True
+            observer.start()
+        except Exception:
+            return
+        _SECRETS_WATCHERS[key] = (observer, gen)
+
+
+def stop_secrets_watcher(policy_path: Path | None = None) -> None:
+    with _SECRETS_WATCH_LOCK:
+        if policy_path is None:
+            items = list(_SECRETS_WATCHERS.items())
+            _SECRETS_WATCHERS.clear()
+        else:
+            key = os.path.abspath(os.fspath(policy_path.parent))
+            entry = _SECRETS_WATCHERS.pop(key, None)
+            items = [(key, entry)] if entry is not None else []
+    for _, (observer, _) in items:
+        try:
+            observer.stop()
+            observer.join(timeout=2.0)
+        except Exception:
+            pass
+
+
+def invalidate_auth_cache(path_or_dir: Path | None = None) -> None:
+    """策略变更或会话撤销时同步清空已验证 cookie 缓存，确保吊销零延迟生效。"""
+    global _ACCESS_MUTATION_GEN
+    with _VERIFIED_LOCK:
+        _ACCESS_MUTATION_GEN += 1
+        if path_or_dir is None:
+            _VERIFIED_COOKIES.clear()
+        else:
+            target = os.path.abspath(os.fspath(path_or_dir))
+            for key in list(_VERIFIED_COOKIES):
+                p = key[0]
+                if p is None:
+                    continue
+                p_abs = os.path.abspath(os.fspath(p))
+                if p_abs == target or os.path.dirname(p_abs) == target:
+                    _VERIFIED_COOKIES.pop(key, None)
+
+
+def _record_verified(
+    policy_path: Path | None,
+    cookie_value: str,
+    entry: _VerifiedCookie,
+) -> None:
+    cache_key = (policy_path, cookie_value)
+    with _VERIFIED_LOCK:
+        _VERIFIED_COOKIES[cache_key] = entry
+        _VERIFIED_COOKIES.move_to_end(cache_key)
+        while len(_VERIFIED_COOKIES) > _VERIFIED_MAX:
+            _VERIFIED_COOKIES.popitem(last=False)
+
+
+def _cached_verified_session(
+    policy_path: Path | None,
+    cookie_value: str,
+    *,
+    require_password: bool = False,
+    client_info=None,
+) -> bool | None:
+    """命中已验证 cookie LRU 缓存时直接返回 True（0 HMAC、0 SHA256，启用 watchdog 时 0 stat）。
+
+    返回 None 表示未命中或可能变化，需回落完整校验。
+    """
+    if not cookie_value or len(cookie_value) > 2048:
+        return None
+    cache_key = (policy_path, cookie_value)
+    with _VERIFIED_LOCK:
+        entry = _VERIFIED_COOKIES.get(cache_key)
+        mutation_gen = _ACCESS_MUTATION_GEN
+    if entry is None or entry.mutation_gen != mutation_gen:
+        return None
+    now_wall = time.time()
+    if entry.expires <= now_wall:
+        with _VERIFIED_LOCK:
+            _VERIFIED_COOKIES.pop(cache_key, None)
+        return None
+    if require_password and (entry.policy_mode != "password" or not entry.password_login):
+        return False
+
+    now_mono = time.monotonic()
+    watch_gen = _secrets_watch_gen(policy_path)
+    if not (watch_gen >= 0 and entry.watch_gen == watch_gen and now_mono - entry.checked_at < _SECRETS_WATCH_RECHECK):
+        policy_sig = _stat_sig(policy_path)
+        sess_sig = _stat_sig(sessions_path(policy_path)) if policy_path is not None else None
+        if policy_sig != entry.policy_sig or sess_sig != entry.sessions_sig:
+            with _VERIFIED_LOCK:
+                _VERIFIED_COOKIES.pop(cache_key, None)
+            return None
+        if watch_gen >= 0:
+            entry = entry._replace(watch_gen=watch_gen, checked_at=now_mono)
+            _record_verified(policy_path, cookie_value, entry)
+
+    if policy_path is not None and entry.session_key and now_wall - entry.last_seen >= ACTIVITY_INTERVAL:
+        sess = Sessions(sessions_path(policy_path))
+        sess._schedule_touch(
+            entry.policy_rev,
+            entry.session_key,
+            now_wall=now_wall,
+            client_info=client_info,
+        )
+        _record_verified(policy_path, cookie_value, entry._replace(last_seen=int(now_wall)))
+    return True
+
+
+def verify_request_cookie(
+    policy_path: Path | None,
+    legacy_token: str,
+    cookie_value: str,
+    *,
+    require_password: bool = False,
+    client_info=None,
+) -> tuple[bool, str | None]:
+    """热路径整合：优先命中 cookie LRU；未命中时加载策略并走完整签名+会话校验后写入 LRU。
+
+    返回 `(authorized, policy_mode)`，仅当策略明确为 `open` 且未要求密码会话时也能短路。
+    """
+    if cookie_value:
+        cached = _cached_verified_session(
+            policy_path, cookie_value, require_password=require_password, client_info=client_info,
+        )
+        if cached is not None:
+            return cached, None
+    policy = load(policy_path)
+    if policy["mode"] == "legacy":
+        policy["key"] = legacy_token
+    if not require_password and policy["mode"] == "open":
+        return True, "open"
+    if not cookie_value:
+        return False, policy["mode"]
+    sess = Sessions(sessions_path(policy_path)) if policy_path is not None else None
+    ok = valid_session(
+        policy,
+        cookie_value,
+        sess,
+        require_password=require_password,
+        client_info=client_info,
+        _policy_path=policy_path,
+    )
+    return ok, policy["mode"]
 
 
 def load(path: Path | None) -> dict:
@@ -57,18 +301,30 @@ def load(path: Path | None) -> dict:
             _POLICY_CACHE.move_to_end(path)
             return dict(cached[1])
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"))
-        if (policy["mode"] not in {"open", "password"}
-                or not isinstance(policy["revision"], str)
-                or not isinstance(policy["key"], str)):
-            raise ValueError("invalid access policy")
-        if policy["mode"] == "password" and not all(isinstance(policy[k], str) for k in ("salt", "hash")):
-            raise ValueError("invalid password hash")
+        if _POLICY_DECODER is not None and json.loads is _ORIG_JSON_LOADS:
+            decoded = _POLICY_DECODER.decode(path.read_bytes())
+            if decoded.mode not in {"open", "password"}:
+                raise ValueError("invalid access policy")
+            if decoded.mode == "password" and (decoded.salt is None or decoded.hash is None):
+                raise ValueError("invalid password hash")
+            policy = {"mode": decoded.mode, "revision": decoded.revision, "key": decoded.key}
+            if decoded.salt is not None:
+                policy["salt"] = decoded.salt
+            if decoded.hash is not None:
+                policy["hash"] = decoded.hash
+        else:
+            policy = json.loads(path.read_text(encoding="utf-8"))
+            if (policy["mode"] not in {"open", "password"}
+                    or not isinstance(policy["revision"], str)
+                    or not isinstance(policy["key"], str)):
+                raise ValueError("invalid access policy")
+            if policy["mode"] == "password" and not all(isinstance(policy[k], str) for k in ("salt", "hash")):
+                raise ValueError("invalid password hash")
     except FileNotFoundError:
         with _POLICY_CACHE_LOCK:
             _POLICY_CACHE.pop(path, None)
         return {"mode": "legacy", "revision": "legacy"}
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, *(() if _msgspec is None else (_msgspec.DecodeError,))):
         policy = {"mode": "locked", "revision": "locked"}
     with _POLICY_CACHE_LOCK:
         _POLICY_CACHE[path] = (signature, dict(policy))
@@ -123,6 +379,7 @@ def save(path: Path, password: str) -> dict:
         Path(temporary).unlink(missing_ok=True)
     with _POLICY_CACHE_LOCK:
         _POLICY_CACHE.pop(path, None)
+    invalidate_auth_cache(path)
     try:
         Sessions(sessions_path(path)).reset(policy["revision"])
     except OSError:
@@ -165,7 +422,8 @@ def issue(policy: dict, days: int, sessions: Sessions | None = None, *,
 
 def valid_session(policy: dict, value: str, sessions: Sessions | None = None, *,
                   device: str = "", network: str = "", remote: bool = False,
-                  require_password: bool = False, client_info=None) -> bool:
+                  require_password: bool = False, client_info=None,
+                  _policy_path: Path | None = None) -> bool:
     """核签名、代次与期限；给了设备记录时还要求记录里有这一行。
 
     升级前签发的令牌载荷里没有 `id`，记录里也没有它：头一次见到时补登一行，不让已登录
@@ -183,9 +441,37 @@ def valid_session(policy: dict, value: str, sessions: Sessions | None = None, *,
         return False
     if sessions is None:
         return True
-    return sessions.check(policy["revision"], digest(value), expires=payload["expires"],
-                          legacy="id" not in payload, device=device, network=network, remote=remote,
-                          client_info=client_info)
+    session_key = digest(value)
+    ok = sessions.check(policy["revision"], session_key, expires=payload["expires"],
+                        legacy="id" not in payload, device=device, network=network, remote=remote,
+                        client_info=client_info)
+    if ok and _policy_path is not None:
+        with _VERIFIED_LOCK:
+            mutation_gen = _ACCESS_MUTATION_GEN
+        data = sessions._read()
+        row = data["sessions"].get(session_key) if data["revision"] == policy["revision"] else None
+        last_seen = row["last_seen"] if row is not None else int(time.time())
+        pending = _PENDING_LAST_SEEN.get((sessions.path, session_key))
+        if pending is not None and pending[0] == policy["revision"]:
+            last_seen = max(last_seen, pending[1])
+        _record_verified(
+            _policy_path,
+            value,
+            _VerifiedCookie(
+                policy_sig=_stat_sig(_policy_path),
+                sessions_sig=_stat_sig(sessions.path),
+                policy_rev=policy["revision"],
+                policy_mode=policy["mode"],
+                password_login=bool(payload.get("password_login", True)),
+                expires=payload["expires"],
+                session_key=session_key,
+                last_seen=last_seen,
+                checked_at=time.monotonic(),
+                watch_gen=_secrets_watch_gen(_policy_path),
+                mutation_gen=mutation_gen,
+            ),
+        )
+    return ok
 
 
 def sessions_path(policy_path: Path) -> Path:
@@ -263,15 +549,29 @@ class Sessions:
         if cached and cached[0] == signature:
             return cached[1]
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if (not isinstance(data.get("revision"), str) or not isinstance(data.get("sessions"), dict)
-                    or not isinstance(data.get("revoked"), dict)):
-                raise ValueError("invalid sessions")
-            data["sessions"] = {key: row for key, row in data["sessions"].items()
-                                if isinstance(row, dict) and _FIELDS <= row.keys()
-                                and all(type(row[field]) is int for field in ("created_at", "last_seen", "expires"))}
-            data["revoked"] = {key: expires for key, expires in data["revoked"].items() if type(expires) is int}
-        except (OSError, ValueError, AttributeError):
+            if _SESSIONS_DECODER is not None and json.loads is _ORIG_JSON_LOADS:
+                decoded = _SESSIONS_DECODER.decode(self.path.read_bytes())
+                raw_sessions = decoded.sessions
+                raw_revoked = decoded.revoked
+                data = {
+                    "revision": decoded.revision,
+                    "sessions": {
+                        key: row for key, row in raw_sessions.items()
+                        if isinstance(row, dict) and _FIELDS <= row.keys()
+                        and all(type(row[field]) is int for field in ("created_at", "last_seen", "expires"))
+                    },
+                    "revoked": {key: expires for key, expires in raw_revoked.items() if type(expires) is int},
+                }
+            else:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if (not isinstance(data.get("revision"), str) or not isinstance(data.get("sessions"), dict)
+                        or not isinstance(data.get("revoked"), dict)):
+                    raise ValueError("invalid sessions")
+                data["sessions"] = {key: row for key, row in data["sessions"].items()
+                                    if isinstance(row, dict) and _FIELDS <= row.keys()
+                                    and all(type(row[field]) is int for field in ("created_at", "last_seen", "expires"))}
+                data["revoked"] = {key: expires for key, expires in data["revoked"].items() if type(expires) is int}
+        except (OSError, ValueError, AttributeError, *(() if _msgspec is None else (_msgspec.DecodeError,))):
             # 读不出来就当作没有记录：新令牌一律不认，宁可重新登录也不放过已撤销的设备。
             data = _empty("")
         with _CACHE_LOCK:
@@ -301,6 +601,59 @@ class Sessions:
         with _CACHE_LOCK:
             _CACHE.pop(self.path, None)
         return True
+
+    def _schedule_touch(
+        self,
+        revision: str,
+        key: str,
+        *,
+        now_wall: float,
+        device: str = "",
+        network: str = "",
+        remote: bool = False,
+        client_info=None,
+    ) -> None:
+        """将 60 秒一次的 last_seen 落盘移出请求线程，同时更新内存覆层确保立即可见。"""
+        touch_key = (self.path, key)
+        with _CACHE_LOCK:
+            if touch_key in _TOUCHING:
+                return
+            _TOUCHING.add(touch_key)
+        try:
+            if client_info is not None:
+                info = client_info()
+                device = info.get("device", device)
+                network = info.get("network", network)
+                remote = bool(info.get("remote", remote))
+            stamp = int(now_wall)
+            with _CACHE_LOCK:
+                _PENDING_LAST_SEEN[touch_key] = (revision, stamp, device, network, remote)
+        except Exception:
+            with _CACHE_LOCK:
+                _TOUCHING.discard(touch_key)
+            raise
+
+        def _worker() -> None:
+            try:
+                def touch(data, _now):
+                    if key not in data["sessions"]:
+                        return False
+                    effective = max(int(_now), stamp)
+                    data["sessions"][key].update(
+                        last_seen=effective,
+                        device=device or data["sessions"][key]["device"],
+                        network=network,
+                        remote=remote,
+                    )
+                try:
+                    self._update(revision, touch, authoritative=False, timeout=0)
+                except OSError:
+                    pass
+            finally:
+                with _CACHE_LOCK:
+                    _TOUCHING.discard(touch_key)
+
+        run_background(_worker)
 
     @staticmethod
     def _row(now: float, expires: int, device: str, network: str, remote: bool, legacy: bool) -> dict:
@@ -336,31 +689,16 @@ class Sessions:
             except OSError:
                 pass
             return True
-        if time.time() - row["last_seen"] >= ACTIVITY_INTERVAL:
-            touch_key = (self.path, key)
-            with _CACHE_LOCK:
-                if touch_key in _TOUCHING:
-                    return True
-                _TOUCHING.add(touch_key)
-            try:
-                if client_info is not None:
-                    info = client_info()
-                    device = info.get("device", device)
-                    network = info.get("network", network)
-                    remote = bool(info.get("remote", remote))
-
-                def touch(data, now):
-                    if key not in data["sessions"]:
-                        return False
-                    data["sessions"][key].update(last_seen=int(now), device=device or data["sessions"][key]["device"],
-                                                 network=network, remote=remote)
-                try:
-                    self._update(revision, touch, authoritative=False, timeout=0)
-                except OSError:
-                    pass
-            finally:
-                with _CACHE_LOCK:
-                    _TOUCHING.discard(touch_key)
+        now_wall = time.time()
+        last_seen = row["last_seen"]
+        pending = _PENDING_LAST_SEEN.get((self.path, key))
+        if pending is not None and pending[0] == revision:
+            last_seen = max(last_seen, pending[1])
+        if now_wall - last_seen >= ACTIVITY_INTERVAL:
+            self._schedule_touch(
+                revision, key, now_wall=now_wall, device=device, network=network, remote=remote,
+                client_info=client_info,
+            )
         return True
 
     def rows(self, revision: str, current: str = "") -> list[dict]:
@@ -368,10 +706,25 @@ class Sessions:
         if data["revision"] != revision:
             return []
         now = time.time()
-        rows = [{"id": row["id"], "device": _current_device(row["device"]), "network": row["network"], "remote": row["remote"],
-                 "created_at": row["created_at"], "last_seen": row["last_seen"], "expires": row["expires"],
-                 "legacy": row["legacy"], "current": key == current}
-                for key, row in data["sessions"].items() if row["expires"] > now]
+        rows = []
+        for key, row in data["sessions"].items():
+            if row["expires"] <= now:
+                continue
+            last_seen = row["last_seen"]
+            device = row["device"]
+            network = row["network"]
+            remote = row["remote"]
+            pending = _PENDING_LAST_SEEN.get((self.path, key))
+            if pending is not None and pending[0] == revision and pending[1] >= last_seen:
+                last_seen = pending[1]
+                device = pending[2] or device
+                network = pending[3]
+                remote = pending[4]
+            rows.append({
+                "id": row["id"], "device": _current_device(device), "network": network, "remote": remote,
+                "created_at": row["created_at"], "last_seen": last_seen, "expires": row["expires"],
+                "legacy": row["legacy"], "current": key == current,
+            })
         return sorted(rows, key=lambda row: (not row["current"], -row["last_seen"]))
 
     def revoke(self, revision: str, *, session_id: str = "", keep: str = "") -> int:
@@ -389,7 +742,16 @@ class Sessions:
                         data["revoked"][key] = row["expires"]
             return bool(removed)
         self._update(revision, change, authoritative=False)
+        if removed:
+            with _CACHE_LOCK:
+                for key in removed:
+                    _PENDING_LAST_SEEN.pop((self.path, key), None)
+            invalidate_auth_cache(self.path.parent)
         return len(removed)
 
     def reset(self, revision: str) -> None:
         self._update(revision, lambda data, now: data.update(_empty(revision)), authoritative=True)
+        with _CACHE_LOCK:
+            for key in [k for k in _PENDING_LAST_SEEN if k[0] == self.path]:
+                _PENDING_LAST_SEEN.pop(key, None)
+        invalidate_auth_cache(self.path.parent)
