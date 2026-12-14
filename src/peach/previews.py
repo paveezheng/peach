@@ -7,15 +7,16 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from .smb_media import input_url, SmbResource
+from .smb_media import SmbResource
 from contextlib import nullcontext
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
 
 from . import brand_marks, artifact_rules, upgrade_rules
 from .ffmpeg import FFmpegResolver
 from .fsutil import atomic_path
 from .media import normalized_path
+from .media_executors import HOT_MEDIA_CACHE, media_cpu_pool, stat_token
 from .metadata import RelayableError
 from .repository import LedgerRepository
 
@@ -176,6 +177,62 @@ class PreviewService:
         self._logo_dir_cache: tuple[int, dict[str, Path]] | None = None
         self._logo_ct_cache: dict[tuple[str, int, int, int], str] = {}
 
+    @staticmethod
+    def _crop_poster_pillow(source: Path, col: int, row: int, temporary: Path) -> None:
+        """进程内 Pillow 裁切九宫格单格：精确对齐 FFmpeg `crop=iw/3:ih/3:iw/3*col:ih/3*row,scale='min(640,iw)':-2`。"""
+        try:
+            with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
+                iw, ih = opened.size
+                cw, ch = iw // 3, ih // 3
+                if cw <= 0 or ch <= 0:
+                    raise _unavailable("ffmpegFailed")
+                x0, y0 = cw * col, ch * row
+                cell_img = opened.crop((x0, y0, x0 + cw, y0 + ch))
+                if cell_img.mode not in {"RGB", "L"}:
+                    cell_img = cell_img.convert("RGB")
+                if cw > 640:
+                    target_h = max(2, int(round(ch * 640 / cw)) & ~1)
+                    cell_img = cell_img.resize((640, target_h), Image.Resampling.LANCZOS)
+                cell_img.save(temporary, "JPEG", quality=88, optimize=True)
+        except PreviewUnavailable:
+            raise
+        except (OSError, ValueError, Image.DecompressionBombError, Image.UnidentifiedImageError) as exc:
+            raise _unavailable("ffmpegFailed") from exc
+
+    @staticmethod
+    def _crop_avatar_pillow(source: Path, temporary: Path) -> None:
+        """进程内单次解码选亮格并裁 160×160：替代最多 12 次 FFmpeg 进程启动与临时文件落盘。"""
+        try:
+            with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
+                opened.load()
+                iw, ih = opened.size
+                cw, ch = iw // 3, ih // 3
+                if cw <= 0 or ch <= 0:
+                    raise _unavailable("avatarFailed")
+                best_img: Image.Image | None = None
+                best_brightness = -1.0
+                for col, row in ((1, 1), (0, 0), (1, 2), (2, 0), (0, 2), (2, 2)):
+                    x0, y0 = cw * col, ch * row
+                    cropped = opened.crop((x0, y0, x0 + cw, y0 + ch))
+                    if cropped.mode != "RGB":
+                        cropped = cropped.convert("RGB")
+                    fitted = ImageOps.fit(cropped, (160, 160), method=Image.Resampling.LANCZOS)
+                    brightness = float(ImageStat.Stat(fitted.convert("L")).mean[0])
+                    if brightness > best_brightness:
+                        best_img = fitted
+                        best_brightness = brightness
+                    if brightness >= 60:
+                        break
+                if best_img is None:
+                    raise _unavailable("avatarFailed")
+                if best_brightness < 12:
+                    raise _unavailable("snapshotTooDark")
+                best_img.save(temporary, "JPEG", quality=88, optimize=True)
+        except PreviewUnavailable:
+            raise
+        except (OSError, ValueError, Image.DecompressionBombError, Image.UnidentifiedImageError) as exc:
+            raise _unavailable("avatarFailed") from exc
+
     def poster(self, asset_id: int, cell: int = 4) -> Path:
         cell = max(0, min(8, cell))
         destination = self.poster_root / f"{asset_id}_{cell}.jpg"
@@ -185,7 +242,6 @@ class PreviewService:
         source = self._snapshot(asset_id)
         if artifact_rules.current(destination, source=source):
             return destination
-        ffmpeg = self._ffmpeg()
         col, row = cell % 3, cell // 3
         self.poster_root.mkdir(parents=True, exist_ok=True)
         with _generate_lock(destination):
@@ -194,15 +250,12 @@ class PreviewService:
                 return destination
             stamp = artifact_rules.fingerprint(source)
             with atomic_path(destination) as temporary:
-                self._run([
-                    str(ffmpeg), "-y", "-v", "error", "-i", input_url(source),
-                    "-vf", f"crop=iw/3:ih/3:iw/3*{col}:ih/3*{row},scale='min(640,iw)':-2",
-                    "-q:v", "4", str(temporary),
-                ])
+                self._crop_poster_pillow(source, col, row, temporary)
                 if stamp != artifact_rules.fingerprint(source):
                     raise _unavailable('snapshotChanged')
             if not artifact_rules.remember(destination, source=source, source_fingerprint=stamp):
                 raise _unavailable('snapshotChanged')
+            HOT_MEDIA_CACHE.invalidate_path(destination)
         return destination
 
     def avatar(self, asset_id: int) -> Path:
@@ -216,50 +269,19 @@ class PreviewService:
             raise
         if artifact_rules.current(destination, source=source):
             return destination
-        ffmpeg = self._ffmpeg()
         self.avatar_root.mkdir(parents=True, exist_ok=True)
-        candidates: list[tuple[Path, float]] = []
         with _generate_lock(destination):
             source = self._snapshot(asset_id)
             if artifact_rules.current(destination, source=source):
                 return destination
             stamp = artifact_rules.fingerprint(source)
-            try:
-                for col, row in ((1, 1), (0, 0), (1, 2), (2, 0), (0, 2), (2, 2)):
-                    temporary = destination.with_name(f"{destination.stem}.{col}{row}.tmp.jpg")
-                    self._run([
-                        str(ffmpeg), "-y", "-v", "error", "-i", input_url(source),
-                        "-vf", f"crop=iw/3:ih/3:iw/3*{col}:ih/3*{row},"
-                               "scale=160:160:force_original_aspect_ratio=increase,crop=160:160",
-                        "-q:v", "4", str(temporary),
-                    ])
-                    try:
-                        raw = subprocess.run(
-                            [str(ffmpeg), "-v", "error", "-i", str(temporary), "-vf", "scale=1:1",
-                             "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-                            capture_output=True, timeout=20, check=False,
-                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                        ).stdout
-                    except (OSError, subprocess.TimeoutExpired):
-                        raw = b""
-                    brightness = float(raw[0]) if raw else 0.0
-                    candidates.append((temporary, brightness))
-                    if brightness >= 60:
-                        break
-                if not candidates:
-                    raise _unavailable("avatarFailed")
-                best, brightness = max(candidates, key=lambda item: item[1])
-                if brightness < 12:
-                    raise _unavailable("snapshotTooDark")
+            with atomic_path(destination) as temporary:
+                self._crop_avatar_pillow(source, temporary)
                 if stamp != artifact_rules.fingerprint(source):
                     raise _unavailable('avatarSnapshotChanged')
-                os.replace(best, destination)
-                if not artifact_rules.remember(destination, source=source, source_fingerprint=stamp):
-                    raise _unavailable('avatarSnapshotChanged')
-            finally:
-                for path, _ in candidates:
-                    if path.exists() and path != destination:
-                        path.unlink(missing_ok=True)
+            if not artifact_rules.remember(destination, source=source, source_fingerprint=stamp):
+                raise _unavailable('avatarSnapshotChanged')
+            HOT_MEDIA_CACHE.invalidate_path(destination)
         return destination
 
     def _logo_listing(self) -> dict[str, Path]:
@@ -420,8 +442,21 @@ class PreviewService:
             raise _unavailable("entityImageUnavailable")
         content_type = "image/jpeg"
         sidecar = Path(str(path) + ".ct")
-        if sidecar.is_file():
-            detected = sidecar.read_text(encoding="utf-8").strip().split(";")[0]
+        try:
+            st = sidecar.stat()
+        except OSError:
+            st = None
+        if st is not None:
+            key = (str(sidecar), st.st_mtime_ns, st.st_size, st.st_ino)
+            detected = self._logo_ct_cache.get(key)
+            if detected is None:
+                try:
+                    detected = sidecar.read_text(encoding="utf-8").strip().split(";")[0]
+                except OSError:
+                    detected = ""
+                if len(self._logo_ct_cache) >= 512:
+                    self._logo_ct_cache.clear()
+                self._logo_ct_cache[key] = detected
             content_type = detected or content_type
         return path, content_type
 
@@ -492,17 +527,21 @@ class PhotoThumbnailService:
         except OSError:
             return None
 
-    def _remember_verified(self, asset_id: int, destination: Path) -> None:
+    def _target(self, asset_id: int, *, webp: bool = False) -> Path:
+        return self.root / f"{asset_id}.{'webp' if webp else 'jpg'}"
+
+    def _remember_verified(self, asset_id: int, destination: Path, *, webp: bool = False) -> None:
         state = self._local_state(destination)
         if state is None:
             return
+        cache_key = (asset_id, webp) if webp else asset_id
         with self._verified_lock:
-            self._verified[asset_id] = (self.clock(), state)
-            self._verified.move_to_end(asset_id)
+            self._verified[cache_key] = (self.clock(), state)
+            self._verified.move_to_end(cache_key)
             while len(self._verified) > PHOTO_VERIFIED_LIMIT:
                 self._verified.popitem(last=False)
 
-    def cached(self, asset_id: int, *, offline: bool = False) -> Path | None:
+    def cached(self, asset_id: int, *, offline: bool = False, webp: bool = False) -> Path | None:
         """已经缩好的那一份，没有就是 None。
 
         以签名记录的本地源路径复验文件代际，不读取图像正文。
@@ -511,9 +550,10 @@ class PhotoThumbnailService:
         核对过源文件之后 `PHOTO_SOURCE_RECHECK` 秒内，缩略图与签名两份本地文件没变就直接命中，
         不再回源：图片墙一屏几十张，每张都 stat 一次网盘原图就是几十趟网络往返。
         """
-        destination = self.root / f"{asset_id}.jpg"
+        destination = self._target(asset_id, webp=webp)
+        cache_key = (asset_id, webp) if webp else asset_id
         with self._verified_lock:
-            seen = self._verified.get(asset_id)
+            seen = self._verified.get(cache_key)
         if (seen is not None and self.clock() - seen[0] < PHOTO_SOURCE_RECHECK
                 and self._local_state(destination) == seen[1]):
             return destination
@@ -521,10 +561,10 @@ class PhotoThumbnailService:
                                       allow_unavailable_source=True, check_source=not offline):
             return None
         if not offline:
-            self._remember_verified(asset_id, destination)
+            self._remember_verified(asset_id, destination, webp=webp)
         return destination
 
-    def thumbnail(self, asset_id: int, source: Path) -> Path:
+    def thumbnail(self, asset_id: int, source: Path, *, webp: bool = False) -> Path:
         """缩好的那一份，没有就当场缩。读原图带期限：网盘答不上时报取不到，不挂住图片墙的请求。
 
         期限按「生成缩略图」单独分组，一张大图读得慢只拖住同一挂载上的其它缩图，不连带播放。
@@ -532,15 +572,15 @@ class PhotoThumbnailService:
         from . import media_io
         try:
             destination = media_io.bounded(("photo-thumbnail", media_io.mount_key(source)),
-                                           self._thumbnail, asset_id, source,
+                                           self._thumbnail, asset_id, source, webp,
                                            timeout=PHOTO_THUMBNAIL_TIMEOUT)
         except TimeoutError as exc:
             raise _unavailable("photoThumbnailFailed") from exc
-        self._remember_verified(asset_id, destination)
+        self._remember_verified(asset_id, destination, webp=webp)
         return destination
 
-    def _thumbnail(self, asset_id: int, source: Path) -> Path:
-        destination = self.root / f"{asset_id}.jpg"
+    def _thumbnail(self, asset_id: int, source: Path, webp: bool = False) -> Path:
+        destination = self._target(asset_id, webp=webp)
         if artifact_rules.current(destination, source=source):
             return destination
         self.root.mkdir(parents=True, exist_ok=True)
@@ -551,15 +591,20 @@ class PhotoThumbnailService:
                 stamp = artifact_rules.fingerprint(source)
                 with atomic_path(destination) as temporary:
                     with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
+                        _draft_jpeg(opened, self.width)
                         image = ImageOps.exif_transpose(opened)
                         if image.mode not in {"RGB", "L"}:
                             image = image.convert("RGB")
                         image.thumbnail((self.width, self.width * 8), Image.LANCZOS)
-                        image.save(temporary, "JPEG", quality=82, optimize=True)
+                        if webp:
+                            image.save(temporary, "WEBP", quality=82, method=2)
+                        else:
+                            image.save(temporary, "JPEG", quality=82, optimize=True)
                     if stamp != artifact_rules.fingerprint(source):
                         raise _unavailable('photoChanged')
                 if not artifact_rules.remember(destination, source=source, source_fingerprint=stamp):
                     raise _unavailable('photoChanged')
+                HOT_MEDIA_CACHE.invalidate_path(destination)
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
                 raise _unavailable("photoThumbnailFailed") from exc
         return destination
@@ -615,6 +660,34 @@ def cover_thumb_root(cover_root: Path) -> Path:
     return cover_root.parent / "cover-thumbs"
 
 
+def _draft_jpeg(opened: Image.Image, target_edge: int) -> None:
+    """EXIF 安全的 libjpeg IDCT 预缩解码：按长边保留至少 1.15x 过采样后再交给 Lanczos。"""
+    if opened.format != "JPEG":
+        return
+    iw, ih = opened.size
+    longest = max(iw, ih)
+    if longest <= target_edge * 2:
+        return
+    scale = (target_edge * 1.15) / longest
+    try:
+        opened.draft("RGB", (max(1, int(iw * scale)), max(1, int(ih * scale))))
+    except (OSError, ValueError):
+        pass
+
+
+def prewarm_cover_thumb(cover_root: Path, key: str, source: Path) -> None:
+    """封面落盘后异步预热 800px 卡片起始档（thumb=2），请求到达前即已落盘。"""
+    service = DerivedImageService(
+        cover_thumb_root(cover_root),
+        edge=COVER_SMALL_THUMB_EDGE,
+        quality=COVER_SMALL_THUMB_QUALITY,
+    )
+    try:
+        media_cpu_pool().submit(service.thumbnail, key, source)
+    except RuntimeError:
+        pass
+
+
 class DerivedImageService:
     """原件的缩小派生件：实体图给索引页，封面给卡片网格。
     所以索引页取的是这里缩好的一份，资料页照旧取原件。封面同理，详情与裁切取原件。
@@ -633,10 +706,61 @@ class DerivedImageService:
         self.edge = edge
         self.quality = quality
         self.capacity_guard = None
+        #: `(destination_str) -> (dest_stat_token, source_stat_token)`，避免热路径反复解析 `.rule`。
+        self._verified: OrderedDict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] = OrderedDict()
+        self._verified_lock = threading.Lock()
 
     def path_for(self, key: str) -> Path:
         from .upgrade_rules import PREVIEWS
         return self.root / f"{key}.{self.edge}.{self.quality}.{PREVIEWS}.webp"
+
+    def _remember_fast(self, destination: Path, source: Path) -> None:
+        if isinstance(source, SmbResource):
+            return
+        try:
+            d_tok = stat_token(destination.stat())
+            s_tok = stat_token(source.stat())
+        except OSError:
+            return
+        key = os.fspath(destination)
+        with self._verified_lock:
+            self._verified[key] = (d_tok, s_tok)
+            self._verified.move_to_end(key)
+            while len(self._verified) > PHOTO_VERIFIED_LIMIT:
+                self._verified.popitem(last=False)
+
+    def fast_cached(
+        self,
+        key: str,
+        source: Path,
+        *,
+        source_stat: os.stat_result | None = None,
+    ) -> tuple[Path, os.stat_result, tuple[int, int, int]] | None:
+        """热路径快速校验：仅凭目标与源文件的 `(mtime_ns, size, ino)` 命中，省去 `.rule` 读取与 JSON 解析。"""
+        if isinstance(source, SmbResource):
+            return None
+        destination = self.path_for(key)
+        try:
+            st_dest = destination.stat()
+            st_src = source_stat if source_stat is not None else source.stat()
+        except OSError:
+            return None
+        d_tok = stat_token(st_dest)
+        s_tok = stat_token(st_src)
+        dest_key = os.fspath(destination)
+        with self._verified_lock:
+            seen = self._verified.get(dest_key)
+            if seen == (d_tok, s_tok):
+                self._verified.move_to_end(dest_key)
+                return destination, st_dest, s_tok
+        if artifact_rules.current(destination, source=source):
+            with self._verified_lock:
+                self._verified[dest_key] = (d_tok, s_tok)
+                self._verified.move_to_end(dest_key)
+                while len(self._verified) > PHOTO_VERIFIED_LIMIT:
+                    self._verified.popitem(last=False)
+            return destination, st_dest, s_tok
+        return None
 
     def thumbnail(self, key: str, source: Path) -> Path | None:
         """这个实体图的索引页派生件；缩不出来就是 None。
@@ -644,8 +768,12 @@ class DerivedImageService:
         None 而不是抛出：派生只是省流量，缺了它页面照样能显示，调用方退回原件即可。
         矢量实体图走的就是这条路——PIL 打不开 SVG，而它本来也不需要缩。
         """
+        fast = self.fast_cached(key, source)
+        if fast is not None:
+            return fast[0]
         destination = self.path_for(key)
         if artifact_rules.current(destination, source=source):
+            self._remember_fast(destination, source)
             return destination
         if self.capacity_guard is not None:
             from .jobs import DiskSpaceDenied
@@ -657,21 +785,25 @@ class DerivedImageService:
         try:
             with _generate_lock(destination):
                 if artifact_rules.current(destination, source=source):
+                    self._remember_fast(destination, source)
                     return destination
                 stamp = artifact_rules.fingerprint(source)
                 with atomic_path(destination) as temporary:
                     with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
+                        _draft_jpeg(opened, self.edge)
                         image = ImageOps.exif_transpose(opened)
                         if image.mode not in {"RGB", "L"}:
                             image = image.convert("RGB")
                         # `thumbnail` 只缩不放：本来就比这一档小的图原样重编码，不上采样。
                         image.thumbnail((self.edge, self.edge), Image.LANCZOS)
                         image.save(temporary, ENTITY_THUMB_FORMAT,
-                                   quality=self.quality, method=4)
+                                   quality=self.quality, method=2)
                     if stamp != artifact_rules.fingerprint(source):
                         raise ValueError('image changed during thumbnail generation')
                 if not artifact_rules.remember(destination, source=source, source_fingerprint=stamp):
                     return None
+                HOT_MEDIA_CACHE.invalidate_path(destination)
+                self._remember_fast(destination, source)
         except (OSError, ValueError, Image.DecompressionBombError,
                 Image.UnidentifiedImageError):
             return None
