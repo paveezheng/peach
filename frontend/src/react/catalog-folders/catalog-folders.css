@@ -9,8 +9,8 @@ body[data-folder-browse] #catalogFoldersTree .folder-tree-scroller{max-height:no
 .folder-children{display:flex;flex-wrap:wrap;gap:4px}
 .folder-children>button{max-width:100%}
 .entity-folder-workspace[data-folder-browse]{display:grid;grid-template-columns:224px minmax(0,1fr);gap:24px;align-items:start}
-.entity-folder-workspace>[data-folder-tree-host]{position:sticky;top:var(--folder-sticky-top);min-width:0}
-.entity-folder-workspace .catalog-folder-navigation{max-height:var(--folder-available-height)}
+.entity-folder-workspace>[data-folder-tree-host]{position:sticky;top:var(--folder-sticky-top,calc(var(--topH) + 16px));min-width:0}
+.entity-folder-workspace>[data-folder-tree-host] .catalog-folder-navigation{max-height:var(--folder-available-height,calc(100dvh - var(--folder-sticky-top,calc(var(--topH) + 16px)) - 16px))}
 [data-folder-header-host]{margin-bottom:20px}
 .folder-crumb-name{display:block;max-width:180px;overflow:hidden;text-overflow:ellipsis}
 .folder-tree-scroller{min-height:0;max-height:calc(100dvh - var(--topH) - 124px);overflow:auto;overscroll-behavior:contain;scroll-padding-block:4px}
