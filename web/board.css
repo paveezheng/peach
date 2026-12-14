@@ -293,7 +293,7 @@ html.board-high-contrast .board-filter-frame.board-filter-frame.board-filter-fra
 
 .configfieldset.configfieldset:not([data-fieldset-type])>.geist-fieldset-footer,.cleanupfieldset.cleanupfieldset>.geist-fieldset-footer{background:var(--board-card-foot)}
 
-.gridstack .card .pic{--pic-radius:var(--surface-radius)}
+.gridstack .card .pic{--pic-radius:var(--surface-radius);border-radius:var(--surface-radius)}
 .top{isolation:isolate}
 body.board-scrolled .top{box-shadow:none;border-bottom:0}
 /* 吸顶那一刻这块板离开纸面往上抬一档，三层影跟着加重：它盖住内容滚过去，两层之间

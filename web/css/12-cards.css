@@ -111,7 +111,7 @@ h2[data-page-title]{margin:0;font:var(--board-title)}
 /* 空闲卡片直接由原生 `border-radius + overflow: clip` 裁圆角，零离屏 RenderPass；图就绪且非黑边信箱时底色转透明，
    悬停视频播放或微光淡出帧再按需启用单次蒙版裁切，避免浅色四角透黑。 */
 .pic{--pic-radius:var(--badge-radius);position:relative;aspect-ratio:var(--card-ratio,16/9);background:var(--color-background-quaternary-default);
-  border-radius:var(--pic-radius);overflow:clip;display:flex;align-items:center;justify-content:center}
+  border-radius:var(--badge-radius);overflow:clip;display:flex;align-items:center;justify-content:center}
 .pic[data-art-ready]:not([data-letterbox]){background:transparent}
 .pic[data-letterbox]{background:#000}
 .pic[data-art-fading],.card:hover .pic:has(>video.hv){clip-path:inset(0 round var(--pic-radius));mask-image:linear-gradient(#000 0 0)}
