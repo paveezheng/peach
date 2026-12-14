@@ -395,3 +395,51 @@ class RenderDevicePreparationTests(unittest.TestCase):
                 docker_vaapi.prepare('/dev/dri/renderD128', 0)
         chown.assert_called_once_with('/dev/dri/renderD128', 0, 1027)
         chmod.assert_called_once_with('/dev/dri/renderD128', 0o660)
+
+
+class AsgiTransportSelectionTests(unittest.TestCase):
+    def test_keep_alive_default_and_backend_selection_order(self):
+        import os
+        import socket
+        from peach import listening
+
+        self.assertEqual(listening.DEFAULT_KEEP_ALIVE_SECONDS, 65)
+        self.assertEqual(listening.DEFAULT_H2_MAX_STREAMS, 200)
+        self.assertEqual(listening.select_server_backend(sock=None, tls=True), "uvicorn")
+
+        sock = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        self.assertEqual(listening.select_server_backend(sock=sock, tls=False, preference="uvicorn"), "uvicorn")
+        if os.name != "nt" and listening._has_module("granian"):
+            self.assertEqual(listening.select_server_backend(sock=sock, tls=True, preference="auto"), "granian")
+        if listening._has_module("hypercorn"):
+            self.assertEqual(listening.select_server_backend(sock=sock, tls=True, preference="hypercorn"), "hypercorn")
+            with patch.object(listening, "_has_module", side_effect=lambda name: name == "hypercorn"):
+                self.assertEqual(listening.select_server_backend(sock=sock, tls=True, preference="auto"), "hypercorn")
+                self.assertEqual(listening.select_server_backend(sock=sock, tls=False, preference="auto"), "uvicorn")
+
+    def test_granian_and_hypercorn_configs_enable_http2_and_65s_keep_alive(self):
+        import os
+        import socket
+        from peach import listening
+
+        sock = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+
+        async def dummy_app(_scope, _receive, _send):
+            pass
+
+        if os.name != "nt" and listening._has_module("granian"):
+            from granian.constants import HTTPModes
+            server = listening.build_granian_server(dummy_app, sock)
+            self.assertEqual(server.http, HTTPModes.auto)
+            self.assertEqual(server.http2_settings.max_concurrent_streams, 200)
+            self.assertGreaterEqual(server.http1_settings.header_read_timeout, 65000)
+
+        if listening._has_module("hypercorn"):
+            cfg = listening.build_hypercorn_config(sock)
+            self.assertEqual(cfg.alpn_protocols, ["h2", "http/1.1"])
+            self.assertEqual(cfg.keep_alive_timeout, 65.0)
+            self.assertEqual(cfg.h2_max_concurrent_streams, 200)
+            if cfg.bind and cfg.bind[0].startswith("fd://"):
+                os.close(int(cfg.bind[0][5:]))

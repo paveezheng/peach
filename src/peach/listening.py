@@ -279,11 +279,10 @@ def build_granian_server(wrapped_app, sock: socket.socket, *, keep_alive: int = 
     ssl_keyfile = options.get("ssl_keyfile")
     host = str(sock.getsockname()[0])
     port = int(sock.getsockname()[1])
-    dup_fd = os.dup(sock.fileno())
 
     class _PreboundGranianServer(EmbedServer):
         def _init_shared_socket(self):
-            self._shd = SocketHolder(dup_fd, False)
+            self._shd = SocketHolder(os.dup(sock.fileno()), False)
             self._sfd = self._shd.get_fd()
             self._ssp = None
 
