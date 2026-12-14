@@ -1,4 +1,4 @@
-@import url('/vendor/inter/5.3.0/index.css');
+/* Inter 字体声明已提前到 `web/index.html` 并行预加载，避免 `@import` 瀑布阻塞首帧。 */
 /* Translucent navigation experiment, using browser-native backdrop compositing. */
 /* 底色薄到能看见身后的东西在动，可读性交给 `--glass-lume`：Apple 的 regular 变体
    「blurs and adjusts the luminosity of background content」，压暗（暗色）或提亮（浅色）
@@ -44,9 +44,9 @@
    那一档主题色；用户挑了光晕配色之后，页面把前两枚光晕的颜色写到根上，每一块玻璃跟着
    换色相，尺寸、alpha 与轨迹一概不动。alpha 写成 `color-mix` 的百分比而不是颜色里的
    第四个通道，是因为用户给的是不带透明度的色号，而这两团的浓淡是这块材质自己的事。 */
-:root{--glass-fill:rgba(252,253,255,.32);--glass-rim:rgba(255,255,255,.72);--glass-low:rgba(70,80,100,.1);--glass-text:#1d2129;--glass-shadow:0 1px 2px #1118270f,0 8px 18px #11182714,0 24px 48px #11182710;--glass-lift:0 2px 4px #11182714,0 12px 26px #1118271f,0 30px 60px #11182717;--glass-sheen:rgba(255,255,255,.5);--glass-lume:brightness(1.32) saturate(.5);--glass-pick:brightness(1.1) saturate(1.1);--glass-pick-fill:rgba(255,255,255,.52);--glass-pick-shadow:0 1px 2px #1118270f,0 4px 10px #11182714;--glass-native-a:#ffffff;--glass-native-b:#ffffff;--glass-tint-a:var(--glass-native-a);--glass-tint-b:var(--glass-native-b);--glass-drift-a:radial-gradient(20% 20% at 50% 50%,color-mix(in srgb,var(--glass-tint-a) 10%,transparent),color-mix(in srgb,var(--glass-tint-a) 5%,transparent) 42%,transparent 72%);--glass-drift-b:radial-gradient(26% 26% at 50% 50%,color-mix(in srgb,var(--glass-tint-b) 8%,transparent),color-mix(in srgb,var(--glass-tint-b) 4%,transparent) 44%,transparent 74%)}
-:root[data-theme="dark"]{--glass-fill:rgba(24,27,33,.24);--glass-rim:rgba(255,255,255,.2);--glass-low:rgba(255,255,255,.05);--glass-text:#eceef3;--glass-shadow:0 1px 2px #00000047,0 10px 22px #00000038,0 28px 56px #0000002b;--glass-lift:0 2px 4px #00000052,0 14px 30px #00000047,0 34px 68px #00000038;--glass-sheen:rgba(230,239,255,.1);--glass-lume:brightness(.5) contrast(1.1);--glass-pick:brightness(1.7) saturate(1.15);--glass-pick-fill:rgba(255,255,255,.13);--glass-pick-shadow:0 1px 2px #00000024,0 6px 14px #0000001f}
-@media(prefers-color-scheme:dark){:root:not([data-theme]){--glass-fill:rgba(24,27,33,.24);--glass-rim:rgba(255,255,255,.2);--glass-low:rgba(255,255,255,.05);--glass-text:#eceef3;--glass-shadow:0 1px 2px #00000047,0 10px 22px #00000038,0 28px 56px #0000002b;--glass-lift:0 2px 4px #00000052,0 14px 30px #00000047,0 34px 68px #00000038;--glass-sheen:rgba(230,239,255,.1);--glass-lume:brightness(.5) contrast(1.1);--glass-pick:brightness(1.7) saturate(1.15);--glass-pick-fill:rgba(255,255,255,.13);--glass-pick-shadow:0 1px 2px #00000024,0 6px 14px #0000001f}}
+:root{--glass-fill:rgba(252,253,255,.32);--glass-page-base:#ffffff;--glass-rim:rgba(255,255,255,.72);--glass-low:rgba(70,80,100,.1);--glass-text:#1d2129;--glass-shadow:0 1px 2px #1118270f,0 8px 18px #11182714,0 24px 48px #11182710;--glass-lift:0 2px 4px #11182714,0 12px 26px #1118271f,0 30px 60px #11182717;--glass-sheen:rgba(255,255,255,.5);--glass-lume:brightness(1.32) saturate(.5);--glass-pick:brightness(1.1) saturate(1.1);--glass-pick-fill:rgba(255,255,255,.52);--glass-pick-shadow:0 1px 2px #1118270f,0 4px 10px #11182714;--glass-native-a:#ffffff;--glass-native-b:#ffffff;--glass-tint-a:var(--glass-native-a);--glass-tint-b:var(--glass-native-b);--glass-drift-a:radial-gradient(20% 20% at 50% 50%,color-mix(in srgb,var(--glass-tint-a) 10%,transparent),color-mix(in srgb,var(--glass-tint-a) 5%,transparent) 42%,transparent 72%);--glass-drift-b:radial-gradient(26% 26% at 50% 50%,color-mix(in srgb,var(--glass-tint-b) 8%,transparent),color-mix(in srgb,var(--glass-tint-b) 4%,transparent) 44%,transparent 74%)}
+:root[data-theme="dark"]{--glass-fill:rgba(24,27,33,.24);--glass-page-base:#000000;--glass-rim:rgba(255,255,255,.2);--glass-low:rgba(255,255,255,.05);--glass-text:#eceef3;--glass-shadow:0 1px 2px #00000047,0 10px 22px #00000038,0 28px 56px #0000002b;--glass-lift:0 2px 4px #00000052,0 14px 30px #00000047,0 34px 68px #00000038;--glass-sheen:rgba(230,239,255,.1);--glass-lume:brightness(.5) contrast(1.1);--glass-pick:brightness(1.7) saturate(1.15);--glass-pick-fill:rgba(255,255,255,.13);--glass-pick-shadow:0 1px 2px #00000024,0 6px 14px #0000001f}
+@media(prefers-color-scheme:dark){:root:not([data-theme]){--glass-fill:rgba(24,27,33,.24);--glass-page-base:#000000;--glass-rim:rgba(255,255,255,.2);--glass-low:rgba(255,255,255,.05);--glass-text:#eceef3;--glass-shadow:0 1px 2px #00000047,0 10px 22px #00000038,0 28px 56px #0000002b;--glass-lift:0 2px 4px #00000052,0 14px 30px #00000047,0 34px 68px #00000038;--glass-sheen:rgba(230,239,255,.1);--glass-lume:brightness(.5) contrast(1.1);--glass-pick:brightness(1.7) saturate(1.15);--glass-pick-fill:rgba(255,255,255,.13);--glass-pick-shadow:0 1px 2px #00000024,0 6px 14px #0000001f}}
 :root{
   --glass-control-subtle:light-dark(rgb(29 33 41 / .06),rgb(236 238 243 / .08));
   --glass-control-hover:light-dark(rgb(29 33 41 / .09),rgb(236 238 243 / .12));
@@ -82,9 +82,9 @@
    叠白是在底色和白之间插值，永远到不了白之上。浅色那档的饱和合起来仍是 160%×.5；暗色主体
    本来就是压暗，只换选中那块。 */
 @supports (font:-apple-system-body){
-  :root{--glass-fill:rgba(252,253,255,.62);--glass-lume:saturate(.5);--glass-pick:none;--glass-pick-fill:rgba(255,255,255,.72)}
-  :root[data-theme="dark"]{--glass-pick:none;--glass-pick-fill:rgba(255,255,255,.22)}
-  @media(prefers-color-scheme:dark){:root:not([data-theme]){--glass-pick:none;--glass-pick-fill:rgba(255,255,255,.22)}}
+  :root{--glass-fill:rgba(252,253,255,.62);--glass-page-base:var(--page);--glass-lume:saturate(.5);--glass-pick:none;--glass-pick-fill:rgba(255,255,255,.72)}
+  :root[data-theme="dark"]{--glass-page-base:#000000;--glass-pick:none;--glass-pick-fill:rgba(255,255,255,.22)}
+  @media(prefers-color-scheme:dark){:root:not([data-theme]){--glass-page-base:#000000;--glass-pick:none;--glass-pick-fill:rgba(255,255,255,.22)}}
 }
 /* 亮色玻璃用一蓝一灰两团反光建立色差，白色页面上也能辨认移动的光斑；两枚和默认那档
    灰雾配蓝同色，光晕关掉之后界面不会换成另一副色调。两团比深色那档大一圈、浓一档：
@@ -142,7 +142,7 @@
    侧栏抽屉和它里面的光晕层不挂这一层：抽屉的 `backdrop-filter` 带着 SVG 位移滤镜（`url(#peach-optic-…)`），
    它里面合成层上的位移每一帧都让主线程重新分层，首页实测静置三秒分层就占一秒多，比原来逐帧重画还贵。
    设置分区导航与收藏侧栏也不挂：它们自己是滚动容器，绝对定位的子层会跟着内容滚走。 */
-:is(.board-filter-frame,.entitycollectionhead,.top .search,.top>.ib,[data-glass-pane]):has(>[data-glass-drift]){
+:is(.board-filter-frame,.entitycollectionhead,.top .search,.top>.ib,.reviewcontrols,.reviewgroupbar,[data-glass-pane]):has(>[data-glass-drift]){
   background-size:0 0,0 0,auto!important;animation-name:none!important}
 :where(.top>.ib):has(>[data-glass-drift],>[data-glass-refract]){position:relative}
 /* 兄弟合成玻璃层：
@@ -186,7 +186,7 @@ html.board-high-contrast :is([data-glass-backdrop],[data-glass-refract]){display
 @supports not (backdrop-filter:blur(1px)){:is([data-glass-backdrop],[data-glass-refract]){display:none!important}}
 /* 同一枚按钮会被挪出顶栏（桌面上侧栏开关进抽屉标题行），那里它不是玻璃，这一层也不出。 */
 [data-glass-drift]{display:none}
-:is(.board-filter-frame,.entitycollectionhead,.top .search,.top>.ib,[data-glass-pane])>[data-glass-drift]{
+:is(.board-filter-frame,.entitycollectionhead,.top .search,.top>.ib,.reviewcontrols,.reviewgroupbar,[data-glass-pane])>[data-glass-drift]{
   display:block;position:absolute;inset:0;z-index:-2;overflow:hidden;border-radius:inherit;pointer-events:none}
 [data-glass-drift]>span{position:absolute;left:0;top:0;width:200%;height:200%;
   animation:calc(41s * var(--glow-drift-scale)) linear infinite;animation-play-state:var(--glow-idle-play,var(--glow-drift-play))}
@@ -293,7 +293,7 @@ html.board-high-contrast .board-filter-frame.board-filter-frame.board-filter-fra
 
 .configfieldset.configfieldset:not([data-fieldset-type])>.geist-fieldset-footer,.cleanupfieldset.cleanupfieldset>.geist-fieldset-footer{background:var(--board-card-foot)}
 
-.gridstack .card .pic{--pic-radius:var(--surface-radius)}
+.gridstack .card .pic{--pic-radius:var(--surface-radius);border-radius:var(--surface-radius)}
 .top{isolation:isolate}
 body.board-scrolled .top{box-shadow:none;border-bottom:0}
 /* 吸顶那一刻这块板离开纸面往上抬一档，三层影跟着加重：它盖住内容滚过去，两层之间
@@ -365,13 +365,10 @@ body #stats [data-section-items]>[aria-selected]:focus-visible{outline:2px solid
 .iconswitch[data-board-segments]{position:relative;display:inline-flex;align-items:center;gap:2px;padding:4px;border:0;border-radius:10px;background:var(--color-background-tertiary-default)}
 .iconswitch[data-board-segments]>label{position:relative;z-index:1;border:0;border-radius:6px}
 .iconswitch[data-board-segments]>label:has(input:checked){background:transparent;box-shadow:none}
-/* 换位走 `translate`，由 `moveGlidePane` 给同一段弹簧动作——这块底板和筛选条上那块
-   玻璃说的是同一件事，动法也只有一种。留给这里的只有尺寸：那是布局属性，交给过渡
-   平滑就够，跟着位移一起过冲会让它在停下之前先胖出去一圈。 */
+/* 换位与弹性拉伸全部交由 `moveGlidePane` 的合成线程 `translate` + `scale` 完成，避免逐帧 `width`/`height` 布局回流。 */
 .board-segment-thumb{position:absolute;left:0;top:0;pointer-events:none;border-radius:6px;
   will-change:translate,scale;background:var(--color-background-primary-default);box-shadow:var(--elevation-xs)}
-.board-segments-ready>.board-segment-thumb{
-  transition:width calc(var(--spring-pane-ms,200) * 1ms) ease,height calc(var(--spring-pane-ms,200) * 1ms) ease}
+.board-segments-ready>.board-segment-thumb{transition:none}
 @media(prefers-reduced-motion:reduce){.board-segments-ready>.board-segment-thumb{transition:none}}
 :root[data-theme="dark"]{--page:#111;--ground:#1c1c1c;--surface:#232323;--sunk:#171717;--ink:#fafafa;--ink-2:#d4d4d4;--muted:#a3a3a3;--line:#383838;--line-soft:#303030;--inset:#303030;--picked:#303030;--hover:rgba(255,255,255,.07);--tungsten:#60a5fa}
 /* 侧栏光晕由设置里的「侧栏光晕」一项决定开关：关掉时 --glow-strength 是 0，
@@ -818,11 +815,25 @@ body [data-settings-nav]{backdrop-filter:var(--glass-optic,blur(22px)) saturate(
 body [data-settings-nav]>[data-settings-glide]{backdrop-filter:var(--glass-pick)}
 @media(max-width:760px){body [data-shortcuts-categories]{backdrop-filter:var(--glass-optic,blur(22px)) saturate(160%) var(--glass-lume)}}
 /* 兄弟合成模式生效后，宿主只留外投影、不再自绘背景/模糊/重复内嵌高光边，也不建立 Backdrop Root；非定位宿主补 `z-index:0` 锁住负层叠子叶。 */
-body :is(.board-filter-frame.board-filter-frame.board-filter-frame,.entitycollectionhead.entitycollectionhead.entitycollectionhead,.top.top>.ib,[data-glass-pane],.peach-react :is([data-review-filter],[data-filter-glass],[data-selection-dock]))[data-optic-surface]{
+body :is(.board-filter-frame.board-filter-frame.board-filter-frame,.entitycollectionhead.entitycollectionhead.entitycollectionhead,.top.top>.ib,.reviewcontrols,.reviewgroupbar,[data-glass-pane],.peach-react :is([data-review-filter],[data-filter-glass],[data-selection-dock]))[data-optic-surface]{
   background:none;backdrop-filter:none;-webkit-backdrop-filter:none;animation:none;isolation:auto;box-shadow:var(--glass-shadow)}
 body :is(.board-filter-frame.board-filter-frame.board-filter-frame.board-is-stuck,.peach-react [data-filter-glass][data-stuck])[data-optic-surface]{
   box-shadow:var(--glass-lift)}
-:where(.top>.ib,.entitycollectionhead,[data-glass-pane]:not([data-filter-glass],[data-review-filter],[data-selection-dock]))[data-optic-surface]{position:relative;z-index:0}
+:where(.top>.ib,.entitycollectionhead,.reviewcontrols,.reviewgroupbar,[data-glass-pane]:not([data-filter-glass],[data-review-filter],[data-selection-dock]))[data-optic-surface]{position:relative;z-index:0}
+/* 桌面 `#drawer` 在无横向溢出条相交时的自适应旁路：
+   - `solid`（内容距抽屉右缘 >= 42px）：整面退回代数等价 `var(--glass-page-base)`，零 backdrop RenderPass；
+   - `edge`（距离 < 42px）：左侧 `width - 42px` 用实底，仅最右 42px 条带跑实时模糊与右缘折射（省 83.8% 填充率）。 */
+[data-sidebar-drawer][data-optic-surface="sibling"][data-drawer-backdrop="solid"]>[data-glass-backdrop][data-active]{
+  background:var(--glass-page-base);backdrop-filter:none;-webkit-backdrop-filter:none}
+[data-sidebar-drawer][data-optic-surface="sibling"][data-drawer-backdrop="edge"]{
+  background:linear-gradient(to right,var(--glass-page-base) calc(100% - 42px),transparent calc(100% - 42px))}
+[data-sidebar-drawer][data-optic-surface="sibling"][data-drawer-backdrop="edge"]>[data-glass-backdrop][data-active]{
+  left:auto;right:0;width:min(42px,100%);border-radius:0 var(--floating-radius) var(--floating-radius) 0;
+  backdrop-filter:var(--glass-edge-optic,var(--glass-optic,blur(14px)) saturate(160%) var(--glass-lume));
+  -webkit-backdrop-filter:var(--glass-edge-optic,var(--glass-optic,blur(14px)) saturate(160%) var(--glass-lume))}
+[data-sidebar-drawer][data-optic-surface="sibling"]:is([data-drawer-backdrop="solid"],[data-drawer-backdrop="edge"])>[data-glass-refract]{
+  backdrop-filter:none;-webkit-backdrop-filter:none}
+@media(max-width:760px){[data-shortcuts-sidebar]>:is([data-glass-backdrop],[data-glass-refract],[data-glass-drift]){display:none!important}}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
   body :is([data-settings-nav],[data-settings-nav]>[data-settings-glide],[data-shortcuts-categories]){backdrop-filter:none;-webkit-backdrop-filter:none}
   body .peach-react :is([data-review-filter],[data-filter-glass],[data-selection-dock]),

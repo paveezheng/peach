@@ -1,4 +1,4 @@
-body.peach-react:has([data-setup-page]) { margin: 0; box-sizing: border-box; }
+body.peach-react { margin: 0; box-sizing: border-box; }
 .peach-react [data-setup-page] { min-height: 100dvh; display: grid; place-items: center; padding: 32px 24px; --color-button-ghost-background: transparent; --color-button-ghost-foreground: var(--color-text-secondary); --color-button-ghost-hover: var(--color-background-primary-hover); --color-button-ghost-active: var(--color-background-primary-active); }
 :root[data-copy-bar-open] [data-setup-page] { min-height: calc(100dvh - 108px); }
 :root[data-copy-bar-open] [data-setup-window] { height: min(720px, calc(100dvh - 172px)); }

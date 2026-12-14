@@ -76,6 +76,10 @@
 body[data-detail-open]{overflow:hidden;--glow-drift-play:paused}
 body[data-detail-open] [class~=glowlayer]::before{animation-play-state:paused,paused,running}
 [data-stage]:not([data-ambient]){background:color-mix(in srgb,var(--surface) 88%,transparent)}
+/* 氛围径向底光改由无子节点兄弟层承载，避免每 480ms 写 `--video-glow` 到根 `<dialog>` 触发全树样式重算。 */
+[data-stage]>[data-stage-glow]{position:absolute;inset:0;z-index:-1;border-radius:inherit;pointer-events:none;
+  background:radial-gradient(circle at 28% 24%,color-mix(in srgb,var(--video-glow,#15202a) 40%,transparent),transparent 58%)}
+[data-stage]:not([data-ambient])>[data-stage-glow]{display:none}
 [data-stage-grid]{display:grid;grid-template-columns:minmax(0,1fr) minmax(350px,390px)}
 /* 媒体在左、信息在右；分集队列与推荐属于独立的底部区域。 */
 [data-stage-grid][data-with-queue]{grid-template-columns:minmax(0,1fr) minmax(350px,390px);
@@ -131,9 +135,12 @@ body[data-detail-open] [class~=glowlayer]::before{animation-play-state:paused,pa
 [data-mix-item]{width:100%;display:grid;grid-template-columns:94px minmax(0,1fr);gap:10px;align-items:center;
   padding:7px;border:0;border-radius:var(--control-radius);background:transparent;color:var(--ink);text-align:left;cursor:pointer}
 [data-mix-item]:hover{background:var(--overlay-5)}[data-mix-item][aria-current="true"]{background:var(--hover)}
-/* 圆角只裁一次，理由同卡片的封面格（media-card.css）：按圆角逐层裁，角上会透出底下的黑。 */
-[data-mix-item-pic]{position:relative;aspect-ratio:16/9;clip-path:inset(0 round var(--badge-radius));
-  mask-image:linear-gradient(#000 0 0);overflow:hidden;background:#000}
+/* 队列缩略图空闲走原生圆角裁切（零离屏 RenderPass），图就绪且非黑边信箱时底转透明避免四角透黑。 */
+[data-mix-item-pic]{position:relative;aspect-ratio:16/9;border-radius:var(--badge-radius);
+  overflow:clip;background:var(--color-background-quaternary-default)}
+[data-mix-item-pic][data-art-ready]:not([data-letterbox]){background:transparent}
+[data-mix-item-pic][data-letterbox]{background:#000}
+[data-mix-item-pic][data-art-fading]{clip-path:inset(0 round var(--badge-radius));mask-image:linear-gradient(#000 0 0)}
 [data-mix-item-pic] img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}[data-mix-item-pic] [data-mix-item-duration]{right:4px;bottom:3px}
 /* 队列行的署名层照抄卡片的 `.meta`：横向队列和「接着看」并排出现在同一屏，
    一边有头像一边没有，看着就是两套控件。头像在这里不可点（整行是一个 button，
@@ -330,6 +337,7 @@ body[data-detail-open] [class~=glowlayer]::before{animation-play-state:paused,pa
 [data-stage-reveal]>:not([data-stage-fade]){animation:skel-reveal-in var(--motion-reveal) backwards}
 /* ── Board 外观 ── */
 [data-stage]{overflow:clip;background:var(--ground);box-shadow:0 2px 8px var(--stage-shadow);--detail-surface:var(--ground)}
+[data-stage]>[data-stage-glow]{display:none}
 [data-stage]:not([data-ambient]){background:var(--ground)}
 [data-stage] [data-stage-side]{background:var(--ground);backdrop-filter:none;border-color:var(--line-soft)}
 [data-stage-side-content]{padding:20px;gap:4px}

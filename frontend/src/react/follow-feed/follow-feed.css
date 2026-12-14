@@ -286,9 +286,10 @@
 .peach-react [data-follow-wall][data-images-only="true"] [data-follow-item] :is([data-media-meta], [data-media-badge], [data-follow-collection], [data-follow-state]) { display: none; }
 
 /* ── 卡片 ──
- * 图片墙的封面没有固定比例，高度取自图片本身，不跳过渲染：跳过时会按零高排版。 */
-.peach-react [data-follow-wall] [data-media-card] :is([data-media-pic], [data-media-meta]) { content-visibility: visible; }
-.peach-react [data-follow-wall] [data-media-card] [data-media-meta] { margin: 0; padding: 0; pointer-events: auto; contain-intrinsic-block-size: none; }
+ * 仅瀑布流图片墙封面高度取自图片本身、不跳过渲染；等比例普通图片墙保留 `content-visibility: auto` 跳过视口外卡片。 */
+.peach-react [data-follow-wall][data-layout="masonry"] [data-media-card] :is([data-media-pic], [data-media-meta]) { content-visibility: visible; }
+.peach-react [data-follow-wall][data-layout="masonry"] [data-media-card] [data-media-meta] { margin: 0; padding: 0; pointer-events: auto; contain-intrinsic-block-size: none; }
+.peach-react [data-follow-wall]:not([data-layout="masonry"]) > [data-media-card] { content-visibility: auto; contain-intrinsic-block-size: auto 240px; }
 .peach-react [data-follow-item] [data-media-meta] {
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr);
@@ -371,6 +372,7 @@ body:not([data-density="dense"]) .peach-react [data-follow-list]:not([data-follo
   font: 600 11px/1 var(--board-font);
 }
 .peach-react [data-follow-image] [data-media-pic] { aspect-ratio: 4 / 3; min-height: 0; background: var(--media-placeholder); }
+.peach-react [data-follow-image] [data-media-pic][data-art-ready]:not([data-letterbox]) { background: transparent; }
 .peach-react [data-follow-image] [data-media-pic] > img { object-fit: cover; }
 .peach-react [data-follow-image] [data-mix-faces] { background: var(--media-placeholder); }
 .peach-react [data-follow-image] [data-mix-face] img { object-fit: cover; }
@@ -432,7 +434,7 @@ body:not([data-density="dense"]) .peach-react [data-follow-list]:not([data-follo
   pointer-events: none;
   transition: opacity .15s ease;
 }
-/* 卡片悬浮动作取紧凑档，与首页卡片上的稍后看、未入库卡的动作键同高。 */
+/* 卡片悬浮动作取紧凑档，与首页卡片上的稍后看、未入库卡的动作键同高；`backdrop-filter` 仅在悬停/聚焦或触屏可见态启用。 */
 .peach-react [data-follow-actions] button {
   display: grid;
   place-items: center;
@@ -444,8 +446,6 @@ body:not([data-density="dense"]) .peach-react [data-follow-list]:not([data-follo
   background: rgb(0 0 0 / .48);
   color: #fff;
   cursor: pointer;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
 }
 .peach-react [data-follow-actions] button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; }
 .peach-react [data-follow-actions] button:hover:not(:disabled) { background: rgb(255 255 255 / .18); }
@@ -455,6 +455,10 @@ body:not([data-density="dense"]) .peach-react [data-follow-list]:not([data-follo
   .peach-react [data-follow-corner] { display: grid; align-items: start; justify-items: end; }
   .peach-react [data-follow-corner] > * { grid-area: 1 / 1; }
   .peach-react [data-follow-item]:is(:hover, :has(:focus-visible)) [data-follow-actions] { opacity: 1; pointer-events: auto; }
+  .peach-react [data-follow-item]:is(:hover, :has(:focus-visible)) [data-follow-actions] button {
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
   .peach-react [data-follow-item]:is(:hover, :has(:focus-visible)) [data-follow-collection] {
     opacity: 0;
     visibility: hidden;
@@ -463,9 +467,20 @@ body:not([data-density="dense"]) .peach-react [data-follow-list]:not([data-follo
 }
 @media (hover: none), (pointer: coarse) {
   .peach-react [data-follow-item] [data-follow-actions] { opacity: 1; pointer-events: auto; }
+  .peach-react [data-follow-item] [data-follow-actions] button {
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
   /* 触屏上没有悬停，键是常驻的；图片墙的格子小，三枚圆键会盖住大半张图，只留「保存到账本」，
      已看与忽略到详情里点。 */
   .peach-react [data-follow-wall] [data-follow-item] [data-follow-actions] > :not([data-follow-save]) { display: none; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .peach-react :is([data-follow-collection], [data-follow-actions] button) { backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
+html[class~=board-high-contrast] .peach-react :is([data-follow-collection], [data-follow-actions] button) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 /* 元信息区：署名行与标签行是作品卡的同一份零件（`../components/card-meta.tsx`），几何与字形归

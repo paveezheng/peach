@@ -11,7 +11,9 @@
 <title>Peach · 蜜桃</title>
 <!-- React 子树（BoardUI 源码 + Tailwind）排在旧样式表前面：`:root` 上同名的 `--color-*` token
      由后面的 board.css 定值，未迁移页面的颜色不受这份样式影响；React 子树在 `.peach-react`
-     容器上重新声明上游值。 -->
+     容器上重新声明上游值。Inter 字体提前并行预加载，消除 `board.css` `@import` 瀑布。 -->
+<link rel="preload" href="/vendor/inter/5.3.0/files/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/vendor/inter/5.3.0/index.css">
 <link rel="stylesheet" href="/dist/peach-app.css">
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/board.css">

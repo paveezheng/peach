@@ -354,10 +354,10 @@ html[class~=board-high-contrast] .peach-react :is([data-review-filter], [data-fi
   .peach-react :is([data-review-filter], [data-filter-glass], [data-selection-dock]) { animation: none; }
 }
 
-.peach-react:has([data-selection-dock]) {
+html[data-selection-dock-open] :is(#grid, #index, #stats, #peach-page) > .peach-react {
   padding-bottom: var(--selection-dock-space, 96px);
 }
-html[style*="--selection-dock-space"] {
+html[data-selection-dock-open] {
   scroll-padding-bottom: max(var(--selection-dock-space, 96px), var(--feedback-toast-floor, 0px));
 }
 

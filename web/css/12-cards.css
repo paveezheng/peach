@@ -108,19 +108,20 @@ h2[data-page-title]{margin:0;font:var(--board-title)}
    整张卡压低 7px 并加高 7px，同一行里 Mix 卡的封面和下面的文字就比邻居矮一截；
    往上堆之后卡片盒和普通卡完全同高，下沿自然平齐。
    纸边与封面是同一种表面，圆角同一档：容器取封面那一档，纸边继承容器。 */
-/* 圆角只在最外面裁一次：`clip-path` 配一层满格的矩形蒙版，格子里的底色、封面、悬停层与模糊衬底
-   先合成一张再按 `--pic-radius` 切。格子本身不写 `border-radius`，`overflow` 就只是矩形裁切：按圆角
-   裁的话每一层各切一次，抗锯齿那一圈里底下的黑会透上来，浅色封面四角就是一圈灰黑边。光有
-   `clip-path` 不够，没有蒙版时 Chrome 照样逐层切。 */
+/* 空闲卡片直接由原生 `border-radius + overflow: clip` 裁圆角，零离屏 RenderPass；图就绪且非黑边信箱时底色转透明，
+   悬停视频播放或微光淡出帧再按需启用单次蒙版裁切，避免浅色四角透黑。 */
 .pic{--pic-radius:var(--badge-radius);position:relative;aspect-ratio:var(--card-ratio,16/9);background:var(--color-background-quaternary-default);
-  clip-path:inset(0 round var(--pic-radius));mask-image:linear-gradient(#000 0 0);
-  overflow:hidden;display:flex;align-items:center;justify-content:center}
-/* 传统正封的比例留白使用同图补底，圆角由最外层统一裁切；无补底图的卡片不生成 `filter:blur(26px)` 伪元素。 */
-.pic:is([data-cover-blur],[style*="--cover-blur"])::before{content:"";position:absolute;inset:-8%;pointer-events:none;
+  border-radius:var(--badge-radius);overflow:clip;display:flex;align-items:center;justify-content:center}
+.pic[data-art-ready]:not([data-letterbox]){background:transparent}
+.pic[data-letterbox]{background:#000}
+.pic[data-art-fading],.card:hover .pic:has(>video.hv){clip-path:inset(0 round var(--pic-radius));mask-image:linear-gradient(#000 0 0)}
+/* 传统正封的比例留白使用预烘焙 48×27 补底，跨源回退保留原 CSS 滤镜；无补底图的卡片不生成伪元素层。 */
+.pic[data-cover-blur]::before{content:"";position:absolute;inset:-8%;pointer-events:none;
   background:var(--cover-blur,none) center/cover no-repeat;filter:blur(26px) brightness(.5)}
-/* 预览图：单格，contain 放进固定 16:9 框 —— 不拉伸、不裁切、不改框体大小 */
+.pic[data-cover-blur="baked"]::before{filter:none}
+/* 预览图：单格，contain 放进固定 16:9 框 —— 不拉伸、不裁切、不改框体大小，无冗余黑底 */
 .poster{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;
-  display:block;background:#000}
+  display:block}
 .card>.pic,.card>.meta{position:relative;z-index:2}
 /* 悬停即播真视频（仅免费源，计费源永远不自动拉流） */
 .hv{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;
@@ -343,6 +344,8 @@ html.board-high-contrast .feednewcard .feednewtools button{backdrop-filter:none;
 /* 没有图的封面格用 BoardUI 的三级底：浅色主题里 `--hover`、`--surface` 都只比页面白一点点，
    「抓取中」「排队中」「无封面」那几格看不出格子。 */
 .feednewcard:not(.feednewskeleton) .pic{background-color:var(--color-background-tertiary-default);color:var(--muted)}
+.feednewcard:not(.feednewskeleton) .pic[data-art-ready]:not([data-letterbox]){background-color:transparent}
+.feednewcard:not(.feednewskeleton) .pic[data-letterbox]{background-color:#000}
 .feednewskeleton .pic{background:var(--hover)}
 .feednewskeleton .t>.skeleton{height:2.7em}
 .feednewskeleton .s>.skeleton{width:72%;height:auto}
