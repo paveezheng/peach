@@ -13,6 +13,8 @@ Peach 按 GNU Affero 通用公共许可证 3.0 或更新版本发布（[LICENSE]
 | 名称 | 许可 | 用途 | 来源 |
 | --- | --- | --- | --- |
 | APScheduler | MIT | 定时后台任务 | [agronholm/apscheduler](https://github.com/agronholm/apscheduler) |
+| apsw | OSI-approved（任一 OSI 许可） | 只读查询索引边车的高吞吐 SQLite 访问 | [rogerbinns/apsw](https://github.com/rogerbinns/apsw) |
+| av | BSD-3-Clause（随附 LGPL FFmpeg 库） | 进程内时间轴关键帧采样与视频解码 | [PyAV-Org/PyAV](https://github.com/PyAV-Org/PyAV) |
 | beautifulsoup4 | MIT | 解析资料来源与书签的 HTML | [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/) |
 | bencode2 | MIT | 解码种子文件以计算 info hash | [trim21/bencode-py](https://github.com/trim21/bencode-py) |
 | browserexport | MIT | 读取浏览器历史数据库 | [purarue/browserexport](https://github.com/purarue/browserexport) |
@@ -21,17 +23,23 @@ Peach 按 GNU Affero 通用公共许可证 3.0 或更新版本发布（[LICENSE]
 | ebmlite | MIT | 读取 MKV 关键帧索引 | [MideTechnology/ebmlite](https://github.com/MideTechnology/ebmlite) |
 | fastapi | MIT | Web 应用框架 | [fastapi/fastapi](https://github.com/fastapi/fastapi) |
 | filelock | MIT | 跨进程文件锁 | [tox-dev/filelock](https://github.com/tox-dev/filelock) |
+| granian | BSD-3-Clause | 默认 HTTPS HTTP/2 与 HTTP/1.1 ASGI 服务器 | [emmett-framework/granian](https://github.com/emmett-framework/granian) |
 | grpcio | Apache-2.0 | CloudDrive2 的 gRPC 客户端 | [grpc/grpc](https://github.com/grpc/grpc) |
 | httpx | BSD-3-Clause | HTTP 客户端 | [encode/httpx](https://github.com/encode/httpx) |
+| hypercorn | MIT | HTTP/2 ASGI 备选服务器 | [pgjones/hypercorn](https://github.com/pgjones/hypercorn) |
 | ifaddr | MIT | 列出网卡地址 | [pydron/ifaddr](https://github.com/pydron/ifaddr) |
 | itsdangerous | BSD-3-Clause | 签名的浏览器会话 | [pallets/itsdangerous](https://github.com/pallets/itsdangerous) |
 | m3u8 | MIT | 解析 HLS 播放列表 | [globocom/m3u8](https://github.com/globocom/m3u8) |
-| pillow | MIT-CMU | 图片解码与处理 | [python-pillow/Pillow](https://github.com/python-pillow/Pillow) |
+| msgspec | BSD-3-Clause | 响应线级缓存与 SSE 的高速 JSON 编码 | [msgspec/msgspec](https://github.com/msgspec/msgspec) |
+| orjson | Apache-2.0 OR MIT（含 MPL-2.0 组件） | 备选高速 JSON 编码 | [ijl/orjson](https://github.com/ijl/orjson) |
+| pillow | MIT-CMU | 图片解码、海报与头像缩略图处理 | [python-pillow/Pillow](https://github.com/python-pillow/Pillow) |
 | protobuf | BSD-3-Clause | CloudDrive2 的 Protocol Buffers 消息 | [protocolbuffers/protobuf](https://github.com/protocolbuffers/protobuf) |
 | psutil | BSD-3-Clause | 进程身份、任务暂停与恢复、资源读数 | [giampaolo/psutil](https://github.com/giampaolo/psutil) |
 | pyahocorasick | BSD-3-Clause AND Public-Domain | 多模式名称匹配 | [WojciechMula/pyahocorasick](https://github.com/WojciechMula/pyahocorasick) |
 | pydantic | MIT | 校验随附的实体种子包 | [pydantic/pydantic](https://github.com/pydantic/pydantic) |
 | pystray | LGPL-3.0 | Windows 托盘图标 | [moses-palmer/pystray](https://github.com/moses-palmer/pystray) |
+| pyvips | MIT | 流式缩略图与封面 WebP 编码 | [libvips/pyvips](https://github.com/libvips/pyvips) |
+| pyvips-binary | LGPL-3.0-or-later | pyvips 随附的 libvips 预编译运行库 | [kleisauke/pyvips-binary](https://github.com/kleisauke/pyvips-binary) |
 | qrcode | BSD-3-Clause | 下载本机 CA 证书用的二维码 | [lincolnloop/python-qrcode](https://github.com/lincolnloop/python-qrcode) |
 | resvg-py | MIT（内含 resvg，Apache-2.0 OR MIT） | 把站点 SVG 图标转成位图 | [baseplate-admin/resvg-py](https://github.com/baseplate-admin/resvg-py) |
 | sentry-sdk | MIT | 可选的远程诊断 | [getsentry/sentry-python](https://github.com/getsentry/sentry-python) |
@@ -41,8 +49,10 @@ Peach 按 GNU Affero 通用公共许可证 3.0 或更新版本发布（[LICENSE]
 | tldextract | BSD-3-Clause | 公共后缀判断 | [john-kurkowski/tldextract](https://github.com/john-kurkowski/tldextract) |
 | torznab | MIT | 解析 Torznab 索引器响应 | [miikaoskari/torznab](https://github.com/miikaoskari/torznab) |
 | tzlocal | MIT | 日志里的本机时区名 | [regebro/tzlocal](https://github.com/regebro/tzlocal) |
-| uvicorn | BSD-3-Clause | ASGI 服务器 | [Kludex/uvicorn](https://github.com/Kludex/uvicorn) |
+| uvicorn | BSD-3-Clause | ASGI 备选服务器 | [Kludex/uvicorn](https://github.com/Kludex/uvicorn) |
+| uvloop | Apache-2.0 OR MIT | POSIX 平台的高吞吐 asyncio 事件循环 | [MagicStack/uvloop](https://github.com/MagicStack/uvloop) |
 | watchdog | Apache-2.0 | 本地文件系统事件 | [gorakhargosh/watchdog](https://github.com/gorakhargosh/watchdog) |
+| winloop | Apache-2.0 OR MIT | Windows 平台的高吞吐 asyncio 事件循环 | [Vizonex/Winloop](https://github.com/Vizonex/Winloop) |
 | zeroconf | LGPL-2.1-or-later | 在局域网发布 mDNS 服务 | [python-zeroconf/python-zeroconf](https://github.com/python-zeroconf/python-zeroconf) |
 
 ### 可选 Python 依赖组

@@ -26,9 +26,17 @@ classifiers = [
   "Topic :: Multimedia :: Video",
 ]
 dependencies = [
+  "apsw==3.54.1.0",
+  "av==19.1.0",
   "ebmlite==3.4.1",
+  "granian==2.8.10",
+  "hypercorn==0.18.0",
   "itsdangerous==2.2.0",
   "filelock==4.3.3",
+  "msgspec==0.23.0",
+  "orjson==3.13.0",
+  "pyvips==3.2.0",
+  "pyvips-binary==8.18.8",
   "tldextract==5.4.0",
   "APScheduler==3.11.3",
   "beautifulsoup4==4.15.0",
@@ -59,7 +67,9 @@ dependencies = [
   "torznab==0.2.1",
   "tzlocal==5.4.5",
   "uvicorn==0.55.0",
+  "uvloop==0.24.0; sys_platform != 'win32'",
   "watchdog==7.1.1",
+  "winloop==0.8.4; sys_platform == 'win32'",
   "zeroconf==0.154.0",
   "smbprotocol==1.17.0",
   # 应用内更新校验发布签名（Ed25519，ADR-0137）。

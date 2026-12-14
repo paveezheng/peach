@@ -44,10 +44,10 @@ Peach 以 AGPL-3.0-or-later 发布。现行做法：
 | 能力 | 用什么 | Peach 负责 |
 | --- | --- | --- |
 | HTTP | HTTPX；需要浏览器指纹时用 curl_cffi | 来源策略、DTO、脱敏、站点限定、大小上限、统一 User-Agent；GET 重试归连接器（HTTPX 原生重试只覆盖连接失败，管不了读超时和临时 HTTP 状态），POST 不重放 |
-| Web 服务 | FastAPI、Starlette、uvicorn | 访问策略、响应头策略、断连监听 |
+| Web 服务 | FastAPI、Starlette、Granian（默认 HTTP/2 与 uvloop/winloop，Hypercorn 与 uvicorn 备选）、msgspec、orjson | 访问策略、响应头策略、响应线级缓存、SSE 事件流与断连监听 |
 | HTML 解析 | Beautiful Soup 4 | 来源专用选择器与来源记录 |
-| 位图与 SVG | Pillow；SVG 用 resvg-py | 头像与标识的质量判定、候选缓存、回退 |
-| 搜索 | SQLite FTS5 | 索引字段、排序与筛选 |
+| 位图与 SVG | pyvips（含 pyvips-binary）、Pillow；SVG 用 resvg-py | 头像与标识的质量判定、缩略图格式选择、候选缓存与回退 |
+| 搜索与查询索引 | SQLite FTS5、apsw（只读查询索引边车） | 索引字段、排序、筛选与投影同步 |
 | 定时任务 | APScheduler | 启动时机、频率、单实例、手动与自动互斥；不承担安全停点 |
 | 锁与原子写入 | filelock、`fsutil.atomic_write_*` | 锁的范围与状态文件格式 |
 | 进程控制 | psutil；Windows 原生 Job Object 与进程 API（`ctypes`） | 任务归属、安全停点、恢复记录 |
@@ -57,7 +57,7 @@ Peach 以 AGPL-3.0-or-later 发布。现行做法：
 | 云盘 | CloudDrive2 官方 gRPC（grpcio、protobuf，官方 proto 子集）；不用非官方 SDK | 账号路径与挂载点绑定、修订冲突检查 |
 | 本地下载 | qBittorrent WebAPI v2，直接用 HTTPX 调用 | 路径映射与落地登记 |
 | 资源索引 | torznab 的解析器；种子用 bencode2 | 请求预算、响应上限、排序与候选数量 |
-| 媒体探测与转码 | FFmpeg、ffprobe（随包版本由固定源码构建） | 兼容判定、硬件后端选择与回退、缓存 |
+| 媒体探测、截帧与转码 | FFmpeg、ffprobe（随包版本由固定源码构建）、PyAV（`av`，本地时间轴进程内关键帧解码） | 兼容判定、硬件后端选择与回退、缓存 |
 | 缺索引 MP4 恢复 | untrunc | 参照文件选择、验收与替换 |
 | MKV 与 HLS 解析 | ebmlite；HLS 清单用 m3u8 | 读取上限、缓存身份与失败保留 |
 | 播放器 | Video.js（含 hls.js、dash.js） | 片源授权、时长口径、回退顺序、字幕菜单、统计 |

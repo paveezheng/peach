@@ -1,4 +1,4 @@
-<!-- translated-from: docs/zh-CN/dev/DEPENDENCY_POLICY.md sha256:ac2fd668a741 -->
+<!-- translated-from: docs/zh-CN/dev/DEPENDENCY_POLICY.md sha256:4b9d2c83c667 -->
 
 # Dependency and reuse policy
 
@@ -46,10 +46,10 @@ Each row of the table below is one capability. New code must use the implementat
 | Capability | What to use | Peach's responsibility |
 | --- | --- | --- |
 | HTTP | HTTPX; curl_cffi when a browser fingerprint is needed | Source policy, DTOs, redaction, site restriction, size limits, a uniform User-Agent; GET retries belong to the connector (HTTPX's built-in retries only cover connection failures, not read timeouts or transient HTTP statuses), and POST isn't replayed |
-| Web service | FastAPI, Starlette, uvicorn | Access policy, response header policy, disconnect listening |
+| Web service | FastAPI, Starlette, Granian (default HTTP/2 with uvloop/winloop; Hypercorn and uvicorn fallbacks), msgspec, orjson | Access policy, response header policy, wire-level response cache, SSE stream, and disconnect listening |
 | HTML parsing | Beautiful Soup 4 | Source-specific selectors and source records |
-| Bitmaps and SVG | Pillow; resvg-py for SVG | Quality checks for avatars and marks, candidate cache, fallback |
-| Search | SQLite FTS5 | Indexed fields, sorting, and filtering |
+| Bitmaps and SVG | pyvips (with pyvips-binary), Pillow; resvg-py for SVG | Quality checks for avatars and marks, thumbnail format selection, candidate cache, and fallback |
+| Search and query index | SQLite FTS5, apsw (read-only query index sidecar) | Indexed fields, sorting, filtering, and projection sync |
 | Scheduled tasks | APScheduler | Start timing, frequency, single instance, mutual exclusion of manual and automatic runs; doesn't handle safe stop points |
 | Locks and atomic writes | filelock, `fsutil.atomic_write_*` | Lock scope and state file format |
 | Process control | psutil; native Windows Job Object and process APIs (`ctypes`) | Task ownership, safe stop points, recovery records |
@@ -59,7 +59,7 @@ Each row of the table below is one capability. New code must use the implementat
 | Cloud drives | CloudDrive2's official gRPC (grpcio, protobuf, a subset of the official proto); no unofficial SDKs | Binding account paths to mount points, revision conflict checks |
 | Local downloads | qBittorrent WebAPI v2, called directly with HTTPX | Path mapping and registering landed files |
 | Resource indexes | torznab parser; bencode2 for torrents | Request budget, response limits, sorting, and number of candidates |
-| Media probing and transcoding | FFmpeg, ffprobe (the bundled version is built from pinned source) | Compatibility checks, hardware backend selection and fallback, caching |
+| Media probing, frame capture, and transcoding | FFmpeg, ffprobe (the bundled version is built from pinned source), PyAV (`av` for in-process local timeline keyframe decoding) | Compatibility checks, hardware backend selection and fallback, caching |
 | Recovering MP4s with missing indexes | untrunc | Choosing the reference file, acceptance, and replacement |
 | MKV and HLS parsing | ebmlite; m3u8 for HLS playlists | Read limits, cache identity, and keeping failures |
 | Player | Video.js (with hls.js and dash.js) | Source authorization, duration semantics, fallback order, subtitle menu, statistics |

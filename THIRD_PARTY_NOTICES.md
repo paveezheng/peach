@@ -1,4 +1,4 @@
-<!-- translated-from: THIRD_PARTY_NOTICES.zh-CN.md sha256:9e03efe446c7 -->
+<!-- translated-from: THIRD_PARTY_NOTICES.zh-CN.md sha256:6509a3fbbf51 -->
 
 # Third-party notices
 
@@ -15,6 +15,8 @@ Direct dependencies from `[project.dependencies]` in `pyproject.toml`.
 | Name | License | Used for | Source |
 | --- | --- | --- | --- |
 | APScheduler | MIT | Scheduled background jobs | [agronholm/apscheduler](https://github.com/agronholm/apscheduler) |
+| apsw | OSI-approved (any OSI license) | High-throughput SQLite access for the read-only query index sidecar | [rogerbinns/apsw](https://github.com/rogerbinns/apsw) |
+| av | BSD-3-Clause (bundles LGPL FFmpeg libraries) | In-process timeline keyframe sampling and video decoding | [PyAV-Org/PyAV](https://github.com/PyAV-Org/PyAV) |
 | beautifulsoup4 | MIT | HTML parsing for metadata sources and bookmarks | [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/) |
 | bencode2 | MIT | Decoding torrent files to compute info hashes | [trim21/bencode-py](https://github.com/trim21/bencode-py) |
 | browserexport | MIT | Reading browser history databases | [purarue/browserexport](https://github.com/purarue/browserexport) |
@@ -23,17 +25,23 @@ Direct dependencies from `[project.dependencies]` in `pyproject.toml`.
 | ebmlite | MIT | Reading MKV keyframe indexes | [MideTechnology/ebmlite](https://github.com/MideTechnology/ebmlite) |
 | fastapi | MIT | Web application framework | [fastapi/fastapi](https://github.com/fastapi/fastapi) |
 | filelock | MIT | Cross-process file locks | [tox-dev/filelock](https://github.com/tox-dev/filelock) |
+| granian | BSD-3-Clause | Default HTTPS HTTP/2 and HTTP/1.1 ASGI server | [emmett-framework/granian](https://github.com/emmett-framework/granian) |
 | grpcio | Apache-2.0 | gRPC client for CloudDrive2 | [grpc/grpc](https://github.com/grpc/grpc) |
 | httpx | BSD-3-Clause | HTTP client | [encode/httpx](https://github.com/encode/httpx) |
+| hypercorn | MIT | Fallback HTTP/2 ASGI server | [pgjones/hypercorn](https://github.com/pgjones/hypercorn) |
 | ifaddr | MIT | Enumerating network interface addresses | [pydron/ifaddr](https://github.com/pydron/ifaddr) |
 | itsdangerous | BSD-3-Clause | Signed browser sessions | [pallets/itsdangerous](https://github.com/pallets/itsdangerous) |
 | m3u8 | MIT | HLS playlist parsing | [globocom/m3u8](https://github.com/globocom/m3u8) |
-| pillow | MIT-CMU | Image decoding and processing | [python-pillow/Pillow](https://github.com/python-pillow/Pillow) |
+| msgspec | BSD-3-Clause | Fast JSON encoding for wire-level response cache and SSE | [msgspec/msgspec](https://github.com/msgspec/msgspec) |
+| orjson | Apache-2.0 OR MIT (includes MPL-2.0 components) | Fallback fast JSON encoding | [ijl/orjson](https://github.com/ijl/orjson) |
+| pillow | MIT-CMU | Image decoding, poster and avatar thumbnail processing | [python-pillow/Pillow](https://github.com/python-pillow/Pillow) |
 | protobuf | BSD-3-Clause | Protocol Buffers messages for CloudDrive2 | [protocolbuffers/protobuf](https://github.com/protocolbuffers/protobuf) |
 | psutil | BSD-3-Clause | Process identity, task pause and resume, resource readings | [giampaolo/psutil](https://github.com/giampaolo/psutil) |
 | pyahocorasick | BSD-3-Clause AND Public-Domain | Multi-pattern name matching | [WojciechMula/pyahocorasick](https://github.com/WojciechMula/pyahocorasick) |
 | pydantic | MIT | Validating the bundled entity seed pack | [pydantic/pydantic](https://github.com/pydantic/pydantic) |
 | pystray | LGPL-3.0 | Windows tray icon | [moses-palmer/pystray](https://github.com/moses-palmer/pystray) |
+| pyvips | MIT | Streaming thumbnailing and WebP cover encoding | [libvips/pyvips](https://github.com/libvips/pyvips) |
+| pyvips-binary | LGPL-3.0-or-later | Prebuilt libvips runtime binaries bundled for pyvips | [kleisauke/pyvips-binary](https://github.com/kleisauke/pyvips-binary) |
 | qrcode | BSD-3-Clause | QR code for downloading the local CA certificate | [lincolnloop/python-qrcode](https://github.com/lincolnloop/python-qrcode) |
 | resvg-py | MIT (bundles resvg, Apache-2.0 OR MIT) | Rasterizing site SVG icons | [baseplate-admin/resvg-py](https://github.com/baseplate-admin/resvg-py) |
 | sentry-sdk | MIT | Optional remote diagnostics | [getsentry/sentry-python](https://github.com/getsentry/sentry-python) |
@@ -43,8 +51,10 @@ Direct dependencies from `[project.dependencies]` in `pyproject.toml`.
 | tldextract | BSD-3-Clause | Public suffix checks | [john-kurkowski/tldextract](https://github.com/john-kurkowski/tldextract) |
 | torznab | MIT | Parsing Torznab indexer responses | [miikaoskari/torznab](https://github.com/miikaoskari/torznab) |
 | tzlocal | MIT | Host time zone name in logs | [regebro/tzlocal](https://github.com/regebro/tzlocal) |
-| uvicorn | BSD-3-Clause | ASGI server | [Kludex/uvicorn](https://github.com/Kludex/uvicorn) |
+| uvicorn | BSD-3-Clause | Fallback ASGI server | [Kludex/uvicorn](https://github.com/Kludex/uvicorn) |
+| uvloop | Apache-2.0 OR MIT | High-throughput asyncio event loop on POSIX | [MagicStack/uvloop](https://github.com/MagicStack/uvloop) |
 | watchdog | Apache-2.0 | Local file system events | [gorakhargosh/watchdog](https://github.com/gorakhargosh/watchdog) |
+| winloop | Apache-2.0 OR MIT | High-throughput asyncio event loop on Windows | [Vizonex/Winloop](https://github.com/Vizonex/Winloop) |
 | zeroconf | LGPL-2.1-or-later | mDNS service publishing on the local network | [python-zeroconf/python-zeroconf](https://github.com/python-zeroconf/python-zeroconf) |
 
 ### Optional Python groups
