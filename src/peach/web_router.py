@@ -218,8 +218,12 @@ def _get_related(contract, args):
     """
     asset_id = int(args["id"])
     limit = min(int(args.get("limit", "24")), 60)
-    artwork = tuple(path_version(root) for root in (
-        contract.cover_root, contract.avatar_root, contract.logo_root, contract.poster_root))
+    artwork = (
+        path_version(contract.cover_root),
+        contract.avatar_entity_version(),
+        path_version(contract.logo_root),
+        contract.local_poster_version,
+    )
     return contract.cached_lru(
         f"related:{asset_id}:{limit}", lambda: q_related(contract, asset_id, limit),
         tables=contract.ledger_tables_except(RELATED_UNREAD_TABLES), inputs=artwork)
@@ -295,7 +299,9 @@ def _get_suggest(contract, args):
         return q_suggest(contract, "")
     inputs = (
         tuple(contract.database.media_roots),
-        *(path_version(root) for root in (contract.cover_root, contract.avatar_root, contract.logo_root)),
+        path_version(contract.cover_root),
+        contract.avatar_entity_version(),
+        path_version(contract.logo_root),
     )
     return contract.cached_lru(
         f"suggest:{limit}:{','.join(kinds)}:{query}",
@@ -339,7 +345,7 @@ def _get_review(contract, args):
     payload = contract.cached_until_changed(
         "review", lambda: q_review(contract),
         candidate_root_version(contract.candidate_root),
-        path_version(contract.cover_root), path_version(contract.avatar_root),
+        path_version(contract.cover_root), contract.avatar_entity_version(),
         tables=REVIEW_TABLES)
     return payload
 

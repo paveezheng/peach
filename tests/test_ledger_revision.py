@@ -749,6 +749,71 @@ class ArtworkIndexTests(unittest.TestCase):
             self.contract.has_logo("Studio A")
         self.assertEqual(scans.call_count, 2)
 
+    def test_avatar_entity_version_ignores_generated_crops_and_tracks_entity_files(self):
+        settled = web_state.time.time_ns() - 60 * 1_000_000_000
+        (self.avatars / "performer-1.img").write_bytes(b"img-v1")
+        os.utime(self.avatars, ns=(settled, settled))
+        first = self.contract.avatar_entity_version()
+        self.assertNotEqual(first, "0")
+        # 稳定目录命中缓存不再重复扫描。
+        with mock.patch.object(web_state.os, "scandir", side_effect=AssertionError("must stay cached")):
+            self.assertEqual(self.contract.avatar_entity_version(), first)
+        # 写入按需裁出的 {asset_id}.jpg 与 .rule：目录 mtime 变了，但实体图摘要不变。
+        (self.avatars / "42.jpg").write_bytes(b"crop")
+        (self.avatars / "42.jpg.rule").write_text("previews", encoding="utf-8")
+        os.utime(self.avatars, ns=(settled + 1_000_000, settled + 1_000_000))
+        self.assertEqual(self.contract.avatar_entity_version(), first)
+        # 安装实体图或更新 .face.json 边车时摘要立即变化。
+        (self.avatars / "performer-1.face.json").write_text('{"focus":{"pct":30}}', encoding="utf-8")
+        os.utime(self.avatars, ns=(settled + 2_000_000, settled + 2_000_000))
+        with_face = self.contract.avatar_entity_version()
+        self.assertNotEqual(with_face, first)
+        (self.avatars / "performer-2.img").write_bytes(b"img-v2")
+        os.utime(self.avatars, ns=(settled + 3_000_000, settled + 3_000_000))
+        self.assertNotEqual(self.contract.avatar_entity_version(), with_face)
+
+    def test_poster_index_filters_hover_cells_and_related_cache_survives_ondemand_crops(self):
+        posters = Path(self.directory.name) / "posters"
+        posters.mkdir()
+        (posters / "10_4.jpg").write_bytes(b"main")
+        (posters / "10_5.jpg").write_bytes(b"hover")
+        (posters / "10_4.jpg.rule").write_text("previews", encoding="utf-8")
+        self.contract.poster_root = posters
+        self.assertEqual(self.contract.poster_index(), frozenset({"10_4.jpg"}))
+        insert_asset(self.contract.db_path, 1)
+        insert_asset(self.contract.db_path, 2)
+        with mock.patch("peach.web_router.q_related", return_value={"items": []}) as spy:
+            dispatch_api_get(self.contract, "/api/related", {"id": "1"})
+            self.assertEqual(spy.call_count, 1)
+            # 按需 /poster 与 /avatar 写入不击穿 /api/related 缓存。
+            (posters / "10_6.jpg").write_bytes(b"hover2")
+            (self.avatars / "99.jpg").write_bytes(b"avatar-crop")
+            dispatch_api_get(self.contract, "/api/related", {"id": "1"})
+            self.assertEqual(spy.call_count, 1)
+            # 配套本地海报登记后才失效。
+            self.contract.note_local_poster()
+            dispatch_api_get(self.contract, "/api/related", {"id": "1"})
+            self.assertEqual(spy.call_count, 2)
+
+    def test_candidate_root_version_ignores_subdirectories_and_non_csv_files(self):
+        from peach.review_csv import candidate_root_version
+        generated = Path(self.directory.name) / "generated-fresh"
+        missing = candidate_root_version(generated)
+        (generated / "timeline" / "01" / "1").mkdir(parents=True)
+        (generated / "timeline" / "01" / "1" / "000.jpg").write_bytes(b"jpg")
+        (generated / "scratch.tmp").write_text("temp", encoding="utf-8")
+        self.assertEqual(candidate_root_version(generated), missing)
+        csv_file = generated / "metadata-field-candidates-1.csv"
+        csv_file.write_text("item_key\n1\n", encoding="utf-8")
+        added = candidate_root_version(generated)
+        self.assertNotEqual(added, missing)
+        (generated / "posters").mkdir()
+        self.assertEqual(candidate_root_version(generated), added)
+        csv_file.write_text("item_key\n1\n2\n", encoding="utf-8")
+        self.assertNotEqual(candidate_root_version(generated), added)
+        csv_file.unlink()
+        self.assertEqual(candidate_root_version(generated), missing)
+
 
 class ResultVersionTablesTests(unittest.TestCase):
     """页面按结果版本键刷新（`frontend/src/react/result-updates.tsx` 的 `READINGS`）。

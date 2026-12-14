@@ -1521,10 +1521,38 @@ def _read_local_artwork(source, derived, reader):
     raise ValueError('errors.localPoster.unreadable')
 
 
-def _read_local_posters(jobs, state, *, update, issue, generated_root=None):
-    """按档位领取配套图片，空闲后补位；主线程保存结果并经过安全停点。"""
+def _install_local_poster(target, code, source, data, size, front_data, stamp, *,
+                          derived, on_local_poster=None) -> bool:
+    """将读回的本地配套图落盘；已有竖版 JAV 兜底封面时按规则升级为横版并保留正封。"""
     from . import jav_poster_crop
     from .cover_artwork import FRONT_MIN_HEIGHT_RATIO, install_cover, is_user_cover
+
+    should_install = not target.is_file() or derived
+    if (not should_install and isinstance(source, dict) and size[0] > size[1]
+            and not is_user_cover(target)
+            and not jav_poster_crop.is_manual(jav_poster_crop.read_sidecar(target))):
+        existing_size = measure_image_file(target)
+        if _is_local_jav_vertical_fallback(target, existing_size):
+            should_install = True
+            if front_data is None and existing_size[1] >= size[1] * FRONT_MIN_HEIGHT_RATIO:
+                try:
+                    front_data = target.read_bytes()
+                except OSError:
+                    pass
+    if not should_install:
+        return False
+    install_cover(target, code, data, size, separate_front=front_data)
+    if derived:
+        if not artifact_rules.remember(
+                target, upgrade_rules.LOCAL_POSTERS, source=source, source_fingerprint=stamp):
+            raise UserOSError('errors.libraryProcessing.companionImageChangedOnSave')
+        if on_local_poster is not None:
+            on_local_poster()
+    return True
+
+
+def _read_local_posters(jobs, state, *, update, issue, generated_root=None, on_local_poster=None):
+    """按档位领取配套图片，空闲后补位；主线程保存结果并经过安全停点。"""
     from .local_poster import read_jpeg, TIMEOUT_SECONDS
     def read(source, derived):
         return _read_local_artwork(source, derived, read_jpeg)
@@ -1562,23 +1590,8 @@ def _read_local_posters(jobs, state, *, update, issue, generated_root=None):
                                      else 'errors.libraryProcessing.companionImageUnreadable')
                     issue(row, message, action='reading_local_cover', retryable=True)
                 else:
-                    should_install = not target.is_file() or derived
-                    if (not should_install and isinstance(source, dict) and size[0] > size[1]
-                            and not is_user_cover(target)
-                            and not jav_poster_crop.is_manual(jav_poster_crop.read_sidecar(target))):
-                        existing_size = measure_image_file(target)
-                        if _is_local_jav_vertical_fallback(target, existing_size):
-                            should_install = True
-                            if front_data is None and existing_size[1] >= size[1] * FRONT_MIN_HEIGHT_RATIO:
-                                try:
-                                    front_data = target.read_bytes()
-                                except OSError:
-                                    pass
-                    if should_install:
-                        install_cover(target, code, data, size, separate_front=front_data)
-                        if derived and not artifact_rules.remember(
-                                target, upgrade_rules.LOCAL_POSTERS, source=source, source_fingerprint=stamp):
-                            raise UserOSError('errors.libraryProcessing.companionImageChangedOnSave')
+                    if _install_local_poster(target, code, source, data, size, front_data, stamp,
+                                             derived=derived, on_local_poster=on_local_poster):
                         state['covers'] += 1
                 done += 1
                 update(checked=done, covers=state['covers'])
@@ -4155,7 +4168,8 @@ def process_library(config, db_path, candidate_root, cover_root, *, location='co
                     retry_ids=None, active=lambda: True, stage=ALL_STAGES,
                     database=None, route_overrides=None, state_file=None, asset_ids=None,
                     resume_state=None, speed_mode=None, protected_ids=(), recheck_existing=False,
-                    incremental=False, network=None, library_id=None, allow_metered=False, directory=None):
+                    incremental=False, network=None, library_id=None, allow_metered=False, directory=None,
+                    on_local_poster=None):
     """登记文件与确定的番号，外部资料保留为可复核候选。
 
     `retry_ids` 为 `None` 时处理整个馆藏；给定时只处理这些项目（上一任务记录的
@@ -4410,7 +4424,8 @@ def process_library(config, db_path, candidate_root, cover_root, *, location='co
                    current_asset_id=None, current_asset_name='', current_action='',
                    current_started_at=None, current_deadline_at=None)
             poster_failed = _read_local_posters(poster_jobs, state, update=update, issue=issue,
-                                                generated_root=config.directory('generated') / 'posters')
+                                                generated_root=config.directory('generated') / 'posters',
+                                                on_local_poster=on_local_poster)
             pending.pop('images')
             update(estimate_pending=dict(pending), **stage_fields('library.checkCompanions'), checked=0, total=0,
                    current_asset_id=None, current_asset_name='', current_action='',

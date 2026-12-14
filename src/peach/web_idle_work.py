@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 
 from . import jav_poster_crop, timeline_sheets, timeline_sources, web_contract
 from .background_work import window_open
@@ -20,6 +21,8 @@ from .web_state import path_version
 
 
 LOGGER = logging.getLogger(__name__)
+#: 队列尚有待处理项时，在两轮 `IdleLoudness`（5s 间隔）之间维持批处理节流的衔接窗口。
+IDLE_BATCH_GRACE_SECONDS = 10.0
 
 
 class _IdleRemuxSession(StreamSessionRegistry):
@@ -60,12 +63,18 @@ class IdleWork:
         prefs = self.queue.preferences()
         return prefs[flag] and window_open(prefs["window"])
 
+    def _clear_idle_batch(self) -> None:
+        self.contract.idle_batch_active = False
+        self.contract.idle_batch_until = 0.0
+
     def step(self, prefs: dict) -> None:
         kinds = {kind for kind, flag in MEDIA_FLAGS.items() if prefs[flag]}
         if not kinds and not prefs["precompute_idle"]:
             self._aggregate_revision = None
+            self._clear_idle_batch()
             return
         if not self.processing.ready() or self.stopping() or not self.idle() or is_pausing(self.contract.db_path):
+            self._clear_idle_batch()
             return
         if metadata_only(self.contract.follow_state_root) or self.resolver.ffmpeg() is None:
             kinds -= {"preview", "timeline", "remux"}
@@ -77,10 +86,22 @@ class IdleWork:
             self._collect_image_changes()
         entry = self.queue.first(kinds=kinds) if kinds else None
         if entry is not None:
-            self._run_entry(entry)
+            self.contract.idle_batch_active = True
+            try:
+                self._run_entry(entry)
+            finally:
+                remaining = (self.queue.first(kinds=kinds) is not None
+                             if kinds and not self.stopping() and self.idle()
+                             and not is_pausing(self.contract.db_path) else False)
+                self.contract.idle_batch_active = False
+                self.contract.idle_batch_until = (
+                    time.monotonic() + IDLE_BATCH_GRACE_SECONDS if remaining else 0.0
+                )
         elif self._allowed("precompute_idle"):
+            self._clear_idle_batch()
             self._warm_page()
         else:
+            self._clear_idle_batch()
             self._aggregate_revision = None
 
     def _manual_timeline_running(self) -> bool:

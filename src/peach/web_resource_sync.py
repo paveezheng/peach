@@ -592,35 +592,45 @@ def clean_purged_caches(contract: ResourceSyncContract, purged: Sequence[tuple[i
     原先删完一批要把整个派生目录扫一遍（快照目录几万个文件），而这一步排在删除请求里。
     其他原因留下的孤儿由资源同步那一轮的 `clean_resource_orphans` 兜底。
     """
-    return _apply_cleanup(_purged_cache_plan(contract, purged))
+    return _apply_cleanup(_purged_cache_plan(contract, purged),
+                          on_poster_removed=getattr(contract, "note_local_poster", None))
 
 
 def clean_resource_orphans(contract: ResourceSyncContract, *, progress=None, checkpoint=None, resume_state=None) -> dict:
     if progress:
         progress(checked=0, total=None, **message_fields("jobMessage.webResourceSync.checkingCache"))
     return _apply_cleanup(_resource_orphan_plan(contract), progress=progress, checkpoint=checkpoint,
-                          resume_state=resume_state)
+                          resume_state=resume_state,
+                          on_poster_removed=getattr(contract, "note_local_poster", None))
 
 
-def _apply_cleanup(plan: dict, *, progress=None, checkpoint=None, resume_state=None) -> dict:
+def _apply_cleanup(plan: dict, *, progress=None, checkpoint=None, resume_state=None,
+                   on_poster_removed=None) -> dict:
     previous = (resume_state or {}).get('cache_checkpoint') or {}
     removed = previous.get('cache_removed', 0)
     reclaimed = previous.get('bytes_reclaimed', 0)
     blocked = list(previous.get('cache_blocked') or [])
-    for index, (kind, path, size) in enumerate(plan["files"]):
-        if progress:
-            progress(checked=index, total=len(plan["files"]), **message_fields(
-                "jobMessage.webResourceSync.cleaningCache", {"checked": index, "total": len(plan["files"])}))
-        try:
-            path.unlink(missing_ok=True)
-            removed += 1
-            reclaimed += size
-        except OSError as error:
-            blocked.append({"kind": kind, "name": path.name,
-                            "reason": error.strerror or str(error)})
-        if checkpoint and not checkpoint(cache_checkpoint=dict(cache_removed=removed, bytes_reclaimed=reclaimed,
-                                                                cache_blocked=blocked)):
-            raise UserInterruptedError("errors.webResourceSync.cacheCleanupStopped")
+    poster_removed = False
+    try:
+        for index, (kind, path, size) in enumerate(plan["files"]):
+            if progress:
+                progress(checked=index, total=len(plan["files"]), **message_fields(
+                    "jobMessage.webResourceSync.cleaningCache", {"checked": index, "total": len(plan["files"])}))
+            try:
+                path.unlink(missing_ok=True)
+                removed += 1
+                reclaimed += size
+                if kind == "posters" and path.name.casefold().endswith("_4.jpg"):
+                    poster_removed = True
+            except OSError as error:
+                blocked.append({"kind": kind, "name": path.name,
+                                "reason": error.strerror or str(error)})
+            if checkpoint and not checkpoint(cache_checkpoint=dict(cache_removed=removed, bytes_reclaimed=reclaimed,
+                                                                    cache_blocked=blocked)):
+                raise UserInterruptedError("errors.webResourceSync.cacheCleanupStopped")
+    finally:
+        if poster_removed and on_poster_removed is not None:
+            on_poster_removed()
     if progress:
         progress(checked=0, total=None, **message_fields("jobMessage.webResourceSync.tidyingCache"))
     for directory in sorted(plan["dirs"], key=lambda item: len(item.parts), reverse=True):

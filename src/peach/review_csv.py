@@ -17,6 +17,7 @@ AGENTS.md 把 CSV 定为「复核产物」：可机读、可重放，结论必�
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 import threading
 from collections.abc import Iterable, Mapping, Sequence
@@ -189,20 +190,37 @@ def latest_candidate_file(category: str, root: Path | None = None) -> Path | Non
 MULTI_BATCH_CATEGORIES = frozenset({"metadata_fields"})
 
 
-def candidate_root_version(root: Path | None = None) -> int | None:
-    """候选目录的版本，复核缓存拿它当键的一部分：目录与这一层 CSV 的最大修改时间。
+def candidate_root_version(root: Path | None = None) -> str:
+    """候选目录里 CSV 文件的版本签名，复核缓存与结果版本拿它认「候选有没有变」。
 
-    候选文件都直接放在这一层。新增批次、改名替换与删除改的是目录时间，同名批次原地
-    重写只改文件时间，两样都算进来，复核页才能一直缓存到候选真的变了为止。
+    `candidate_root` 默认是 `generated/`，里面同时存放 `timeline/`、`posters/`、
+    `snapshots/` 等派生子目录；只按本层 `.csv` 文件的名称、修改时间与字节数汇总签名，
+    新增、删除、改名与原地重写均可识别，而子目录与非 CSV 文件变动不触发复核失效。
+    目录不存在或尚无 `.csv` 文件时统一返回 `"0"`。
     """
     base = root or GENERATED_DIR
+    entries: list[tuple[str, int, int]] = []
     try:
-        with os.scandir(base) as entries:
-            stamps = [entry.stat().st_mtime_ns for entry in entries
-                      if entry.name.endswith(".csv") and entry.is_file()]
-        return max([base.stat().st_mtime_ns, *stamps])
+        with os.scandir(base) as listing:
+            for entry in listing:
+                if not entry.name.endswith(".csv"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.name, stat.st_mtime_ns, stat.st_size))
     except OSError:
-        return None
+        return "0"
+    if not entries:
+        return "0"
+    entries.sort()
+    digest = hashlib.blake2b(digest_size=8)
+    for name, mtime_ns, size in entries:
+        digest.update(f"{name}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+    return digest.hexdigest()
 
 
 def candidate_files(category: str, root: Path | None = None) -> list[Path]:

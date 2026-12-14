@@ -59,6 +59,99 @@ it('关注结果变了，统计与口味也重取：两页的服务端缓存都�
   expect(queryClient.getQueryState(['catalog-grid'])?.isInvalidated).toBe(false);
 });
 
+it('图片版本按域隔离：本地海报、封面、厂牌标识与实体图只刷新各自消费方，时间轴键不触发失效', async () => {
+  const keys = [
+    ['catalog-grid'], ['item', 1], ['feed-new', 'home'], ['jav-discoveries'],
+    ['jav-releases'], ['jav-detail', 'ABC-001'], ['wants'], ['follow-feed'],
+    ['index', 'performers'], ['stats'], ['taste', 'all'], ['review'], ['avatar-choices', 'performer', 1],
+  ];
+  const seed = () => {
+    queryClient.clear();
+    for (const key of keys) queryClient.setQueryData(key, '旧');
+  };
+  const invalidated = (key: unknown[]) => queryClient.getQueryState(key)?.isInvalidated;
+
+  seed();
+  await createResultRefresher()({ posters: '0' }, { posters: '1' });
+  expect(invalidated(['catalog-grid'])).toBe(true);
+  expect(invalidated(['item', 1])).toBe(true);
+  expect(invalidated(['feed-new', 'home'])).toBe(false);
+  expect(invalidated(['jav-discoveries'])).toBe(false);
+  expect(invalidated(['follow-feed'])).toBe(false);
+  expect(invalidated(['index', 'performers'])).toBe(false);
+  expect(invalidated(['stats'])).toBe(false);
+  expect(invalidated(['avatar-choices', 'performer', 1])).toBe(false);
+
+  seed();
+  await createResultRefresher()({ covers: '1' }, { covers: '2' });
+  expect(invalidated(['catalog-grid'])).toBe(true);
+  expect(invalidated(['feed-new', 'home'])).toBe(true);
+  expect(invalidated(['review'])).toBe(true);
+  expect(invalidated(['avatar-choices', 'performer', 1])).toBe(true);
+  expect(invalidated(['follow-feed'])).toBe(false);
+
+  seed();
+  await createResultRefresher()({ logos: '1' }, { logos: '2' });
+  expect(invalidated(['catalog-grid'])).toBe(true);
+  expect(invalidated(['index', 'performers'])).toBe(true);
+  expect(invalidated(['jav-discoveries'])).toBe(true);
+  expect(invalidated(['jav-releases'])).toBe(true);
+  expect(invalidated(['jav-detail', 'ABC-001'])).toBe(true);
+  expect(invalidated(['feed-new', 'home'])).toBe(false);
+  expect(invalidated(['wants'])).toBe(false);
+  expect(invalidated(['follow-feed'])).toBe(false);
+  expect(invalidated(['review'])).toBe(false);
+  expect(invalidated(['avatar-choices', 'performer', 1])).toBe(false);
+
+  seed();
+  await createResultRefresher()({ avatars: '1' }, { avatars: '2' });
+  expect(invalidated(['catalog-grid'])).toBe(true);
+  expect(invalidated(['follow-feed'])).toBe(true);
+  expect(invalidated(['feed-new', 'home'])).toBe(true);
+  expect(invalidated(['review'])).toBe(true);
+  expect(invalidated(['taste', 'all'])).toBe(true);
+  expect(invalidated(['avatar-choices', 'performer', 1])).toBe(true);
+
+  seed();
+  await createResultRefresher()({ timeline: '1' }, { timeline: '2' });
+  for (const key of keys) expect(invalidated(key)).toBe(false);
+});
+
+it('挂载后立即建立结果版本基线，另一处扫描任务在轮询间完成时刷新扫描状态', async () => {
+  let revision = '1';
+  const fetched: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    fetched.push(url);
+    if (url.includes('/api/result-updates')) {
+      return { ok: true, json: async () => ({ busy: false, running_tasks: [], result_versions: { library_processing: revision } }) };
+    }
+    throw new Error(`unexpected ${url}`);
+  }));
+  let status = '旧失败';
+  const read = vi.fn(async () => status);
+  function Card() {
+    const query = useQuery({ queryKey: ['library-processing'], queryFn: read });
+    return <p>{query.data}</p>;
+  }
+  try {
+    const host = await mount(<QueryClientProvider client={queryClient}><ResultUpdates openItem={vi.fn()} /><Card /></QueryClientProvider>);
+    await settle();
+    expect(fetched.some(url => url.includes('/api/result-updates'))).toBe(true);
+    expect(host.textContent).toBe('旧失败');
+    await act(async () => {
+      revision = '2';
+      status = '已完成';
+      queryClient.setQueryData(RESULT_UPDATES_KEY, { busy: false, running_tasks: [], result_versions: { library_processing: revision } });
+    });
+    await settle();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toBe('已完成');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('版本到达前已发出的读取结束后再核查一次，旧响应不能盖住确认结果', async () => {
   const old = pending<string>();
   let reads = 0;

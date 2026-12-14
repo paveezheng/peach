@@ -63,7 +63,8 @@ export function Application() {
   const deferredReady = useDeferredBootReady(Boolean(actions));
   const notificationHost = document.getElementById('notificationCenter');
   return <RouterRoot actions={actions} processing background={actions ? <>
-    <ResultUpdates openItem={actions.openItem} navigate={actions.navigate} deferPolling={!deferredReady} />
+    {/* 结果版本与入库通知基线须在首屏读数前立即建好，不能延后到空闲窗口，否则期间完成的任务会被当成基线漏刷。 */}
+    <ResultUpdates openItem={actions.openItem} navigate={actions.navigate} />
     {notificationHost instanceof HTMLButtonElement
       ? createPortal(<NotificationCenter actions={actions} trigger={notificationHost} deferPolling={!deferredReady} />, notificationHost) : null}
   </> : null} />;

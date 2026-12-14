@@ -450,6 +450,178 @@ class TasksEndpointTests(unittest.TestCase):
         self.assertEqual(after['catalog'], before['catalog'])
         self.assertEqual(after['discoveries'], before['discoveries'])
 
+    def test_timeline_and_ondemand_cache_writes_do_not_mutate_result_versions(self):
+        """时间轴预览、按需裁帧、按需裁头像与派生子目录创建不推动结果版本；各类图片键各自隔离。"""
+        from pathlib import Path
+        generated = Path(self.tmp.name) / 'generated'
+        self.contract.candidate_root = generated
+        self.contract.timeline_root = generated / 'timeline'
+        self.contract.poster_root = generated / 'posters'
+        self.contract.avatar_root = generated / 'avatars'
+        self.contract.cover_root = generated / 'covers'
+        self.contract.logo_root = generated / 'logos'
+
+        before = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        self.assertNotIn('artwork', before)
+        self.assertTrue({'covers', 'avatars', 'logos', 'posters'} <= set(before))
+
+        # 建 generated/timeline 及分桶文件：既不改图片版本，也不触发 candidate_root 的 review 版本。
+        bucket = self.contract.timeline_root / '01' / '1'
+        bucket.mkdir(parents=True)
+        (bucket / '000.jpg').write_bytes(b'sheet')
+        (bucket / 'meta.json').write_text('{"frames":1,"interval":10}', encoding='utf-8')
+        self.assertEqual(web_tasks.q_result_updates(self.contract, {})['result_versions'], before)
+
+        # 按需 /poster 裁帧写进 poster_root：不推动任何结果版本。
+        self.contract.poster_root.mkdir(parents=True, exist_ok=True)
+        (self.contract.poster_root / '1_4.jpg').write_bytes(b'poster')
+        (self.contract.poster_root / '1_5.jpg').write_bytes(b'hover')
+        (self.contract.poster_root / '1_4.jpg.rule').write_text('previews', encoding='utf-8')
+        self.assertEqual(web_tasks.q_result_updates(self.contract, {})['result_versions'], before)
+
+        # 按需 /avatar 裁图写进 avatar_root：不推动任何结果版本。
+        self.contract.avatar_root.mkdir(parents=True, exist_ok=True)
+        (self.contract.avatar_root / '42.jpg').write_bytes(b'crop')
+        (self.contract.avatar_root / '42.jpg.rule').write_text('previews', encoding='utf-8')
+        self.assertEqual(web_tasks.q_result_updates(self.contract, {})['result_versions'], before)
+
+        # 各类权威产物写入只推动自身对应的版本键。
+        self.contract.cover_root.mkdir(parents=True, exist_ok=True)
+        (self.contract.cover_root / 'ABC-001.jpg').write_bytes(b'cover')
+        after_cover = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        self.assertNotEqual(after_cover['covers'], before['covers'])
+        for other in ('avatars', 'logos', 'posters', 'review', 'catalog', 'follow', 'discoveries'):
+            self.assertEqual(after_cover[other], before[other])
+
+        (self.contract.avatar_root / 'performer-1.img').write_bytes(b'portrait')
+        after_avatar = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        self.assertNotEqual(after_avatar['avatars'], after_cover['avatars'])
+        for other in ('covers', 'logos', 'posters', 'review', 'catalog', 'follow', 'discoveries'):
+            self.assertEqual(after_avatar[other], after_cover[other])
+
+        self.contract.logo_root.mkdir(parents=True, exist_ok=True)
+        (self.contract.logo_root / 'StudioA.img').write_bytes(b'logo')
+        after_logo = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        self.assertNotEqual(after_logo['logos'], after_avatar['logos'])
+        for other in ('covers', 'avatars', 'posters', 'review', 'catalog', 'follow', 'discoveries'):
+            self.assertEqual(after_logo[other], after_avatar[other])
+
+        self.contract.note_local_poster()
+        after_poster = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        self.assertNotEqual(after_poster['posters'], after_logo['posters'])
+        for other in ('covers', 'avatars', 'logos', 'review', 'catalog', 'follow', 'discoveries'):
+            self.assertEqual(after_poster[other], after_logo[other])
+
+        (generated / 'metadata-field-candidates-20261214.csv').write_text('item_key\nx\n', encoding='utf-8')
+        after_csv = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        self.assertNotEqual(after_csv['review'], after_poster['review'])
+        for other in ('covers', 'avatars', 'logos', 'posters', 'catalog', 'follow', 'discoveries'):
+            self.assertEqual(after_csv[other], after_poster[other])
+
+    def test_throttled_versions_track_keys_independently_and_throttle_idle_batches(self):
+        """各版本键独立节流互不重置；空闲队列批处理同样节流且不误报 busy，排空后立即放行。"""
+        now = [1000.0]
+        run = self.store.start('library-processing', trigger='manual')
+        with unittest.mock.patch('peach.web_tasks.time.monotonic', lambda: now[0]):
+            first = web_tasks.q_result_updates(self.contract, {})['result_versions']
+            # t=1005 仅关注回写变动，按住到满间隔。
+            with self.contract.cache_lock:
+                self.contract.cache_landed['follow_item'] = 1
+            now[0] = 1005.0
+            self.assertEqual(web_tasks.q_result_updates(self.contract, {})['result_versions'], first)
+            # t=1030 仅释放 follow，不重设 catalog 的独立计时。
+            now[0] = 1030.0
+            step1 = web_tasks.q_result_updates(self.contract, {})['result_versions']
+            self.assertNotEqual(step1['follow'], first['follow'])
+            self.assertEqual(step1['catalog'], first['catalog'])
+            # t=1035 catalog 首次变动，距上次发布(1000)已满 30s，立即放出；随后快速写入则按住到 1065。
+            now[0] = 1035.0
+            self._insert_asset('indep-1.mp4', background=True)
+            step2 = web_tasks.q_result_updates(self.contract, {})['result_versions']
+            self.assertNotEqual(step2['catalog'], step1['catalog'])
+            now[0] = 1040.0
+            self._insert_asset('indep-2.mp4', background=True)
+            self.assertEqual(web_tasks.q_result_updates(self.contract, {})['result_versions'], step2)
+
+            # 结束显式任务并切换为空闲批处理：busy 为 False，仍按间隔节流；队列排空后立即放行。
+            self.store.finish(run.id, 'succeeded')
+            settled = web_tasks.q_result_updates(self.contract, {})
+            self.assertFalse(settled['busy'])
+            self.assertNotEqual(settled['result_versions']['catalog'], step2['catalog'])
+
+            self.contract.idle_batch_active = True
+            now[0] = 1045.0
+            self._insert_asset('idle-1.mp4', background=True)
+            held_idle = web_tasks.q_result_updates(self.contract, {})
+            self.assertFalse(held_idle['busy'])
+            self.assertEqual(held_idle['result_versions'], settled['result_versions'])
+
+            # 衔接窗口内继续按住，窗口过期或排空后立即放出。
+            self.contract.idle_batch_active = False
+            self.contract.idle_batch_until = 1055.0
+            now[0] = 1050.0
+            self.assertEqual(web_tasks.q_result_updates(self.contract, {})['result_versions'],
+                             settled['result_versions'])
+            self.contract.idle_batch_until = 0.0
+            now[0] = 1051.0
+            flushed = web_tasks.q_result_updates(self.contract, {})['result_versions']
+            self.assertNotEqual(flushed['catalog'], settled['result_versions']['catalog'])
+
+    def test_idle_work_step_tracks_queue_drain_for_result_throttling(self):
+        """IdleWork 执行队列项期间与两项衔接窗口内维持节流，队列排空后立即清零。"""
+        from pathlib import Path
+        from types import SimpleNamespace
+        from peach.web_idle_work import IdleWork
+
+        items = [('preview:1', 'v1'), ('preview:2', 'v2')]
+        seen_active: list[bool] = []
+
+        class FakeQueue:
+            def first(self, *, kinds=None):
+                return items[0] if items else None
+
+        worker = IdleWork(
+            FakeQueue(), self.contract, SimpleNamespace(), None,
+            SimpleNamespace(ffmpeg=lambda: SimpleNamespace(path=Path('ffmpeg'))),
+            None, idle=lambda: True, writable=lambda: True, stopping=lambda: False,
+            aggregates=(), photo=None, cover=None, avatar=None, transcodes=None,
+        )
+        worker.processing = SimpleNamespace(ready=lambda: True)
+
+        def run_entry(entry):
+            seen_active.append(self.contract.idle_batch_active)
+            items.remove(entry)
+
+        worker._run_entry = run_entry
+        prefs = {'playback_cache_idle': False, 'previews_idle': True, 'timeline_idle': False,
+                 'images_idle': False, 'precompute_idle': False}
+        worker.step(prefs)
+        self.assertEqual(seen_active, [True])
+        self.assertFalse(self.contract.idle_batch_active)
+        self.assertTrue(self.contract.is_idle_batch_active())
+
+        worker.step(prefs)
+        self.assertEqual(seen_active, [True, True])
+        self.assertFalse(self.contract.idle_batch_active)
+        self.assertFalse(self.contract.is_idle_batch_active())
+
+    def test_poster_cleanup_notifies_local_poster_version_only_for_primary_poster(self):
+        """清理孤儿海报时只有删除 `*_4.jpg` 主海报才推动 `posters` 版本，删悬停格不推动。"""
+        from pathlib import Path
+        from peach import web_resource_sync
+
+        posters = Path(self.tmp.name) / 'posters'
+        posters.mkdir()
+        (posters / '7_5.jpg').write_bytes(b'hover')
+        (posters / '8_4.jpg').write_bytes(b'primary')
+        self.contract.poster_root = posters
+        self.contract.resource_cleanup_enabled = True
+        before = self.contract.local_poster_version
+        web_resource_sync.clean_purged_caches(self.contract, [(7, None)])
+        self.assertEqual(self.contract.local_poster_version, before)
+        web_resource_sync.clean_purged_caches(self.contract, [(8, None)])
+        self.assertEqual(self.contract.local_poster_version, before + 1)
+
     def test_finished_runs_are_listed_without_a_query_per_row(self):
         """最近完成那一页两百来条大多早已结束：控制状态与资源占用只问还有活动的那几条，连接数不随页长增长。"""
         from unittest import mock
