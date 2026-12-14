@@ -83,6 +83,7 @@ html[data-theme-snapshot] :is([data-sidebar-drawer],[data-sidebar-glide]){backdr
    宿主通过 `position:fixed;z-index:97` 建立层叠上下文而不设 Backdrop Root，保证兄弟折射层正确采样。 */
 [data-sidebar-drawer][data-sidebar-drawer]:has(>[data-glass-drift]),[data-sidebar-drawer][data-sidebar-drawer][class~=open]:has(>[data-glass-drift]){background-size:0 0,0 0,auto;animation:none}
 [data-sidebar-drawer][data-sidebar-drawer][data-optic-surface="sibling"],[data-sidebar-drawer][data-sidebar-drawer][class~=open][data-optic-surface="sibling"]{background:none;backdrop-filter:none;animation:none;isolation:auto;box-shadow:var(--glass-shadow)}
+[data-sidebar-drawer][data-sidebar-drawer][data-optic-surface="sibling"][data-drawer-backdrop="edge"],[data-sidebar-drawer][data-sidebar-drawer][class~=open][data-optic-surface="sibling"][data-drawer-backdrop="edge"]{background:linear-gradient(to right,var(--glass-page-base) calc(100% - 42px),transparent calc(100% - 42px))}
 :root:not([data-glow-native]) [data-sidebar-drawer][data-sidebar-drawer]{--glass-drift-a:none;--glass-drift-b:none}
 :root[data-glow-native] [data-sidebar-drawer][data-sidebar-drawer]>[data-glass-drift]{display:block;position:absolute;inset:0;z-index:-2;overflow:hidden;border-radius:inherit;pointer-events:none}
 /* 玻璃滑块在滚动层下、抽屉背景上，跟随当前项和悬停项。 */
@@ -135,7 +136,8 @@ body[class~=drawer-open]{--railW:296px}
 #filterBtn[aria-expanded=true]:dir(ltr) > svg,#filterBtn[aria-expanded=false]:dir(rtl) > svg{transform:scaleX(-1)}
 @media (prefers-reduced-motion:reduce){#filterBtn > svg{transition:none}}
 [data-sidebar-drawer] [data-sidebar-head]{gap:8px;min-height:36px}
-[data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]) span{white-space:nowrap;min-width:0;max-width:190px;overflow:hidden;opacity:1;filter:blur(0);transition:max-width var(--board-motion),opacity var(--board-motion),filter var(--board-motion)}
+/* 固定宽度标签由抽屉 `overflow:hidden` 自然裁切，开合只过渡合成线程 `opacity` 与 `filter`，避免逐帧 flex `max-width` 重排。 */
+[data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]) span{white-space:nowrap;flex:1 1 0;width:190px;min-width:0;overflow:hidden;opacity:1;filter:blur(0);transition:opacity var(--board-motion),filter var(--board-motion)}
 /* 桌面：收起成一条 60 宽的图标列，展开到 260。 */
 @media (min-width:761px){
   html>body{--sidebar-visible-width:var(--sidebar-pull-width,60px);--railW:calc(var(--sidebar-visible-width) + 12px);--sidebar-resize-motion:.2s cubic-bezier(.22,1,.36,1);transition:padding-left var(--sidebar-resize-motion)}
@@ -144,7 +146,7 @@ body[class~=drawer-open]{--railW:296px}
   [data-sidebar-drawer] [data-sidebar-scroll]{padding:12px}
   [data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]){padding:8px;gap:8px;min-width:36px}
   [data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]) svg{width:var(--icon-inline);height:var(--icon-inline);flex:none}
-  [data-sidebar-drawer]:not([class~=open]) [data-sidebar-nav] :is(button[data-nav],a[data-nav]) span{max-width:0;opacity:0;filter:blur(4px)}
+  [data-sidebar-drawer]:not([class~=open]) [data-sidebar-nav] :is(button[data-nav],a[data-nav]) span{flex:0 0 0;width:0;opacity:0;filter:blur(4px)}
   [data-sidebar-drawer]:not([class~=open]) [data-sidebar-nav] :is(button[data-nav],a[data-nav]){gap:0}
   [data-sidebar-drawer]:not([class~=open]) :is([data-sidebar-filter-groups],[data-sidebar-group]){display:none}
   [data-sidebar-drawer]:not([class~=open]) [data-sidebar-head]{flex-direction:column-reverse}

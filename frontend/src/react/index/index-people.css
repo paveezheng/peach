@@ -1,6 +1,10 @@
 /* 名册格（索引页与资料页名册同一格）：格底 `--ground`，头像框取占位底 `--media-placeholder`，
  * 首字与读数 `--muted`，首字用 Bahnschrift。头像框是半透明的一层，压在格底和悬停底上都深（浅色）
  * 或亮（暗色）一档，没有头像时圆框照样看得出来。悬停时主文字色掺 6% 进格底。 */
+.peach-react [data-index-grid]:not([data-layout="list"]) > [data-index-cell] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
 .peach-react [data-index-grid]:not([data-layout="list"]) [data-index-cell] {
   background: var(--ground);
 }
