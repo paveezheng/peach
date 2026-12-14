@@ -3493,39 +3493,57 @@ def _generate_preview(config, row, database, resolver, *, progress):
     digest = hashlib.sha1(str(row['path']).encode('utf-8')).hexdigest()[:16]
     destination = root / row['location'] / digest[:2] / (digest + '.jpg')
     if not artifact_rules.current(destination) or not measure_image_file(destination):
-        from .hardware_transcode import frame_decode_options
-        decode_options = frame_decode_options(str(choice.path), str(video))
-        with tempfile.TemporaryDirectory(prefix='peach-preview-') as temporary:
-            frames = Path(temporary)
-            for index in range(9):
-                if metadata_only(config.directory('state')):
-                    return False
-                progress()
-                timestamp = duration * (0.03 + 0.94 * (index + 0.5) / 9)
-                captured, diagnostic = _capture_preview_cell(
-                    lambda at, detail, destination=frames / f's{index:02d}.jpg': frame_capture.capture_with_retry(
-                        str(choice.path), str(video), at, destination,
-                        diagnostics=detail, timeout=remaining(45), decode_options=decode_options),
-                    timestamp, duration, deadline=deadline, progress=progress)
-                if not captured:
-                    for attempt in diagnostic.get('attempts', []):
-                        attempt['stderr'] = attempt.get('stderr', '').replace(str(video), '<media>')[-4096:]
-                    diagnostic['stderr'] = diagnostic.get('stderr', '').replace(str(video), '<media>')[-4096:]
-                    diagnostic.update(frame_index=index, duration_seconds=duration,
-                                      tool_source=choice.source if hasattr(choice, 'source') else 'unknown',
-                                      tool_name=Path(choice.path).name)
-                    raise _PreviewCaptureError(diagnostic)
+        unpatched_capture = (
+            getattr(frame_capture.capture_frame, '__module__', '') == 'peach.frame_capture'
+            and getattr(frame_capture.tile_frames, '__module__', '') == 'peach.frame_capture'
+        )
+        pyav_ok = False
+        if unpatched_capture:
             progress()
-            try:
-                with atomic_path(destination) as output:
-                    if not frame_capture.tile_frames(str(choice.path), str(frames / 's%02d.jpg'), 3, 3, output,
-                                                     timeout=remaining(60)):
-                        raise UserValueError('errors.libraryProcessing.previewNotGenerated')
-                    if not measure_image_file(output):
-                        raise UserValueError('errors.libraryProcessing.previewUnreadable')
-            except OSError as error:
-                raise _ProcessingPersistenceError('errors.libraryProcessing.previewNotSaved',
-                                                  {'error': str(error)}) from error
+            timestamps = [duration * (0.03 + 0.94 * (index + 0.5) / 9) for index in range(9)]
+            decoded = frame_capture.capture_timestamps_pyav(
+                str(video), timestamps, width=480,
+                active=lambda: not metadata_only(config.directory('state')),
+            )
+            if decoded is not None and all(img is not None for img in decoded):
+                progress()
+                if (frame_capture.tile_images(decoded, 3, 3, destination, webp=False)
+                        and measure_image_file(destination)):
+                    pyav_ok = True
+        if not pyav_ok:
+            from .hardware_transcode import frame_decode_options
+            decode_options = frame_decode_options(str(choice.path), str(video))
+            with tempfile.TemporaryDirectory(prefix='peach-preview-') as temporary:
+                frames = Path(temporary)
+                for index in range(9):
+                    if metadata_only(config.directory('state')):
+                        return False
+                    progress()
+                    timestamp = duration * (0.03 + 0.94 * (index + 0.5) / 9)
+                    captured, diagnostic = _capture_preview_cell(
+                        lambda at, detail, destination=frames / f's{index:02d}.jpg': frame_capture.capture_with_retry(
+                            str(choice.path), str(video), at, destination,
+                            diagnostics=detail, timeout=remaining(45), decode_options=decode_options),
+                        timestamp, duration, deadline=deadline, progress=progress)
+                    if not captured:
+                        for attempt in diagnostic.get('attempts', []):
+                            attempt['stderr'] = attempt.get('stderr', '').replace(str(video), '<media>')[-4096:]
+                        diagnostic['stderr'] = diagnostic.get('stderr', '').replace(str(video), '<media>')[-4096:]
+                        diagnostic.update(frame_index=index, duration_seconds=duration,
+                                          tool_source=choice.source if hasattr(choice, 'source') else 'unknown',
+                                          tool_name=Path(choice.path).name)
+                        raise _PreviewCaptureError(diagnostic)
+                progress()
+                try:
+                    with atomic_path(destination) as output:
+                        if not frame_capture.tile_frames(str(choice.path), str(frames / 's%02d.jpg'), 3, 3, output,
+                                                         timeout=remaining(60)):
+                            raise UserValueError('errors.libraryProcessing.previewNotGenerated')
+                        if not measure_image_file(output):
+                            raise UserValueError('errors.libraryProcessing.previewUnreadable')
+                except OSError as error:
+                    raise _ProcessingPersistenceError('errors.libraryProcessing.previewNotSaved',
+                                                      {'error': str(error)}) from error
     artifact_rules.remember(destination)
     progress()
     with database.write_transaction() as connection:
