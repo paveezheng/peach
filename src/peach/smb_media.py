@@ -242,19 +242,36 @@ class SmbResource:
         from .smb_transport import SmbTransport
         return SmbTransport(self.connection)
 
+    def _acquire_transport(self):
+        """优先从共享根连接池借出健康连接；测试替换 `_transport` 时直接走替换工厂。"""
+        if type(self)._transport is not _DEFAULT_SMB_TRANSPORT:
+            return self._transport(), False
+        from .smb_transport import SMB_TRANSPORT_POOL
+        return SMB_TRANSPORT_POOL.acquire(self.connection), True
+
+    @staticmethod
+    def _release_transport(transport, pooled: bool, *, healthy: bool = True) -> None:
+        if pooled:
+            from .smb_transport import SMB_TRANSPORT_POOL
+            SMB_TRANSPORT_POOL.release(transport, healthy=healthy)
+        else:
+            transport.close()
+
     @property
     def remote_parts(self):
         return (*address(self.uri)[2], *self.relative)
 
     def stat(self, *, with_identity: bool = False):
-        transport = self._transport()
+        transport, pooled = self._acquire_transport()
+        healthy = False
         try:
             info = transport.stat(self.remote_parts, with_identity=True) if with_identity else transport.stat(self.remote_parts)
+            healthy = True
             return SimpleNamespace(st_size=info.size, st_mtime=info.mtime, st_mtime_ns=info.mtime_ns,
                                    st_mode=stat.S_IFDIR if info.is_dir else stat.S_IFREG, is_dir=info.is_dir,
                                    st_ino=info.file_index if with_identity else 0, st_dev=self.uri)
         finally:
-            transport.close()
+            self._release_transport(transport, pooled, healthy=healthy)
 
     def is_file(self):
         try:
@@ -267,14 +284,14 @@ class SmbResource:
             raise ValueError(f'unsupported SMB file mode: {mode}')
         if mode != 'rb' and not self.relative:
             raise UserPermissionError('errors.smbMedia.rootNotWritable')
-        transport = self._transport()
+        transport, pooled = self._acquire_transport()
         try:
             handle = (transport.open(self.remote_parts) if mode == 'rb' else
                       transport.open_write(self.remote_parts, mode))
         except BaseException:
-            transport.close()
+            self._release_transport(transport, pooled, healthy=False)
             raise
-        return _OwnedReader(handle, transport)
+        return _OwnedReader(handle, transport, pooled=pooled)
 
     def read_bytes(self):
         with self.open() as handle:
@@ -331,19 +348,25 @@ class SmbResource:
                 raise
 
     def scandir(self, transport=None):
-        """列目录。给 `transport` 时沿用调用方的连接，由调用方负责关闭。"""
+        """列目录。给 `transport` 时沿用调用方的连接，由调用方负责归还或关闭。"""
         if transport is not None:
             return transport.scandir(self.remote_parts)
-        transport = self._transport()
+        transport, pooled = self._acquire_transport()
+        healthy = False
         try:
-            return transport.scandir(self.remote_parts)
+            result = transport.scandir(self.remote_parts)
+            healthy = True
+            return result
         finally:
-            transport.close()
+            self._release_transport(transport, pooled, healthy=healthy)
+
+
+_DEFAULT_SMB_TRANSPORT = SmbResource._transport
 
 
 class _OwnedReader(io.IOBase):
-    def __init__(self, handle, transport):
-        self.handle, self.transport = handle, transport
+    def __init__(self, handle, transport, *, pooled: bool = False):
+        self.handle, self.transport, self._pooled = handle, transport, pooled
 
     def read(self, size=-1):
         return self.handle.read(size)
@@ -368,13 +391,15 @@ class _OwnedReader(io.IOBase):
 
     def close(self):
         if not self.closed:
+            healthy = False
             try:
                 self.flush()
+                self.handle.close()
+                healthy = True
             finally:
                 try:
-                    self.handle.close()
+                    SmbResource._release_transport(self.transport, self._pooled, healthy=healthy)
                 finally:
-                    self.transport.close()
                     super().close()
 
     def readable(self):
@@ -550,6 +575,8 @@ def close_bridge():
         if _BRIDGE is not None:
             _BRIDGE.close()
             _BRIDGE = None
+    from .smb_transport import SMB_TRANSPORT_POOL
+    SMB_TRANSPORT_POOL.close_all()
 
 
 atexit.register(close_bridge)

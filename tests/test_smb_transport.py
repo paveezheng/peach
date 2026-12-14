@@ -382,5 +382,110 @@ class SmbDeadlineTests(unittest.TestCase):
         self.assertEqual(reader.tell(), 6)
 
 
+class SmbPoolAndCompoundTests(unittest.TestCase):
+    def test_pool_reuses_healthy_transport_evicts_ttl_and_drops_unhealthy(self):
+        from peach.smb_transport import SmbTransportPool
+
+        now = [100.0]
+        pool = SmbTransportPool(max_per_key=2, idle_ttl=30.0)
+        cfg = SmbConnection("nas.invalid", "share", "u", "p", timeout=5.0)
+        t1 = Mock(spec=SmbTransport)
+        t1.connection = cfg
+        t1.is_healthy.return_value = True
+        t2 = Mock(spec=SmbTransport)
+        t2.connection = cfg
+        t2.is_healthy.return_value = True
+        t3 = Mock(spec=SmbTransport)
+        t3.connection = cfg
+        t3.is_healthy.return_value = True
+
+        with patch("peach.smb_transport.time.monotonic", side_effect=lambda: now[0]):
+            pool.release(t1)
+            pool.release(t2)
+            # 超过 max_per_key=2 的连接立刻关闭。
+            pool.release(t3)
+            t3.close.assert_called_once()
+            # 命中健康复用。
+            self.assertIs(pool.acquire(cfg), t2)
+            # 超过 TTL 的连接被淘汰关闭，回退新建。
+            now[0] += 40.0
+            fresh = pool.acquire(cfg)
+            self.assertIsNot(fresh, t1)
+            t1.close.assert_called_once()
+            # 不健康连接归还直接关闭不入池。
+            bad = Mock(spec=SmbTransport)
+            bad.connection = cfg
+            bad.is_healthy.return_value = False
+            pool.release(bad)
+            bad.close.assert_called_once()
+            pool.close_all()
+
+    def test_compound_check_parents_and_close_fds_use_single_round_trip(self):
+        cfg = SmbConnection("nas.invalid", "media", "u", "p", timeout=1.0)
+        conn = _DeadlineConnection(cfg)
+        conn.transport = SimpleNamespace(connected=True)
+        conn.disconnect = Mock()
+        conn.send_compound = Mock(side_effect=lambda msgs, **kw: [object() for _ in msgs])
+        tree = SimpleNamespace(session=SimpleNamespace(session_id=1), tree_connect_id=2, is_dfs_share=False)
+
+        transport = SmbTransport(cfg)
+        transport._conn = conn
+        transport._tree = tree
+
+        created = []
+
+        def make_open(_tree, name):
+            fd = Mock()
+            fd.file_name = name
+            fd.connected = False
+            fd.file_attributes = 0
+
+            def create_fn(*args, **kwargs):
+                self.assertEqual(kwargs.get("send"), False)
+
+                def unpack(_req):
+                    fd.connected = True
+
+                return ("CREATE:" + name, unpack)
+
+            def close_fn(*args, **kwargs):
+                self.assertEqual(kwargs.get("send"), False)
+
+                def unpack(_req):
+                    fd.connected = False
+
+                return ("CLOSE:" + name, unpack)
+
+            fd.create.side_effect = create_fn
+            fd.close.side_effect = close_fn
+            created.append(fd)
+            return fd
+
+        with patch("peach.smb_transport.Open", side_effect=make_open):
+            parents = transport._check_parents(("a", "b", "c.mp4"))
+            self.assertEqual([fd.file_name for fd in parents], ["a", "a\\b"])
+            self.assertEqual(conn.send_compound.call_count, 1)
+            self.assertEqual(conn.send_compound.call_args.args[0], ["CREATE:a", "CREATE:a\\b"])
+            transport._close_fds(parents)
+            self.assertEqual(conn.send_compound.call_count, 2)
+            self.assertEqual(conn.send_compound.call_args.args[0], ["CLOSE:a", "CLOSE:a\\b"])
+            self.assertTrue(all(not fd.connected for fd in parents))
+
+        # 祖先含重解析点时拒绝并关闭所有已打开祖先句柄。
+        conn.send_compound.reset_mock()
+        created.clear()
+
+        def make_reparse_open(_tree, name):
+            fd = make_open(_tree, name)
+            if name == "a\\b":
+                fd.file_attributes = FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT
+            return fd
+
+        with patch("peach.smb_transport.Open", side_effect=make_reparse_open):
+            with self.assertRaises(PermissionError):
+                transport._check_parents(("a", "b", "c.mp4"))
+            self.assertTrue(all(not fd.connected for fd in created))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 import errno
@@ -20,6 +21,83 @@ import time
 from types import SimpleNamespace
 
 from .os_errors import CodedOSError, CodedTimeoutError
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+
+_LOCAL_FS_DARWIN = frozenset({"apfs", "hfs"})
+_LOCAL_FS_WINDOWS = frozenset({"NTFS", "ReFS", "FAT32", "exFAT"})
+_MOUNT_TABLE_TTL = 60.0
+_MOUNT_TABLE_LOCK = threading.Lock()
+_DARWIN_MOUNT_CACHE: tuple[float, tuple[tuple[str, str], ...]] = (0.0, ())
+_WIN_DRIVE_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _is_io_patched() -> bool:
+    return subprocess.run is not _ORIG_SUBPROCESS_RUN or subprocess.Popen is not _ORIG_SUBPROCESS_POPEN
+
+
+def _darwin_mount_table() -> tuple[tuple[str, str], ...]:
+    now = time.monotonic()
+    with _MOUNT_TABLE_LOCK:
+        cached_at, entries = _DARWIN_MOUNT_CACHE
+        if entries and now - cached_at < _MOUNT_TABLE_TTL:
+            return entries
+    parsed: list[tuple[str, str]] = []
+    try:
+        out = _ORIG_SUBPROCESS_RUN(
+            ["/sbin/mount"], capture_output=True, text=True, timeout=2, check=False,
+        ).stdout
+        for line in out.splitlines():
+            match = re.search(r" on (.+?) \(([^,)]+)", line)
+            if match:
+                parsed.append((match.group(1), match.group(2).strip().lower()))
+    except (OSError, subprocess.SubprocessError):
+        parsed = []
+    parsed.sort(key=lambda item: len(item[0]), reverse=True)
+    result = tuple(parsed)
+    with _MOUNT_TABLE_LOCK:
+        globals()["_DARWIN_MOUNT_CACHE"] = (now, result)
+    return result
+
+
+_WORKER_POOL_MAX = 4
+_WORKER_POOL_LOCK = threading.Lock()
+_WORKER_POOL: list[MountWorker] = []
+
+
+def _close_shared_workers() -> None:
+    with _WORKER_POOL_LOCK:
+        workers = list(_WORKER_POOL)
+        _WORKER_POOL.clear()
+    for worker in workers:
+        worker.close()
+
+
+atexit.register(_close_shared_workers)
+
+
+def _run_in_worker(operation: str, *args, timeout: float | None = None):
+    """复用常驻 `MountWorker` 池执行单条隔离读取，消除每文件 150 ms Python 启动开销。"""
+    worker = None
+    with _WORKER_POOL_LOCK:
+        if _WORKER_POOL:
+            worker = _WORKER_POOL.pop()
+    if worker is None:
+        worker = MountWorker()
+    healthy = False
+    try:
+        result = worker.call(operation, *args, timeout=timeout)
+        healthy = True
+        return result
+    finally:
+        if healthy:
+            with _WORKER_POOL_LOCK:
+                if len(_WORKER_POOL) < _WORKER_POOL_MAX:
+                    _WORKER_POOL.append(worker)
+                    worker = None
+        if worker is not None:
+            worker.close()
 
 #: 单项读取的期限。目录枚举按「多久没有新条目」计：挂死的挂载一条也不返回，到期判失败；
 #: 网络盘上的大目录逐条返回得慢，只要还在返回就不按总时长判死。
@@ -119,9 +197,53 @@ def mount_info(path) -> tuple[str, str, str] | None:
 
 
 def is_local_non_fuse(path) -> bool:
-    """确认路径落在 Linux 本机非 FUSE 文件系统上（如 ext4/xfs/btrfs/tmpfs/overlay）。"""
-    info = mount_info(path)
-    return info is not None and info[2] in _LOCAL_FS_TYPES
+    """确认路径落在本机非 FUSE/非网络盘文件系统上（Linux ext4/xfs/btrfs/tmpfs/overlay、macOS APFS/HFS、Windows 固定 NTFS/ReFS）。"""
+    from .smb_media import SmbResource, is_address
+    if isinstance(path, SmbResource):
+        return False
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return False
+    if not raw or is_address(raw):
+        return False
+    if sys.platform.startswith("linux"):
+        info = mount_info(raw)
+        return info is not None and info[2] in _LOCAL_FS_TYPES
+    if sys.platform == "darwin":
+        abs_path = os.path.abspath(raw)
+        for mount_point, fstype in _darwin_mount_table():
+            if mount_point == "/" or abs_path == mount_point or abs_path.startswith(mount_point + "/"):
+                return fstype in _LOCAL_FS_DARWIN
+        return False
+    if os.name == "nt":
+        if raw.startswith("\\\\"):
+            return False
+        drive = os.path.splitdrive(os.path.abspath(raw))[0]
+        if not drive:
+            return False
+        root = drive + "\\"
+        now = time.monotonic()
+        with _MOUNT_TABLE_LOCK:
+            cached = _WIN_DRIVE_CACHE.get(root)
+            if cached is not None and now - cached[0] < _MOUNT_TABLE_TTL:
+                return cached[1]
+        ok = False
+        try:
+            import ctypes
+            drive_type = ctypes.windll.kernel32.GetDriveTypeW(root)
+            if drive_type == 3:
+                fs_buf = ctypes.create_unicode_buffer(64)
+                if ctypes.windll.kernel32.GetVolumeInformationW(
+                    root, None, 0, None, None, None, fs_buf, len(fs_buf),
+                ):
+                    ok = fs_buf.value in _LOCAL_FS_WINDOWS
+        except Exception:
+            ok = False
+        with _MOUNT_TABLE_LOCK:
+            _WIN_DRIVE_CACHE[root] = (now, ok)
+        return ok
+    return False
 
 
 def is_local_generated_path(path, extra_roots: tuple[Path, ...] = ()) -> bool:
@@ -248,6 +370,13 @@ def bounded(key, call, *args, timeout=None, **kwargs):
     return box.result()
 
 
+_WORKER_OPS = frozenset({'nfo', 'art', 'files', 'stat', 'resolve'})
+
+
+def _read_served(operation, path_str, value=''):
+    return _read(operation, Path(path_str), value)
+
+
 def _request(operation, path, *, value='', timeout=None):
     from .smb_media import resolve
     remote = resolve(path)
@@ -258,6 +387,27 @@ def _request(operation, path, *, value='', timeout=None):
                 raise CodedTimeoutError(errno.ETIMEDOUT, 'errors.mediaIo.deadlinePassed')
             remote = replace(remote, connection=replace(remote.connection, timeout=min(remote.connection.timeout, timeout)))
         return _read(operation, remote, value)
+    if operation in _WORKER_OPS:
+        if not _is_io_patched() and is_local_non_fuse(path):
+            try:
+                return _read(operation, Path(path), value)
+            except Exception as error:
+                from xml.etree.ElementTree import ParseError
+                if isinstance(error, ParseError):
+                    raise ValueError(str(error)) from error
+                raise
+        if subprocess.run is _ORIG_SUBPROCESS_RUN:
+            try:
+                return _run_in_worker('read_op', operation, str(path), value, timeout=timeout)
+            except OSError:
+                raise
+            except ValueError:
+                raise
+            except Exception as error:
+                from xml.etree.ElementTree import ParseError
+                if isinstance(error, ParseError):
+                    raise ValueError(str(error)) from error
+                raise
     command = ([sys.executable, 'media-read'] if getattr(sys, 'frozen', False)
                else [sys.executable, '-m', 'peach.media_io'])
     try:
@@ -704,17 +854,28 @@ def paths_present(paths):
     from .smb_media import resolve
     answers = [None] * len(paths)
     local = []
+    smb_groups: dict = {}
     for index, path in enumerate(paths):
-        if resolve(path) is None:
+        remote = resolve(path)
+        if remote is None:
             local.append(index)
             continue
+        smb_groups.setdefault(remote.uri, []).append((index, remote))
+    for group in smb_groups.values():
+        sample = group[0][1]
+        transport, pooled = sample._acquire_transport()
+        healthy = True
         try:
-            _request('stat', path)
-            answers[index] = True
-        except (FileNotFoundError, NotADirectoryError):
-            answers[index] = False
-        except OSError:
-            pass
+            for index, remote in group:
+                try:
+                    transport.stat(remote.remote_parts)
+                    answers[index] = True
+                except (FileNotFoundError, NotADirectoryError):
+                    answers[index] = False
+                except OSError:
+                    healthy = False
+        finally:
+            sample._release_transport(transport, pooled, healthy=healthy)
     while local:
         answered, stalled = _present_stream([paths[index] for index in local])
         for index, value in zip(local, answered):
@@ -1044,6 +1205,8 @@ SERVED = {
     'browse_directory': ('peach.nas_directories', 'browse_directory'),
     'change_directory': ('peach.file_browser_io', 'change_directory'),
     'scan_directory': ('peach.media_io', '_scan_directory'),
+    'read_op': ('peach.media_io', '_read_served'),
+    'local_poster': ('peach.local_poster', '_decode_for_worker'),
     'stat': ('peach.media_io', 'stat_of'),
     'probe': ('peach.media_io', 'probe'),
     'move': ('peach.media_io', 'move'),

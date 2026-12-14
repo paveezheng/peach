@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import errno
 import io
 import logging
@@ -197,6 +198,9 @@ class _DeadlineConnection(Connection):
             self.transport._sock.settimeout(timeout)
 
 
+_REAL_DEADLINE_CONNECTION = _DeadlineConnection
+
+
 class SmbTransport:
     """独占会话的传输；close 中止所属句柄，失败请求不自动重连。"""
 
@@ -247,6 +251,15 @@ class SmbTransport:
                 self.close()
                 raise _error(exc) from None
 
+    def is_healthy(self) -> bool:
+        """连接池复检：当前传输未关闭且底层 SMB TCP 连接仍存活。"""
+        return (
+            not self._closed
+            and self._conn is not None
+            and self._conn.transport is not None
+            and bool(self._conn.transport.connected)
+        )
+
     def close(self):
         self._closed = True
         self._cache.clear()
@@ -283,23 +296,107 @@ class SmbTransport:
             raise error from None
 
     def _close_fd(self, fd):
-        if self._conn.transport.connected:
+        if self._conn is not None and self._conn.transport is not None and self._conn.transport.connected:
             try:
                 fd.close()
             except Exception as exc:
                 self.close()
                 raise _error(exc) from None
 
+    def _close_fds(self, fds):
+        """批量关闭句柄：真实 SMB2 连接下合并为 1 次 compound CLOSE 往返，省去 d+1 次串行 RTT。"""
+        live = [fd for fd in fds if fd is not None]
+        if not live:
+            return
+        if (len(live) > 1
+                and isinstance(self._conn, _REAL_DEADLINE_CONNECTION)
+                and self._conn.transport is not None
+                and self._conn.transport.connected
+                and self._tree is not None):
+            queued = []
+            for fd in live:
+                if getattr(fd, "connected", False):
+                    queued.append((fd, *fd.close(send=False)))
+            if not queued:
+                return
+            try:
+                requests = self._conn.send_compound(
+                    [msg for _, msg, _ in queued],
+                    sid=self._tree.session.session_id,
+                    tid=self._tree.tree_connect_id,
+                    related=False,
+                )
+                first_error = None
+                for (_fd, _msg, unpack), req in zip(queued, requests):
+                    try:
+                        unpack(req)
+                    except Exception as exc:
+                        if first_error is None:
+                            first_error = exc
+                if first_error is not None:
+                    self.close()
+                    raise _error(first_error) from None
+                return
+            except Exception as exc:
+                self.close()
+                raise _error(exc) from None
+        for fd in live:
+            self._close_fd(fd)
+
     def _check_parents(self, parts):
         # 每个祖先以重解析点自身打开；读共享锁阻止检查期间的替换和删除。
+        # 深度 >= 2 且为真实 SMB2 连接时合并为 1 次 compound CREATE 往返，避免 d 次串行 RTT。
+        if len(parts) <= 1:
+            return []
+        tree = self._connect()
+        if len(parts) > 2 and isinstance(self._conn, _REAL_DEADLINE_CONNECTION):
+            access = FilePipePrinterAccessMask.FILE_READ_ATTRIBUTES
+            options = CreateOptions.FILE_OPEN_REPARSE_POINT | CreateOptions.FILE_DIRECTORY_FILE
+            queued = []
+            for index in range(1, len(parts)):
+                parent_path = "\\".join(parts[:index])
+                fd = Open(tree, parent_path)
+                msg, unpack = fd.create(
+                    ImpersonationLevel.Impersonation, access, FileAttributes.FILE_ATTRIBUTE_NORMAL,
+                    ShareAccess.FILE_SHARE_READ, CreateDisposition.FILE_OPEN, options, send=False,
+                )
+                queued.append((fd, parent_path, msg, unpack))
+            parents = []
+            first_error = None
+            try:
+                requests = self._conn.send_compound(
+                    [msg for _, _, msg, _ in queued],
+                    sid=tree.session.session_id,
+                    tid=tree.tree_connect_id,
+                    related=False,
+                )
+            except Exception as exc:
+                error = _error(exc, queued[0][1])
+                if error.errno not in PATH_ERRNOS:
+                    self.close()
+                raise error from None
+            for (fd, parent_path, _msg, unpack), req in zip(queued, requests):
+                try:
+                    unpack(req)
+                    parents.append(fd)
+                    if fd.file_attributes & FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT and first_error is None:
+                        first_error = CodedPermissionError(errno.EACCES, "errors.smbTransport.reparsePoint")
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = _error(exc, parent_path)
+            if first_error is not None:
+                self._close_fds(list(reversed(parents)))
+                if getattr(first_error, "errno", None) not in PATH_ERRNOS:
+                    self.close()
+                raise first_error from None
+            return parents
         parents = []
         try:
             for index in range(1, len(parts)):
                 parents.append(self._open_fd(parts[:index], directory=True))
             return parents
         except Exception:
-            for fd in reversed(parents):
-                self._close_fd(fd)
+            self._close_fds(list(reversed(parents)))
             raise
 
     def stat(self, relative: tuple[str, ...] | str, *, with_identity: bool = False) -> SmbStat:
@@ -314,8 +411,7 @@ class SmbTransport:
                            bool(fd.file_attributes & FileAttributes.FILE_ATTRIBUTE_DIRECTORY),
                            parts[-1] if parts else self.connection.share, file_index=file_index)
         finally:
-            for item in ([fd] if fd is not None else []) + list(reversed(parents)):
-                self._close_fd(item)
+            self._close_fds(([fd] if fd is not None else []) + list(reversed(parents)))
 
     def _file_index(self, fd) -> int:
         """查询共享卷的持久文件号，不能使用仅对当前打开句柄有效的 ID。"""
@@ -362,8 +458,7 @@ class SmbTransport:
         except Exception as exc:
             raise _error(exc) from None
         finally:
-            for item in ([fd] if fd is not None else []) + list(reversed(parents)):
-                self._close_fd(item)
+            self._close_fds(([fd] if fd is not None else []) + list(reversed(parents)))
 
     def open(self, relative: tuple[str, ...] | str):
         parts = _parts(relative)
@@ -371,8 +466,7 @@ class SmbTransport:
         try:
             return _SmbReader(self, self._open_fd(parts, data=True), parents)
         except Exception:
-            for fd in reversed(parents):
-                self._close_fd(fd)
+            self._close_fds(list(reversed(parents)))
             raise
 
     def _set_info(self, fd, info):
@@ -524,8 +618,7 @@ class _SmbReader:
             self._transport.close()
             return
         try:
-            for fd in [self._fd] + list(reversed(self._parents)):
-                self._transport._close_fd(fd)
+            self._transport._close_fds([self._fd] + list(reversed(self._parents)))
         finally:
             self._lock.release()
 
@@ -563,3 +656,70 @@ class _SmbWriter(_SmbReader):
             except Exception as exc:
                 self._transport.close()
                 raise _error(exc) from None
+
+
+class SmbTransportPool:
+    """按共享根凭据复用的 SMB 连接池（带空闲 TTL 与健康检查），消除每次 stat/Range 5–6 次握手 RTT。"""
+
+    def __init__(self, *, max_per_key: int = 8, idle_ttl: float = 60.0) -> None:
+        self.max_per_key = max_per_key
+        self.idle_ttl = idle_ttl
+        self._lock = threading.Lock()
+        self._idle: dict[tuple, list[tuple[float, SmbTransport]]] = {}
+
+    @staticmethod
+    def _key(connection: SmbConnection) -> tuple:
+        return (
+            connection.host,
+            connection.port,
+            connection.share,
+            connection.username,
+            connection.password,
+            connection.timeout,
+        )
+
+    def acquire(self, connection: SmbConnection) -> SmbTransport:
+        key = self._key(connection)
+        now = time.monotonic()
+        stale: list[SmbTransport] = []
+        picked: SmbTransport | None = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                returned_at, candidate = bucket.pop()
+                if now - returned_at < self.idle_ttl and candidate.is_healthy():
+                    picked = candidate
+                    break
+                stale.append(candidate)
+            if bucket is not None and not bucket:
+                self._idle.pop(key, None)
+        for item in stale:
+            item.close()
+        return picked if picked is not None else SmbTransport(connection)
+
+    def release(self, transport: SmbTransport, *, healthy: bool = True) -> None:
+        if not healthy or not transport.is_healthy():
+            transport.close()
+            return
+        key = self._key(transport.connection)
+        now = time.monotonic()
+        evicted: SmbTransport | None = None
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self.max_per_key:
+                evicted = transport
+            else:
+                bucket.append((now, transport))
+        if evicted is not None:
+            evicted.close()
+
+    def close_all(self) -> None:
+        with self._lock:
+            items = [transport for bucket in self._idle.values() for _, transport in bucket]
+            self._idle.clear()
+        for transport in items:
+            transport.close()
+
+
+SMB_TRANSPORT_POOL = SmbTransportPool()
+atexit.register(SMB_TRANSPORT_POOL.close_all)

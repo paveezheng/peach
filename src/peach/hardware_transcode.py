@@ -200,6 +200,7 @@ def frame_decode_options(ffmpeg: str, source: str) -> tuple[str, ...]:
     """本机抽帧按文件世代复用编码探测，解码初始化失败由调用方回退。
 
     Windows 与 Linux 只给名单内的编码开 D3D11VA／VAAPI，编码探测不到就软件解码。
+    本机非 FUSE 路径直接 `os.stat`，避免每帧或每片都拉起一个 `media_io` Python 子进程。
     """
     linux = sys.platform.startswith("linux")
     if not (linux or sys.platform in ("darwin", "win32")) or not Path(ffmpeg).is_file():
@@ -215,8 +216,12 @@ def frame_decode_options(ffmpeg: str, source: str) -> tuple[str, ...]:
     codec = ""
     ffprobe = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
     try:
-        from .media_io import file_stat
-        stat = file_stat(source, timeout=5)
+        from . import media_io
+        is_local = getattr(media_io, "is_local_non_fuse", None)
+        if callable(is_local) and is_local(source):
+            stat = os.stat(source)
+        else:
+            stat = media_io.file_stat(source, timeout=5)
         if ffprobe.is_file():
             codec = _frame_codec(str(ffprobe), source, stat.st_size, stat.st_mtime_ns)
     except OSError:

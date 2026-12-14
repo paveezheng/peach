@@ -293,6 +293,12 @@ class FollowCoverService:
     #: 坏只是让两次并发生成各跑一遍 ffmpeg，`os.replace` 仍是原子的，不会出错图。
     MAX_TRACKED_LOCKS = 256
 
+    @staticmethod
+    def webp_for(path: Path) -> Path | None:
+        """为已缓存的 JPEG 关注封面派生 WebP（q=85），供支持 WebP 的浏览器节省约 35–45% 字节。"""
+        from .follow_assets import webp_variant
+        return webp_variant(path, quality=85)
+
     def _lock_for(self, key: str) -> threading.Lock:
         with self._guard:
             lock = self._locks.get(key)

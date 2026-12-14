@@ -3,21 +3,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 from filelock import FileLock, Timeout
 from starlette.background import BackgroundTask
 from starlette.responses import Response, StreamingResponse
+from starlette.staticfiles import StaticFiles
 
 from .fsutil import atomic_path, atomic_write_text
+from .media_executors import (
+    CachedFileResponse,
+    HOT_MEDIA_CACHE,
+    HOT_MEDIA_MAX_ENTRY_BYTES,
+    http_last_modified,
+    starlette_etag,
+)
 from .streaming import BufferedFileResponse
 from .user_messages import UserFacingError, UserOSError, nested_message
 
 AVATAR_REFRESH_SECONDS = 90 * 86400
 FAVICON_REFRESH_SECONDS = 365 * 86400
+MEDIA_CACHE_SECONDS = 365 * 86400
 #: 同一段已有下载者时最多等它这么久，过了就直通上游、不落盘。
 FETCH_WAIT_SECONDS = 15
 #: 缓存目录在落盘前被清理掉时重建目录再试的次数；用完还不行就直通上游、不落盘。
@@ -29,6 +41,46 @@ MEDIA_SECURITY_HEADERS = {
     'content-security-policy': "sandbox; default-src 'none'; frame-ancestors 'none'",
     'x-content-type-options': 'nosniff',
 }
+_STATIC_VALIDATOR = StaticFiles()
+_META_CACHE_MAX = 4096
+_META_CACHE: OrderedDict[tuple[str, int, int, int], dict] = OrderedDict()
+_META_CACHE_LOCK = threading.Lock()
+
+
+def _read_sidecar_cached(sidecar: Path) -> dict | None:
+    try:
+        st = sidecar.stat()
+    except OSError:
+        return None
+    cache_key = (os.fspath(sidecar), st.st_mtime_ns, st.st_size, st.st_ino)
+    with _META_CACHE_LOCK:
+        cached = _META_CACHE.get(cache_key)
+        if cached is not None:
+            _META_CACHE.move_to_end(cache_key)
+            return cached
+    try:
+        parsed = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    with _META_CACHE_LOCK:
+        _META_CACHE[cache_key] = parsed
+        _META_CACHE.move_to_end(cache_key)
+        while len(_META_CACHE) > _META_CACHE_MAX:
+            _META_CACHE.popitem(last=False)
+    return parsed
+
+
+def _version_matches(request, stat_result: os.stat_result | None, version: str | None) -> bool:
+    if request is None or "query_string" not in getattr(request, "scope", ()):
+        return False
+    requested = (request.query_params.get("v") or "").strip()
+    if not requested:
+        return False
+    if version and requested == version:
+        return True
+    return stat_result is not None and requested == f"{stat_result.st_mtime_ns:x}"
 
 
 def _data_path(slot: Path, metadata: dict) -> Path:
@@ -82,9 +134,11 @@ class RemoteMediaCache:
     def stored(self, key: str, byte_range: str = ""):
         for slot in dict.fromkeys((self._slot(key), self._slot(key, byte_range))):
             try:
-                metadata = json.loads(slot.with_suffix(".json").read_text(encoding="utf-8"))
+                metadata = _read_sidecar_cached(slot.with_suffix(".json"))
+                if metadata is None:
+                    continue
                 path = _data_path(slot, metadata)
-                if (passive_media_type(metadata['headers'].get('content-type',''))
+                if (passive_media_type(metadata['headers'].get('content-type', ''))
                         and path.is_file() and path.stat().st_size == metadata["size"]):
                     return path, metadata
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -92,7 +146,82 @@ class RemoteMediaCache:
                 continue
         return None
 
-    def response(self, key: str, request, *, headers=None):
+    def derived_image(self, key: str, source_path: Path, thumb: int) -> Path | None:
+        """为已落盘的远程图片生成卡片级 WebP 缩略图（thumb=2: 800px q85; thumb=1: 1600px q90）。"""
+        if thumb not in (1, 2):
+            return None
+        from .previews import (
+            COVER_SMALL_THUMB_EDGE,
+            COVER_SMALL_THUMB_QUALITY,
+            COVER_THUMB_EDGE,
+            COVER_THUMB_QUALITY,
+            DerivedImageService,
+        )
+        edge, quality = (
+            (COVER_SMALL_THUMB_EDGE, COVER_SMALL_THUMB_QUALITY)
+            if thumb == 2
+            else (COVER_THUMB_EDGE, COVER_THUMB_QUALITY)
+        )
+        service = DerivedImageService(self.root / "thumbs", edge=edge, quality=quality)
+        service.capacity_guard = self.capacity_guard
+        thumb_key = hashlib.sha256(key.encode()).hexdigest()
+        return service.thumbnail(thumb_key, source_path)
+
+    def _serve_file(
+        self,
+        path: Path,
+        request,
+        media_type: str | None,
+        response_headers: dict[str, str],
+        *,
+        version: str | None = None,
+    ) -> Response:
+        st = path.stat()
+        cache_control = (
+            f"private, max-age={MEDIA_CACHE_SECONDS}, immutable"
+            if _version_matches(request, st, version)
+            else "private, no-cache"
+        )
+        response_headers["cache-control"] = cache_control
+        response_headers.pop("content-length", None)
+        is_range = bool(request.headers.get("range"))
+        etag = starlette_etag(st)
+        last_modified = http_last_modified(st)
+        if not is_range:
+            validator_headers = {"etag": etag, "last-modified": last_modified}
+            if _STATIC_VALIDATOR.is_not_modified(validator_headers, request.headers):
+                return Response(
+                    status_code=304,
+                    headers={
+                        "etag": etag,
+                        "cache-control": cache_control,
+                        **MEDIA_SECURITY_HEADERS,
+                    },
+                )
+            mime = (media_type or "").split(";", 1)[0].strip().lower()
+            if (st.st_size <= HOT_MEDIA_MAX_ENTRY_BYTES
+                    and request.method in ("GET", "HEAD")
+                    and mime.startswith("image/")):
+                entry = HOT_MEDIA_CACHE.get_or_load(path, st, media_type)
+                if entry is not None:
+                    headers = {
+                        **response_headers,
+                        "etag": entry.etag,
+                        "last-modified": entry.last_modified,
+                        "content-length": str(entry.size),
+                    }
+                    return CachedFileResponse(
+                        path,
+                        b"" if request.method == "HEAD" else entry.data,
+                        media_type=media_type,
+                        headers=headers,
+                    )
+        # 落盘的关注条目照本地片子送：读块走送流自己的线程，断开就停读。
+        return BufferedFileResponse(
+            path, media_type=media_type, headers=response_headers, stat_result=st,
+        )
+
+    def response(self, key: str, request, *, headers=None, version: str | None = None, thumb: int = 0):
         found = self.stored(key, request.headers.get("range", ""))
         if not found:
             return None
@@ -100,10 +229,15 @@ class RemoteMediaCache:
         response_headers = {**metadata["headers"], "cache-control": "private, no-cache",
                             **(headers or {}), **MEDIA_SECURITY_HEADERS}
         if metadata["status"] == 200:
-            response_headers.pop("content-length", None)
-            # 落盘的关注条目照本地片子送：读块走送流自己的线程，断开就停读。
-            return BufferedFileResponse(path, media_type=response_headers.pop("content-type", None),
-                                        headers=response_headers)
+            media_type = response_headers.pop("content-type", None)
+            mime = (media_type or "").split(";", 1)[0].strip().lower()
+            # GIF 等动图不压成静态 WebP，保持动画效果 100% 不变。
+            if thumb in (1, 2) and mime.startswith("image/") and mime != "image/gif":
+                derived = self.derived_image(key, path, thumb)
+                if derived is not None:
+                    path = derived
+                    media_type = "image/webp"
+            return self._serve_file(path, request, media_type, response_headers, version=version)
         if request.method == "HEAD":
             return Response(status_code=206, headers=response_headers)
         def body():
@@ -112,9 +246,10 @@ class RemoteMediaCache:
                     yield chunk
         return StreamingResponse(body(), status_code=206, headers=response_headers)
 
-    def stream(self, key: str, request, fetch, *, headers=None, on_complete=None):
+    def stream(self, key: str, request, fetch, *, headers=None, on_complete=None,
+               version: str | None = None, thumb: int = 0):
         """流式写入不等待整片下载；中断、长度不符与错误页不成为缓存命中。"""
-        hit = self.response(key, request, headers=headers)
+        hit = self.response(key, request, headers=headers, version=version, thumb=thumb)
         if hit is not None:
             return hit
         folder = self.folder(key)
@@ -136,19 +271,24 @@ class RemoteMediaCache:
             if owned:
                 lock.release()
         try:
-            hit = self.response(key, request, headers=headers)
+            hit = self.response(key, request, headers=headers, version=version, thumb=thumb)
             if hit is not None:
                 close()
                 return hit
             self._check_capacity()
             upstream = fetch()
-            if not passive_media_type(upstream.headers.get('content-type','')):
+            if not passive_media_type(upstream.headers.get('content-type', '')):
                 close()
-                return Response('unsupported media response type',status_code=502,media_type='text/plain',
-                                headers={'cache-control':'no-store',**MEDIA_SECURITY_HEADERS})
+                return Response('unsupported media response type', status_code=502, media_type='text/plain',
+                                headers={'cache-control': 'no-store', **MEDIA_SECURITY_HEADERS})
             forwarded = {name: upstream.headers[name] for name in MEDIA_HEADERS if name in upstream.headers}
-            forwarded.update({'cache-control':'private, no-cache', **(headers or {}), **MEDIA_SECURITY_HEADERS})
-            accepted = owned and upstream.status_code in (200,206)
+            cache_control = (
+                f"private, max-age={MEDIA_CACHE_SECONDS}, immutable"
+                if _version_matches(request, None, version)
+                else "private, no-cache"
+            )
+            forwarded.update({'cache-control': cache_control, **(headers or {}), **MEDIA_SECURITY_HEADERS})
+            accepted = owned and upstream.status_code in (200, 206)
             content_range = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", forwarded.get("content-range", ""))
             if upstream.status_code == 206 and not content_range:
                 accepted = False
@@ -166,6 +306,22 @@ class RemoteMediaCache:
                 close()
                 return response
             slot = self._slot(key, byte_range)
+            mime = forwarded.get("content-type", "").split(";", 1)[0].strip().lower()
+            if (thumb in (1, 2) and accepted and upstream.status_code == 200
+                    and mime.startswith("image/") and mime != "image/gif"):
+                # 请求明确要缩略图档：先原子落盘原件再派生 WebP 返回，避免向卡片网格直发数 MB 原图。
+                try:
+                    for _chunk in self._capture_response(
+                        slot, upstream, forwarded, accepted=True,
+                        content_range=content_range, complete_range=complete_range, on_complete=on_complete,
+                    ):
+                        pass
+                finally:
+                    close()
+                hit = self.response(key, request, headers=headers, version=version, thumb=thumb)
+                if hit is not None:
+                    return hit
+                return Response(status_code=404, headers={"cache-control": "no-store"})
             def body():
                 try:
                     yield from self._capture_response(slot, upstream, forwarded, accepted=accepted,
@@ -243,10 +399,20 @@ class RemoteMediaCache:
         if on_complete is not None and slot.name == "full" and mime.startswith("video/"):
             on_complete()
 
+    def stored_bytes_path(self, key: str) -> Path | None:
+        """返回已落盘图片文件路径而不整份读入内存，供流式响应与 stat ETag 复用。"""
+        path = self._slot(key).with_suffix('.data')
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+        except OSError:
+            return None
+        return None
+
     def stored_bytes(self, key: str) -> bytes | None:
         """读取已完整安装的图片字节，未命中时由调用方决定来源读取。"""
-        path = self._slot(key).with_suffix('.data')
-        return path.read_bytes() if path.is_file() and path.stat().st_size > 0 else None
+        path = self.stored_bytes_path(key)
+        return path.read_bytes() if path is not None else None
 
     def bytes(self, key: str, fetch, *, ttl: int | None = None, on_stale=None) -> bytes:
         """图片与清单复用原子文件及跨进程锁；on_stale 登记过期副本的后续刷新。"""

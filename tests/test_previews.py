@@ -64,7 +64,9 @@ class ParallelGenerationTests(unittest.TestCase):
         self.snapshot_root.mkdir()
         self.poster_root = root / "posters"
         for asset_id in (self.LEFT, self.RIGHT):
-            (self.snapshot_root / f"{asset_id}.jpg").write_bytes(b"snapshot")
+            Image.new("RGB", (900, 540), (180, 140, 100)).save(
+                self.snapshot_root / f"{asset_id}.jpg", "JPEG", quality=90
+            )
 
         repository = SimpleNamespace(media_asset=lambda asset_id: MediaAsset(
             id=asset_id, path=None,
@@ -121,14 +123,17 @@ class ParallelGenerationTests(unittest.TestCase):
             left.release()
 
     def test_the_same_asset_is_generated_only_once(self):
-        """同一个资产请求两次，只跑一次 ffmpeg：第二次拿的是第一次落盘的那张。"""
+        """同一个资产请求两次，只裁切一次：第二次直接命中磁盘签名缓存且零 ffmpeg 进程启动。"""
         calls = []
+        original = PreviewService._crop_poster_pillow
 
-        def fake_run(command):
-            calls.append(command[-1])
-            Path(command[-1]).write_bytes(b"jpg")
+        def counted_crop(source, col, row, temporary):
+            calls.append((source, col, row))
+            original(source, col, row, temporary)
 
-        with mock.patch.object(PreviewService, "_run", staticmethod(fake_run)):
+        with mock.patch.object(PreviewService, "_crop_poster_pillow", staticmethod(counted_crop)), \
+                mock.patch.object(previews.subprocess, "run",
+                                  side_effect=AssertionError("不该启动 ffmpeg 子进程")):
             first = self.service.poster(self.LEFT)
             second = self.service.poster(self.LEFT)
 
@@ -140,7 +145,7 @@ class ParallelGenerationTests(unittest.TestCase):
 
         让「拿到锁」这件事自己把目标文件写出来，等价于等锁期间另一个请求已经落盘；
         拿两个真线程去撞这个交错要调度器配合，满载机器上那是一次抛硬币（见上面那条的说明）。
-        锁内那次判断缺了的话，`_run` 就会多跑一次，判据不靠时序。
+        锁内那次判断缺了的话，`_crop_poster_pillow` 就会多跑一次，判据不靠时序。
         """
         calls = []
         destination = self.service.poster_root / f"{self.LEFT}_4.jpg"
@@ -154,8 +159,8 @@ class ParallelGenerationTests(unittest.TestCase):
             yield
 
         with mock.patch.object(previews, "_generate_lock", lock_that_lands_the_target), \
-                mock.patch.object(PreviewService, "_run",
-                                  staticmethod(lambda command: calls.append(command[-1]))):
+                mock.patch.object(PreviewService, "_crop_poster_pillow",
+                                  staticmethod(lambda *args: calls.append(args))):
             self.assertEqual(self.service.poster(self.LEFT), destination)
 
         self.assertEqual(calls, [], "锁内那次判断要挡住重复生成")
@@ -337,24 +342,42 @@ class AvatarAvailabilityTests(unittest.TestCase):
             self.service.avatar(self.ASSET)
 
     def test_a_snapshot_still_on_disk_counts_before_anyone_ever_asks(self):
-        """还没裁过但印相还在，算取得到——第一次请求就现裁一张出来。
+        """还没裁过但印相还在，算取得到——第一次请求就现裁一张出来，且全程在进程内由 Pillow 完成。
 
         这是「没抓过」不是「没有」。判成没有的话页面从此不出这个 `<img>`，
         那张本来点一下就有的头像永远不会被生成。
         """
-        self.snapshot.write_bytes(b"snapshot")
+        Image.new("RGB", (900, 540), (180, 150, 120)).save(self.snapshot, "JPEG", quality=90)
         self.assertFalse((self.avatars / f"{self.ASSET}.jpg").exists())
         self.assertTrue(self.available())
 
-        def fake_run(command):
-            Path(command[-1]).write_bytes(b"jpg")
+        with mock.patch.object(previews.subprocess, "run",
+                               side_effect=AssertionError("avatar() 不该启动任何外部子进程")):
+            avatar_path = self.service.avatar(self.ASSET)
+            self.assertTrue(avatar_path.is_file())
+            with Image.open(avatar_path) as avatar:
+                self.assertEqual(avatar.size, (160, 160))
 
-        # 亮度探针走的是 `subprocess.run` 而不是 `_run`，不一起挡住的话六格全判成
-        # 全黑，`avatar()` 会以「snapshot is too dark」拒绝。
-        bright = SimpleNamespace(stdout=bytes([200]))
-        with mock.patch.object(PreviewService, "_run", staticmethod(fake_run)):
-            with mock.patch.object(previews.subprocess, "run", return_value=bright):
-                self.assertTrue(self.service.avatar(self.ASSET).is_file())
+    def test_avatar_rejects_all_dark_snapshot_and_picks_brightest_cell_in_process(self):
+        """进程内亮度挑选保持 `>=60` 早停、`<12` 拒绝（`snapshotTooDark`）的语义不变。"""
+        Image.new("RGB", (900, 540), (4, 4, 4)).save(self.snapshot, "JPEG", quality=90)
+        with mock.patch.object(previews.subprocess, "run",
+                               side_effect=AssertionError("不该启动 ffmpeg")):
+            with self.assertRaises(PreviewUnavailable) as ctx:
+                self.service.avatar(self.ASSET)
+        self.assertEqual(ctx.exception.reason, "snapshot is too dark")
+
+        # 中间格 (1,1) 全黑、左上格 (0,0) 明亮 (200, 180, 160)：应自动挑中亮格并裁出 160x160。
+        sheet = Image.new("RGB", (900, 540), (5, 5, 5))
+        sheet.paste(Image.new("RGB", (300, 180), (200, 180, 160)), (0, 0))
+        sheet.save(self.snapshot, "JPEG", quality=95)
+        with mock.patch.object(previews.subprocess, "run",
+                               side_effect=AssertionError("不该启动 ffmpeg")):
+            avatar_path = self.service.avatar(self.ASSET)
+        with Image.open(avatar_path) as img:
+            self.assertEqual(img.size, (160, 160))
+            pixel = img.getpixel((80, 80))
+            self.assertGreater(pixel[0], 170)
 
     def test_a_half_finished_temporary_file_is_not_an_avatar(self):
         """生成中途的 `<id>.<格>.tmp.jpg` 随时会被改名或删掉，不算裁好了。"""
@@ -512,43 +535,67 @@ class SnapshotSourceGenerationTests(unittest.TestCase):
         self.snapshots = self.root / 'snapshots'
         self.snapshots.mkdir()
         self.source = self.snapshots / '1.jpg'
-        self.source.write_bytes(b'first-snapshot')
+        self._write_sheet((210, 80, 70))
         self.repository = SimpleNamespace(media_asset=lambda asset_id: MediaAsset(
             id=asset_id, path=None, snapshot_path=str(self.source)))
         self.service = PreviewService(self.repository, SimpleNamespace(ffmpeg=lambda: SimpleNamespace(path=Path('ffmpeg'))),
                                       self.snapshots, self.root / 'posters', self.root / 'avatars', self.root / 'logos')
         self.calls = []
 
+    def _write_sheet(self, colour):
+        Image.new('RGB', (1440, 810), colour).save(self.source, 'JPEG', quality=92)
+
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fake_run(self, command):
-        self.calls.append(command)
-        Path(command[-1]).write_bytes(Path(command[command.index('-i') + 1]).read_bytes())
-
     def test_poster_and_avatar_follow_replaced_snapshot_content(self):
-        with mock.patch.object(PreviewService, '_run', self.fake_run), \
-                mock.patch.object(previews.subprocess, 'run', return_value=SimpleNamespace(stdout=bytes([200]))):
+        orig_poster = PreviewService._crop_poster_pillow
+        orig_avatar = PreviewService._crop_avatar_pillow
+
+        def counted_poster(source, col, row, temporary):
+            self.calls.append('poster')
+            orig_poster(source, col, row, temporary)
+
+        def counted_avatar(source, temporary):
+            self.calls.append('avatar')
+            orig_avatar(source, temporary)
+
+        with mock.patch.object(PreviewService, '_crop_poster_pillow', staticmethod(counted_poster)), \
+                mock.patch.object(PreviewService, '_crop_avatar_pillow', staticmethod(counted_avatar)), \
+                mock.patch.object(previews.subprocess, 'run', side_effect=AssertionError('不该启动 ffmpeg')):
             poster = self.service.poster(1)
             avatar = self.service.avatar(1)
-            self.assertEqual(poster.read_bytes(), b'first-snapshot')
-            self.assertEqual(avatar.read_bytes(), b'first-snapshot')
+            first_poster = poster.read_bytes()
+            first_avatar = avatar.read_bytes()
+            with Image.open(poster) as img:
+                self.assertEqual(img.size, (480, 270))
+            with Image.open(avatar) as img:
+                self.assertEqual(img.size, (160, 160))
             self.service.poster(1)
             self.service.avatar(1)
             self.assertEqual(len(self.calls), 2)
-            self.source.write_bytes(b'second-snapshot')
-            self.assertEqual(self.service.poster(1).read_bytes(), b'second-snapshot')
-            self.assertEqual(self.service.avatar(1).read_bytes(), b'second-snapshot')
+            self._write_sheet((60, 190, 220))
+            self.assertNotEqual(self.service.poster(1).read_bytes(), first_poster)
+            self.assertNotEqual(self.service.avatar(1).read_bytes(), first_avatar)
             self.assertEqual(len(self.calls), 4)
 
     def test_poster_and_avatar_do_not_publish_a_source_changed_during_generation(self):
+        orig_poster = PreviewService._crop_poster_pillow
+        orig_avatar = PreviewService._crop_avatar_pillow
         for method in ('poster', 'avatar'):
             with self.subTest(method=method):
-                def changing_run(command):
-                    self.fake_run(command)
-                    self.source.write_bytes(self.source.read_bytes() + b'changed')
-                with mock.patch.object(PreviewService, '_run', staticmethod(changing_run)), \
-                        mock.patch.object(previews.subprocess, 'run', return_value=SimpleNamespace(stdout=bytes([200]))):
+                self._write_sheet((200, 120, 80))
+
+                def changing_poster(source, col, row, temporary):
+                    orig_poster(source, col, row, temporary)
+                    self._write_sheet((80, 180, 220))
+
+                def changing_avatar(source, temporary):
+                    orig_avatar(source, temporary)
+                    self._write_sheet((80, 180, 220))
+
+                with mock.patch.object(PreviewService, '_crop_poster_pillow', staticmethod(changing_poster)), \
+                        mock.patch.object(PreviewService, '_crop_avatar_pillow', staticmethod(changing_avatar)):
                     with self.assertRaises(PreviewUnavailable):
                         getattr(self.service, method)(1)
                 destination = self.root / ('posters/1_4.jpg' if method == 'poster' else 'avatars/1.jpg')
@@ -700,3 +747,71 @@ class UnavailableReasonTests(unittest.TestCase):
 
     def test_a_reason_raised_elsewhere_has_no_protocol_value(self):
         self.assertEqual(PreviewUnavailable("errors.libraryProcessing.ffmpegMissing").reason, "")
+
+
+class MediaPipelinePreviewOptimizationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+
+    def test_pyvips_thumbnail_matches_bounds_and_skips_svg(self):
+        source = self.root / "wide.jpg"
+        Image.new("RGB", (2400, 1600), (140, 110, 90)).save(source, "JPEG", quality=92)
+        service = previews.DerivedImageService(
+            self.root / "cover-thumbs",
+            edge=previews.COVER_SMALL_THUMB_EDGE,
+            quality=previews.COVER_SMALL_THUMB_QUALITY,
+        )
+        derived = service.thumbnail("ABC-001", source)
+        self.assertIsNotNone(derived)
+        with Image.open(derived) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertEqual(img.size, (800, 533))
+        # 验证快速缓存路径跳过 `.rule` 重复读取，并在原件替换后立即失效。
+        with mock.patch.object(artifact_rules, "current", side_effect=AssertionError("命中 fast_cached 不应再读 .rule")):
+            hit = service.fast_cached("ABC-001", source)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], derived)
+
+        replacement = self.root / "wide-new.jpg"
+        Image.new("RGB", (1800, 1200), (40, 160, 210)).save(replacement, "JPEG", quality=92)
+        replacement.replace(source)
+        self.assertIsNone(service.fast_cached("ABC-001", source))
+
+        svg = self.root / "vector.img"
+        svg.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'/>")
+        self.assertIsNone(service.thumbnail("svg-key", svg))
+
+    def test_photo_thumbnail_webp_mode_and_cover_prewarm_and_hot_cache(self):
+        from peach.media_executors import HOT_MEDIA_CACHE
+
+        photo = self.root / "photo.jpg"
+        Image.new("RGB", (2000, 1500), (80, 140, 200)).save(photo, "JPEG", quality=90)
+        photos = previews.PhotoThumbnailService(self.root / "photos")
+        webp_thumb = photos.thumbnail(7, photo, webp=True)
+        self.assertEqual(webp_thumb.suffix, ".webp")
+        self.assertEqual(photos.cached(7, webp=True), webp_thumb)
+        with Image.open(webp_thumb) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertLessEqual(img.width, photos.width)
+
+        cover_root = self.root / "covers"
+        cover_root.mkdir()
+        cover = cover_root / "SSIS-001.jpg"
+        Image.new("RGB", (2400, 1600), (200, 90, 60)).save(cover, "JPEG", quality=92)
+        previews.prewarm_cover_thumb(cover_root, "SSIS-001", cover)
+        expected = previews.DerivedImageService(
+            previews.cover_thumb_root(cover_root),
+            edge=previews.COVER_SMALL_THUMB_EDGE,
+            quality=previews.COVER_SMALL_THUMB_QUALITY,
+        ).path_for("SSIS-001")
+        self.assertTrue(expected.is_file())
+
+        st = expected.stat()
+        first = HOT_MEDIA_CACHE.get_or_load(expected, st, "image/webp")
+        self.assertIsNotNone(first)
+        second = HOT_MEDIA_CACHE.get_or_load(expected, st, "image/webp")
+        self.assertIs(first, second)
+        HOT_MEDIA_CACHE.invalidate_path(expected)
+        self.assertIsNone(HOT_MEDIA_CACHE.get(expected, st))

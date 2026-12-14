@@ -273,6 +273,80 @@ class RemoteMediaCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cache.bytes("image", fetch, ttl=90), b"image")
         fetch.assert_called_once()
 
+    async def test_304_immutable_meta_cache_webp_pyramid_and_gif_preservation(self):
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (2400, 1600), (180, 90, 70)).save(buf, "JPEG", quality=95)
+        raw_jpeg = buf.getvalue()
+
+        gif_buf = io.BytesIO()
+        frames = [Image.new("RGB", (64, 64), (255, 0, 0)), Image.new("RGB", (64, 64), (0, 0, 255))]
+        frames[0].save(gif_buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+        raw_gif = gif_buf.getvalue()
+
+        def endpoint(request):
+            key = request.query_params.get("key", "img")
+            thumb = int(request.query_params.get("thumb", "0"))
+            version = request.query_params.get("expect_v") or None
+            if key == "gif":
+                payload, ctype = raw_gif, "image/gif"
+            else:
+                payload, ctype = raw_jpeg, "image/jpeg"
+            return self.cache.stream(
+                f"follow:test:{key}",
+                request,
+                lambda: httpx.Response(
+                    200,
+                    headers={"content-type": ctype, "content-length": str(len(payload))},
+                    stream=httpx.ByteStream(payload),
+                ),
+                version=version,
+                thumb=thumb,
+            )
+
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=Starlette(routes=[Route("/img", endpoint)])),
+            base_url="http://test",
+        )
+        self.addAsyncCleanup(client.aclose)
+
+        # thumb=2 返回 800px WebP 且远小于原图；命中 ?v= 返回 immutable + 支持 304。
+        r2 = await client.get("/img?key=jpg&thumb=2&v=abc123&expect_v=abc123")
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.headers["content-type"], "image/webp")
+        self.assertIn("immutable", r2.headers["cache-control"])
+        self.assertLess(len(r2.content), len(raw_jpeg))
+        with Image.open(io.BytesIO(r2.content)) as im:
+            self.assertEqual(im.format, "WEBP")
+            self.assertLessEqual(max(im.size), 800)
+
+        etag = r2.headers["etag"]
+        r304 = await client.get("/img?key=jpg&thumb=2&v=abc123&expect_v=abc123", headers={"If-None-Match": etag})
+        self.assertEqual(r304.status_code, 304)
+        self.assertEqual(r304.content, b"")
+
+        # thumb=1 升档至 1600px WebP。
+        r1 = await client.get("/img?key=jpg&thumb=1")
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.headers["content-type"], "image/webp")
+        with Image.open(io.BytesIO(r1.content)) as im:
+            self.assertLessEqual(max(im.size), 1600)
+            self.assertGreater(max(im.size), 800)
+
+        # GIF 动图不转静态 WebP，保持原始 image/gif。
+        rgif = await client.get("/img?key=gif&thumb=2")
+        self.assertEqual(rgif.status_code, 200)
+        self.assertEqual(rgif.headers["content-type"], "image/gif")
+        self.assertEqual(rgif.content, raw_gif)
+
+        # stored_bytes_path 直接返回落盘文件供零整包读入流式响应。
+        self.cache.bytes("jav-cover-key", lambda: raw_jpeg)
+        stored_path = self.cache.stored_bytes_path("jav-cover-key")
+        self.assertIsNotNone(stored_path)
+        self.assertEqual(stored_path.read_bytes(), raw_jpeg)
+
 
 class PreviewCacheTests(unittest.TestCase):
     def test_new_sources_use_the_short_layout_that_stays_under_max_path(self):

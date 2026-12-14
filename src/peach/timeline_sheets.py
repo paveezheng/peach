@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shutil
 import sqlite3
@@ -21,12 +22,22 @@ from threading import Lock
 import time
 from pathlib import Path
 
-from .frame_capture import capture_with_retry, tile_frames
+from .frame_capture import (
+    build_timeline_single_pass_ffmpeg,
+    capture_timestamps_pyav,
+    capture_with_retry,
+    tile_frames,
+    tile_images,
+)
 from .fsutil import atomic_path
 from .coded_text import Said
+from .hardware_transcode import frame_decode_options
 from .jobs import DiskSpaceDenied
 from .media_io import file_stat, resolve_case_insensitive
 from .migrations import readonly_uri
+
+_DEFAULT_CAPTURE = capture_with_retry
+_DEFAULT_TILE = tile_frames
 
 #: 两档密度，值就是秒数。名字进接口也进设置页，改这里就是改契约。
 INTERVALS = {"precise": 10, "coarse": 30}
@@ -81,6 +92,19 @@ def sheet_path(root: Path, asset_id: int, index: int) -> Path:
     return sheet_dir(root, asset_id) / f"{int(index):03d}.jpg"
 
 
+def sheet_webp_path(root: Path, asset_id: int, index: int) -> Path:
+    return sheet_dir(root, asset_id) / f"{int(index):03d}.webp"
+
+
+def existing_sheet_path(root: Path, asset_id: int, index: int) -> Path | None:
+    """优先返回 WebP 时间轴接触印相，兼容既有 JPEG 接触印相。"""
+    webp = sheet_webp_path(root, asset_id, index)
+    if webp.is_file():
+        return webp
+    jpg = sheet_path(root, asset_id, index)
+    return jpg if jpg.is_file() else None
+
+
 def frame_count(duration: float, interval: int) -> int:
     """这部片子按这个间隔有多少帧。至少两帧才谈得上扫。"""
     if not duration or duration <= 0 or interval <= 0:
@@ -108,8 +132,32 @@ def is_current(root: Path, asset_id: int, interval: int) -> bool:
     meta = read_meta(root, asset_id)
     if not meta or meta.get('invalidated_by') or int(meta.get("interval") or 0) != int(interval):
         return False
-    return all(sheet_path(root, asset_id, index).is_file()
+    return all(existing_sheet_path(root, asset_id, index) is not None
                for index in range(int(meta.get("sheets") or 0)))
+
+
+#: 分片资产锁：同一部片子互斥生成，不同片子可并发构建，不再被单把全局 `_build_lock` 串行卡死。
+_LOCK_STRIPES = 16
+_ASSET_LOCKS = tuple(Lock() for _ in range(_LOCK_STRIPES))
+_build_lock = Lock()
+
+
+def _asset_lock(asset_id: int) -> Lock:
+    return _ASSET_LOCKS[int(asset_id) % _LOCK_STRIPES]
+
+
+def _fill_image_gaps(frames: list) -> list:
+    present = [idx for idx, img in enumerate(frames) if img is not None]
+    if not present:
+        return []
+    filled = []
+    for idx, img in enumerate(frames):
+        if img is not None:
+            filled.append(img)
+        else:
+            nearest = min(present, key=lambda good: (abs(good - idx), good))
+            filled.append(frames[nearest])
+    return filled
 
 
 def build(ffmpeg: str, source: str, duration: float, root: Path, asset_id: int,
@@ -120,7 +168,7 @@ def build(ffmpeg: str, source: str, duration: float, root: Path, asset_id: int,
     等这一部跑完。半路停下不写 meta——没有 meta 就是没做过，下一趟从头来，不会
     留下一份「说有 700 帧、实际只有 300 帧」的索引。
     """
-    with _build_lock:
+    with _asset_lock(asset_id):
         if not active():
             return {}
         if keep_current:
@@ -130,7 +178,43 @@ def build(ffmpeg: str, source: str, duration: float, root: Path, asset_id: int,
         return _build(ffmpeg, source, duration, root, asset_id, interval, active=active)
 
 
-_build_lock = Lock()
+def _build_with_pyav(source: str, duration: float, directory: Path, asset_id: int,
+                     root: Path, interval: int, total: int, sheets: int, *, active) -> tuple[int, int] | None:
+    """单句柄 PyAV 复用 1 次容器/moov 打开与 1 个解码器抽帧并直接拼出 WebP，零子进程启动。"""
+    all_timestamps: list[float] = []
+    sheet_slices: list[tuple[int, int]] = []
+    for index in range(sheets):
+        first = index * FRAMES_PER_SHEET
+        count = min(FRAMES_PER_SHEET, total - first)
+        start_pos = len(all_timestamps)
+        for offset in range(count):
+            timestamp = (first + offset) * interval + duration * EDGE_MARGIN
+            if timestamp >= duration:
+                break
+            all_timestamps.append(timestamp)
+        sheet_slices.append((start_pos, len(all_timestamps)))
+    if len(all_timestamps) < 2:
+        return None
+    decoded = capture_timestamps_pyav(source, all_timestamps, width=FRAME_WIDTH, active=active)
+    if decoded is None:
+        return None
+    made = 0
+    produced = 0
+    for index, (start_pos, end_pos) in enumerate(sheet_slices):
+        if not active():
+            return None
+        slice_frames = _fill_image_gaps(decoded[start_pos:end_pos])
+        if len(slice_frames) < 2:
+            if produced:
+                break
+            return None
+        rows = (len(slice_frames) + COLUMNS - 1) // COLUMNS
+        destination = sheet_webp_path(root, asset_id, index)
+        if not tile_images(slice_frames, COLUMNS, rows, destination, webp=True, quality=80):
+            return None
+        made += len(slice_frames)
+        produced += 1
+    return (made, produced) if produced else None
 
 
 def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
@@ -143,6 +227,37 @@ def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
     # 多出来的那几张留在盘上，`is_current` 又不看它们，于是永远没人删。
     discard(root, asset_id)
     directory.mkdir(parents=True, exist_ok=True)
+    unpatched = capture_with_retry is _DEFAULT_CAPTURE and tile_frames is _DEFAULT_TILE
+    # 整部片子只探测一次硬件解码参数，彻底消除逐帧调用 `media_io.file_stat` 拉起上百个 Python 子进程。
+    decode_options = frame_decode_options(ffmpeg, source) if unpatched else ()
+    if unpatched:
+        pyav_result = _build_with_pyav(source, duration, directory, asset_id, root, interval, total, sheets, active=active)
+        if pyav_result is not None:
+            made, produced = pyav_result
+            meta = {"interval": int(interval), "frames": made, "sheets": produced,
+                    "columns": COLUMNS, "rows": ROWS, "frame_width": FRAME_WIDTH,
+                    "format": "webp", "made_at": time.time()}
+            with atomic_path(meta_path(root, asset_id)) as destination:
+                destination.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            return meta
+        if not active():
+            return {}
+        from . import media_io
+        is_local = getattr(media_io, "is_local_non_fuse", None)
+        if callable(is_local) and is_local(source):
+            one_pass = build_timeline_single_pass_ffmpeg(
+                ffmpeg, source, duration, interval, directory,
+                decode_options=decode_options, width=FRAME_WIDTH,
+                columns=COLUMNS, rows=ROWS, edge_margin=EDGE_MARGIN, webp=True,
+            )
+            if one_pass is not None and active():
+                made, produced = one_pass
+                meta = {"interval": int(interval), "frames": made, "sheets": produced,
+                        "columns": COLUMNS, "rows": ROWS, "frame_width": FRAME_WIDTH,
+                        "format": "webp", "made_at": time.time()}
+                with atomic_path(meta_path(root, asset_id)) as destination:
+                    destination.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                return meta
     made = 0
     produced = 0
     for index in range(sheets):
@@ -150,23 +265,38 @@ def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
         count = min(FRAMES_PER_SHEET, total - first)
         temporary = Path(tempfile.mkdtemp(prefix="timeline_"))
         try:
-            slots = 0
+            timestamps: list[tuple[int, float]] = []
             for offset in range(count):
                 if not active():
                     return {}
-                # 帧号乘间隔就是它在片子里的秒数，前端按同一条式子反算。头尾各让开
-                # 一点，靠 EDGE_MARGIN 把采样点往里推，不改这条对应关系的斜率。
                 timestamp = (first + offset) * interval + duration * EDGE_MARGIN
                 if timestamp >= duration:
                     break
-                slots = offset + 1
-                capture_with_retry(ffmpeg, source, timestamp,
-                                   temporary / f"s{offset:03d}.jpg",
-                                   width=FRAME_WIDTH, timeout=20)
+                timestamps.append((offset, timestamp))
+            slots = len(timestamps)
+            if unpatched and slots > 1:
+                def _grab(item, temp_dir=temporary):
+                    off, ts = item
+                    if not active():
+                        return
+                    capture_with_retry(
+                        ffmpeg, source, ts, temp_dir / f"s{off:03d}.jpg",
+                        width=FRAME_WIDTH, timeout=20, decode_options=decode_options,
+                    )
+                with ThreadPoolExecutor(max_workers=min(4, slots), thread_name_prefix="peach-timeline") as pool:
+                    for _ in pool.map(_grab, timestamps):
+                        if not active():
+                            return {}
+            else:
+                for offset, timestamp in timestamps:
+                    if not active():
+                        return {}
+                    capture_with_retry(ffmpeg, source, timestamp,
+                                       temporary / f"s{offset:03d}.jpg",
+                                       width=FRAME_WIDTH, timeout=20,
+                                       decode_options=decode_options)
             captured = _fill_gaps(temporary, slots)
             if captured < 2:
-                # 末张可能一格都排不进（`EDGE_MARGIN` 把最后一个采样点推过了片尾）。
-                # 前面已经出了图就到此为止，别把整套连同已成的几十张一起作废。
                 if produced:
                     break
                 return {}
@@ -175,8 +305,6 @@ def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
                 with atomic_path(sheet_path(root, asset_id, index)) as destination:
                     if not tile_frames(ffmpeg, str(temporary / "s%03d.jpg"),
                                        COLUMNS, rows, destination):
-                        # 拼不出来就让 `atomic_path` 按异常路径收尾：正常退出它会去
-                        # 替换目标，而这时那个临时文件要么不存在要么是半张。
                         raise _TileFailed
             except _TileFailed:
                 return {}

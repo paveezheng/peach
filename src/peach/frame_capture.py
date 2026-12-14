@@ -11,11 +11,23 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
+from .fsutil import atomic_path
 from .processing_control import checkpoint, deadline_after, ffmpeg_options
 from .task_control import run as run_task_process
 
 from PIL import Image
+
+try:
+    import av as _av
+except Exception:  # noqa: BLE001 - 未安装 PyAV 时自动回退 FFmpeg
+    _av = None
+
+#: 卡片悬停预览的 7 段跳跃位置与每段时长（与 `frontend/src/card-art/hover.ts` `SEG` 精确一致）。
+HOVER_PREVIEW_SEGMENTS = (0.08, 0.22, 0.36, 0.50, 0.64, 0.78, 0.90)
+HOVER_PREVIEW_SEGMENT_SECONDS = 1.4
+HOVER_PREVIEW_WIDTH = 480
 
 
 def _readable_image(path: Path) -> bool:
@@ -160,3 +172,236 @@ def tile_frames(ffmpeg: str, pattern: str, columns: int, rows: int, destination:
         subprocess_failure('frame-tile', tool=ffmpeg, stderr=completed.stderr,
                            returncode=completed.returncode, reason='tile_unavailable')
     return ok
+
+
+def tile_images(
+    frames: Sequence[Image.Image],
+    columns: int,
+    rows: int,
+    destination: Path,
+    *,
+    webp: bool | None = None,
+    quality: int = 80,
+) -> bool:
+    """在内存里将已解码帧直接拼成 columns×rows 接触印相，省去临时 JPEG 与二次有损压缩。"""
+    if not frames:
+        return False
+    use_webp = (destination.suffix.lower() == ".webp") if webp is None else bool(webp)
+    cell_w, cell_h = frames[0].size
+    if cell_w <= 0 or cell_h <= 0:
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    sheet = Image.new("RGB", (cell_w * int(columns), cell_h * int(rows)))
+    for idx, frame in enumerate(frames[: int(columns) * int(rows)]):
+        img = frame if frame.size == (cell_w, cell_h) else frame.resize((cell_w, cell_h), Image.Resampling.BILINEAR)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        sheet.paste(img, ((idx % int(columns)) * cell_w, (idx // int(columns)) * cell_h))
+    try:
+        from .previews import _pyvips
+        if _pyvips is not None:
+            vimg = _pyvips.Image.new_from_memory(sheet.tobytes(), sheet.width, sheet.height, 3, "uchar")
+            with atomic_path(destination) as temporary:
+                if use_webp:
+                    vimg.webpsave(os.fspath(temporary), Q=int(quality), effort=2)
+                else:
+                    vimg.jpegsave(os.fspath(temporary), Q=86, optimize_coding=True)
+            return destination.is_file() and destination.stat().st_size > 0
+    except Exception:  # noqa: BLE001 - 回退 Pillow 保存
+        pass
+    try:
+        with atomic_path(destination) as temporary:
+            if use_webp:
+                sheet.save(temporary, "WEBP", quality=int(quality), method=2)
+            else:
+                sheet.save(temporary, "JPEG", quality=86, optimize=True)
+        return destination.is_file() and destination.stat().st_size > 0
+    except (OSError, ValueError):
+        return False
+
+
+def capture_timestamps_pyav(
+    source: str,
+    timestamps: Sequence[float],
+    *,
+    width: int = 320,
+    active=lambda: True,
+) -> list[Image.Image | None] | None:
+    """用单句柄 PyAV 复用 1 次容器/moov 打开与 1 个解码器顺序 seek 抽多帧，零子进程启动。
+
+    对本机 HDD、SMB 与 CloudDrive/115 仅读取关键帧字节而非整片线性扫描；
+    解码器不支持或容器打不开时返回 None，由调用方平滑回退 FFmpeg。
+    """
+    if _av is None or not timestamps:
+        return None
+    from .smb_media import input_url
+    target_source = input_url(source)
+    results: list[Image.Image | None] = []
+    try:
+        with _av.open(target_source, options={"rw_timeout": "8000000"}) as container:
+            if not container.streams.video:
+                return None
+            stream = container.streams.video[0]
+            try:
+                stream.codec_context.thread_type = "AUTO"
+            except Exception:
+                pass
+            time_base = float(stream.time_base) if stream.time_base else 0.0
+            if time_base <= 0:
+                return None
+            sar = float(stream.sample_aspect_ratio or 1)
+            for ts in timestamps:
+                if not active():
+                    return None
+                checkpoint("frame")
+                picked: Image.Image | None = None
+                try:
+                    pts = max(0, int(ts / time_base))
+                    container.seek(pts, stream=stream, backward=True, any_frame=False)
+                    for frame in container.decode(stream):
+                        dar = (frame.width * sar) / max(1, frame.height)
+                        out_h = max(1, round(int(width) / dar))
+                        rgb = frame.reformat(width=int(width), height=out_h, format="rgb24")
+                        picked = rgb.to_image()
+                        break
+                except Exception:
+                    picked = None
+                results.append(picked)
+    except Exception:
+        return None
+    return results
+
+
+def build_timeline_single_pass_ffmpeg(
+    ffmpeg: str,
+    source: str,
+    duration: float,
+    interval: int,
+    directory: Path,
+    *,
+    decode_options: tuple[str, ...] = (),
+    width: int = 320,
+    columns: int = 10,
+    rows: int = 10,
+    edge_margin: float = 0.01,
+    webp: bool = True,
+    timeout: float = 180,
+) -> tuple[int, int] | None:
+    """本机磁盘单进程 FFmpeg `-discard nokey` 一次扫完关键帧并拼图，可选转存 WebP。"""
+    import tempfile
+    from .smb_media import input_url
+    from .previews import _pyvips
+
+    if duration <= 0 or interval <= 0:
+        return None
+    expected_frames = max(0, min(columns * rows * 999, int(duration // interval)))
+    if expected_frames < 2:
+        return None
+    target_source = input_url(source)
+    directory.mkdir(parents=True, exist_ok=True)
+    vf = (
+        f"fps=1/{int(interval)}:start_time={duration * edge_margin:.3f},"
+        f"scale={int(width)}:'max(1,round(ow/dar))',setsar=1,"
+        f"tile={int(columns)}x{int(rows)}"
+    )
+    with tempfile.TemporaryDirectory(prefix="timeline-1pass-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        out_pattern = str(tmp_root / "%03d.jpg")
+        for opts in ((decode_options, ()) if decode_options else ((),)):
+            command = [
+                ffmpeg, "-y", "-v", "error", "-discard", "nokey",
+                *ffmpeg_options(filter_option="-filter_threads"),
+                *opts,
+                "-i", target_source,
+                "-vf", vf,
+                "-start_number", "0",
+                "-q:v", "4",
+                *ffmpeg_options(),
+                out_pattern,
+            ]
+            try:
+                completed = run_task_process(
+                    command, capture_output=True, timeout=timeout,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            produced_files = sorted(tmp_root.glob("*.jpg"))
+            if completed.returncode == 0 and produced_files:
+                for idx, jpg_file in enumerate(produced_files):
+                    if webp:
+                        dest = directory / f"{idx:03d}.webp"
+                        try:
+                            if _pyvips is not None:
+                                vimg = _pyvips.Image.new_from_file(os.fspath(jpg_file), access="sequential")
+                                with atomic_path(dest) as tmp_out:
+                                    vimg.webpsave(os.fspath(tmp_out), Q=80, effort=2)
+                            else:
+                                with Image.open(jpg_file) as im, atomic_path(dest) as tmp_out:
+                                    im.convert("RGB").save(tmp_out, "WEBP", quality=80, method=2)
+                        except Exception:
+                            return None
+                    else:
+                        dest = directory / f"{idx:03d}.jpg"
+                        with atomic_path(dest) as tmp_out:
+                            tmp_out.write_bytes(jpg_file.read_bytes())
+                return expected_frames, len(produced_files)
+    return None
+
+
+def build_hover_preview(
+    ffmpeg: str,
+    source: str,
+    duration: float,
+    destination: Path,
+    *,
+    width: int = HOVER_PREVIEW_WIDTH,
+    timeout: float = 45,
+) -> bool:
+    """生成 480px 静音 H.264 悬停预览片段（严格对齐前端 `SEG` 7 段 × 1.4 秒跳跃）。
+
+    单片段仅 ~350–600 KB，替代悬停时对数 GB 原片发起的 7 次随机 Range 寻道（~15–35 MB I/O），
+    且原生兼容 MKV/HEVC/WMV 等 `/stream` 返回 415 的封装。
+    """
+    from .smb_media import input_url
+
+    target_source = input_url(source)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    seg_len = HOVER_PREVIEW_SEGMENT_SECONDS
+    if duration and duration > seg_len * len(HOVER_PREVIEW_SEGMENTS) + 1.0:
+        inputs: list[str] = []
+        filters: list[str] = []
+        for idx, ratio in enumerate(HOVER_PREVIEW_SEGMENTS):
+            start = max(0.0, min(duration - seg_len, duration * ratio))
+            inputs.extend(["-ss", f"{start:.2f}", "-t", f"{seg_len:.2f}", "-i", target_source])
+            filters.append(
+                f"[{idx}:v]scale='min({int(width)},iw)':-2,fps=24,setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+            )
+        concat_inputs = "".join(f"[v{idx}]" for idx in range(len(HOVER_PREVIEW_SEGMENTS)))
+        filter_complex = ";".join(filters) + f";{concat_inputs}concat=n={len(HOVER_PREVIEW_SEGMENTS)}:v=1:a=0[outv]"
+        cmd_body = [*inputs, "-filter_complex", filter_complex, "-map", "[outv]"]
+    else:
+        clip_len = min(seg_len * len(HOVER_PREVIEW_SEGMENTS), duration) if duration and duration > 0 else 9.8
+        cmd_body = [
+            "-t", f"{max(1.0, clip_len):.2f}", "-i", target_source,
+            "-vf", f"scale='min({int(width)},iw)':-2,fps=24,setsar=1",
+        ]
+    try:
+        with atomic_path(destination) as temporary:
+            command = [
+                ffmpeg, "-y", "-v", "error",
+                *cmd_body,
+                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                "-f", "mp4",
+                str(temporary),
+            ]
+            completed = run_task_process(
+                command, capture_output=True, timeout=timeout,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if completed.returncode != 0 or not temporary.is_file() or temporary.stat().st_size == 0:
+                return False
+        return destination.is_file() and destination.stat().st_size > 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False

@@ -430,5 +430,40 @@ class WholeFaceTests(unittest.TestCase):
         self.assertFalse(cover_artwork.needs_whole_face("MIDV-192", "", whole, {**front_face, "layout": "still"}))
 
 
+class CoverTemplatesCacheAndPrewarmTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="cover-templates-cache-"))
+
+    def test_cover_templates_uses_dir_mtime_cache_and_install_prewarms_thumb2(self):
+        from peach import previews
+
+        cover_artwork._DIR_TEMPLATES_CACHE.clear()
+        cover_artwork._SIDECAR_CACHE.clear()
+        first = self.root / "ABP-001.jpg"
+        cover_artwork.install_cover(first, "ABP-001", jpeg((160, 120, 90), (1600, 1076)), (1600, 1076), detector=Detector())
+
+        # 安装后应自动预热 800px WebP thumb=2。
+        thumb_path = previews.DerivedImageService(
+            previews.cover_thumb_root(self.root),
+            edge=previews.COVER_SMALL_THUMB_EDGE,
+            quality=previews.COVER_SMALL_THUMB_QUALITY,
+        ).path_for("ABP-001")
+        self.assertTrue(thumb_path.is_file())
+        with Image.open(thumb_path) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertLessEqual(max(img.size), previews.COVER_SMALL_THUMB_EDGE)
+
+        # 第一次加载目录后，重复调用 cover_templates 命中缓存且不再触发 os.scandir。
+        t1 = cover_artwork.cover_templates(self.root)
+        with patch.object(cover_artwork.os, "scandir", side_effect=AssertionError("命中目录 mtime 缓存不应再 scandir")):
+            t2 = cover_artwork.cover_templates(self.root)
+            self.assertEqual(t1, t2)
+            # 增量安装第二张封面应直接更新目录缓存，无需全目录重扫。
+            second = self.root / "ABP-002.jpg"
+            cover_artwork.install_cover(second, "ABP-002", jpeg((90, 160, 120), (1600, 1076)), (1600, 1076), detector=Detector())
+            t3 = cover_artwork.cover_templates(self.root)
+        self.assertIsInstance(t3, dict)
+
+
 if __name__ == "__main__":
     unittest.main()

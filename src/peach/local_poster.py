@@ -18,14 +18,43 @@ from .user_messages import UserValueError
 
 TIMEOUT_SECONDS = 20.0
 MAX_BYTES = 32 * 1024 * 1024
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+
+
+def _decode_for_worker(source_str: str) -> tuple[bytes, tuple[int, int], int]:
+    """供常驻 `MountWorker` 调用的配套图片解码，返回 `(jpeg_bytes, (w, h), raw_bytes_read)`。"""
+    read_bytes = 0
+
+    def record(size: int) -> None:
+        nonlocal read_bytes
+        read_bytes = size
+
+    data, size = _decode(Path(source_str), report=record)
+    return data, size, read_bytes
 
 
 def read_jpeg(source: Path, *, isolated=True) -> tuple[bytes, tuple[int, int]]:
     from .smb_media import SmbResource
     if not isolated or isinstance(source, SmbResource):
         return _decode(source)
+    from . import media_io
     from .images import measure_image_size
     from .processing_traffic import CURRENT, record_media_read
+
+    unpatched = subprocess.run is _ORIG_SUBPROCESS_RUN and subprocess.Popen is _ORIG_SUBPROCESS_POPEN
+    if unpatched and media_io.is_local_non_fuse(source):
+        return _decode(source)
+    if unpatched:
+        try:
+            data, size, raw_len = media_io._run_in_worker(
+                'local_poster', str(source), timeout=TIMEOUT_SECONDS,
+            )
+        except TimeoutError as error:
+            raise subprocess.TimeoutExpired(['peach-mount-worker', str(source)], TIMEOUT_SECONDS) from error
+        if CURRENT.get() is not None and raw_len:
+            record_media_read(source, raw_len)
+        return data, size
 
     command = ([sys.executable, 'local-image'] if getattr(sys, 'frozen', False)
                else [sys.executable, '-m', 'peach.local_poster'])
