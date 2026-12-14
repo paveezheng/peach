@@ -15,6 +15,7 @@ import { fmtSize } from '@peach/legacy/core';
 import { RiArrowRightLine } from '@remixicon/react';
 
 import { ButtonLink } from '@/components/base/buttons/button';
+import { MotionConfig } from 'motion/react';
 import { EvilRadialChart } from '@/registry/charts/recharts-radial-chart';
 
 import { type CountUnit } from '../charts/bar-card';
@@ -83,6 +84,7 @@ export function RadialCard(
         </span>
       </header>
       <div role="img" aria-label={title} onPointerLeave={() => setHovered(-1)}>
+        <MotionConfig reducedMotion="user">
         <EvilRadialChart data={data} nameKey="slice" config={sliceConfig(slices.map((row) => row.name))}
           max={ceiling} innerRadius="22%"
           className="aspect-auto h-75 max-sm:h-65">
@@ -97,6 +99,7 @@ export function RadialCard(
           }} />
           <ChartTip nameKey="slice" valueKey="count" hideLabel />
         </EvilRadialChart>
+        </MotionConfig>
       </div>
       <div className="inline-grid w-full grid-cols-3 gap-2 max-sm:grid-cols-2">
         {slices.map((row, index) => (

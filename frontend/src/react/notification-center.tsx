@@ -54,6 +54,7 @@ const issueId = (issue: BackgroundIssue) => `${issue.key}:${issue.since || issue
 export function NotificationCenter({ actions, trigger, deferPolling = false }: {
   actions: ShellActions; trigger: HTMLButtonElement; deferPolling?: boolean;
 }) {
+  'use no memo';
   const triggerRef = useRef(trigger);
   const popoverRef = useRef<HTMLDivElement>(null);
   const panelId = useId();

@@ -41,6 +41,7 @@ function GroupOrderPreferences({ group, feedback }: { group: NavigationGroup; fe
 }
 
 function ManageOrderPreferences({ feedback }: { feedback?: SettingsSaveFeedback }) {
+  'use no memo';
   const store = appSettingsStore();
   useSyncExternalStore(store.subscribe, store.version);
   const commit = useCommitNavigationOrder(store, 'manageOrder', feedback);
@@ -51,6 +52,7 @@ function ManageOrderPreferences({ feedback }: { feedback?: SettingsSaveFeedback 
 }
 
 function LibraryOrderPreferences({ feedback }: { feedback?: SettingsSaveFeedback }) {
+  'use no memo';
   const store = appSettingsStore();
   useSyncExternalStore(store.subscribe, store.version);
   const libraries = [...useLibraryTints({ names: true }).values()].filter(row => row.name);

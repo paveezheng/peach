@@ -11,7 +11,7 @@ import { sidebarApi } from '../react/application-residents';
 import { layoutState, navOn, paintListTitle, syncHeaderActions } from './layout.js';
 import { clearHomeFeed, isFeedNewPath } from './feed.js';
 import { releaseManagedRoute } from './../history/managed';
-import { catalogState, clearCatalogGrid } from './catalog.js';
+import { catalogState, parkCatalogGrid } from './catalog.js';
 import { peachHistory, shellNavigate } from './../history/index';
 import { loadingState } from './loading.js';
 import { pageOpens, writeShell } from './../shell/index';
@@ -98,9 +98,8 @@ navigationState.claimSurface = path=>{
      原节律继续敲库。没画着页面的容器是空操作，逐页判断反而会漏掉新迁过来的那一页。详情舞台压在
      它们上面时不经过这里，页面留着。`#grid` 不在其中，容器逐个点名。 */
   releaseManagedRoute($('#stats'),$('#index'));
-  /* 目录网格不跟着换页收：目录页与回收站之间它一直画着，换筛选只是换查询；去别的页面才由
-     `clearCatalogGrid` 收掉，那些页面接着会往 `#grid` 里写自己的东西。 */
-  if(!isCatalogPath(path)&&path!=='/trash')clearCatalogGrid();
+  /* 目录网格离开目录页时挂起进 React `<Activity mode="hidden">` 保活槽，切回首页时零重建恢复。 */
+  if(!isCatalogPath(path)&&path!=='/trash')parkCatalogGrid();
   navigationState.surfaceRequests?.abort();
   navigationState.surfaceRequests=new AbortController();
   navigationState.surfaceEpoch++;return navigationState.surfaceToken(path)};

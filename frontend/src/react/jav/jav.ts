@@ -24,6 +24,7 @@ export function writeJavQuery(patch: Record<string, string>): void {
 const navigationSeq = () => peachHistory.navigation.seq;
 /** JAV 页此刻对应的地址，随每一次历史变化重读；详情压在上面时是它下面那一页的。 */
 export function useJavAddress(): { pathname: string; search: string } {
+  'use no memo';
   useSyncExternalStore(peachHistory.listen, navigationSeq);
   return navigationBackground() ?? { pathname: location.pathname, search: location.search };
 }

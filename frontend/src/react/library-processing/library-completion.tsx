@@ -60,6 +60,7 @@ export function meteredPreviewIds(items: PreviewItem[], javImage: string, frames
 export function LibraryCompletionPrompt({ assetIds, meteredIds = [], onComplete, className = 'mb-4' }: {
   assetIds: number[]; meteredIds?: number[]; onComplete?(): void; className?: string;
 }) {
+  'use no memo';
   const settings = appSettingsStore();
   useSyncExternalStore(settings.subscribe, settings.version);
   if (settings.value.completionPrompt === false || (!assetIds.length && !meteredIds.length)) return null;

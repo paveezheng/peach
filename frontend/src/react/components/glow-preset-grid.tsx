@@ -16,6 +16,7 @@ import './glow-preset-grid.css';
 export function GlowPresetGrid({ store, label, hidden }: {
   store: SettingsStore<GlowSettings>; label: string; hidden?: boolean;
 }) {
+  'use no memo';
   const glow = store.value.homeGlow;
   return (
     <div data-glow-grid="" role="radiogroup" aria-label={label} hidden={hidden}>

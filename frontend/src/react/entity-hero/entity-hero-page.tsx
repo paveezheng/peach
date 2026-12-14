@@ -60,6 +60,7 @@ function costarImg(person: HeroCostar): string {
 }
 
 export function EntityHeroPage({ kind, name, entity, feedNew, feedHost, feedError, retryFeed, actions, helpers }: EntityHeroProps) {
+  'use no memo';
   useEntityNames();
   const displayName = entityDisplayName(kind, entity.canonical_name, Number(entity.id));
   const people = isPersonEntity(kind);

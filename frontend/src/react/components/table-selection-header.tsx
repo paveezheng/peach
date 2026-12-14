@@ -18,6 +18,7 @@ function selection(table: SelectableTable, page: boolean) {
 export function TableSelectionHeader({ table, label, page = false, disabled = false }: {
   table: SelectableTable; label: string; page?: boolean; disabled?: boolean;
 }) {
+  'use no memo';
   const { all, some } = selection(table, page);
   return <Checkbox data-table-selection="" slot={null} aria-label={label} isDisabled={disabled} isSelected={all} isIndeterminate={some}
     onChange={() => {

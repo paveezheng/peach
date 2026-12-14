@@ -191,6 +191,7 @@ export const resultUpdatesInterval = withBackoff<ResultUpdatesData>((data) =>
 
 export function ResultUpdates({ openItem, navigate }:
   Pick<ShellActions, 'openItem'> & Partial<Pick<ShellActions, 'navigate'>>) {
+  'use no memo';
   const preferences = appSettingsStore();
   useSyncExternalStore(preferences.subscribe, preferences.version);
   const browser = preferences.value.browserNotices && browserNoticePermission() === 'granted';

@@ -108,6 +108,7 @@ export function PeopleGrid(
     sorting?: IndexListSorting | undefined;
   },
 ) {
+  'use no memo';
   const company = isCompany(kind) || kind === 'series';
   const list = layout === 'list';
   const rectangle = useRectangleSelection(list ? undefined : onRectangle, { selecting: Boolean(picks) });
@@ -190,6 +191,7 @@ export function OnlineAuthors(
   { items, layout, props: host, sorting }:
   { items: OnlineAuthor[]; layout: PeopleLayout; props: IndexProps; sorting?: IndexListSorting | undefined },
 ) {
+  'use no memo';
   useEntityNames();
   const big = layout === 'big';
   const list = layout === 'list';

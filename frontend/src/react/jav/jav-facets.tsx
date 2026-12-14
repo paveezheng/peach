@@ -31,6 +31,7 @@ export function countJavFacets<Work, T>(works: readonly Work[], values: (work: W
 type FacetAction = { count: number; pressed: boolean; onClick(): void };
 
 export function PerformerFacet({ person, count, pressed, onClick }: FacetAction & { person: DiscoveryPerson }) {
+  'use no memo';
   useEntityNames();
   const name = castPersonName(person);
   return <CatalogPerformerTile name={name} pressed={pressed} onClick={onClick} ringHtml={avatarInner(person.name, person, null)}

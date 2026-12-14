@@ -42,7 +42,7 @@ import { SelectionDock } from '../components/selection-dock';
 import { providerIcon } from '../components/source-label';
 import { useDense } from '../components/use-dense';
 import { useLibraryTints } from '../components/library-tint';
-import { ListLibrary } from '../catalog-grid/catalog-list-page';
+import { ListLibrary } from '../catalog-grid/catalog-list-cells';
 import { JavBatchResources, type BatchResourceWork } from '../jav/jav-batch-resources';
 import {
   fetchQualityGoals, previewUrl, QUALITY_GOALS_KEY, type QualityGoal,

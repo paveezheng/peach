@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Button } from '@/components/base/buttons/button';
 import { Input } from '@/components/base/input/input';
@@ -9,7 +9,8 @@ import { t } from '../../i18n';
 import { FieldErrorText } from './configuration-fields';
 import { MenuDialog } from './menu-dialog';
 import { ColumnFilterPopover } from './table-column-filter';
-import { TableDateBound } from './table-date-bound';
+
+const TableDateBound = lazy(async () => ({ default: (await import('./table-date-bound')).TableDateBound }));
 
 const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
@@ -232,10 +233,10 @@ export function TableRangeFields({ label, kind, value, rangeValues, rangeQuery, 
         </div>
       </div> : null}
       <div className="inline-grid grid-cols-2 gap-2">
-        {dates ? <>
+        {dates ? <Suspense fallback={null}>
           <TableDateBound label={minLabel} value={min} years={availableYears} latest={latest} loading={loadingScale} onChange={setMin} />
           <TableDateBound label={maxLabel} value={max} years={availableYears} latest={latest} loading={loadingScale} onChange={setMax} />
-        </> : <>
+        </Suspense> : <>
         <Input size="small" className="min-w-0" inputClassName="min-w-0"
           inputMode={kind === 'count' ? 'numeric' : 'decimal'}
           label={minLabel} placeholder={slider ? noLimit : undefined} isInvalid={invalid}

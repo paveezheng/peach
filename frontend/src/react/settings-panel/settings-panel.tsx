@@ -347,6 +347,7 @@ function Row({ title, description, kind, children }: {
 }
 
 function SettingsPanel({ host: current, view: shown }: { host: SettingsPanelHost; view: View }) {
+  'use no memo';
   /* 订阅只为重画：读的是活对象 `store.value`，版本号本身不用。 */
   useSyncExternalStore(current.store.subscribe, current.store.version);
   const settings = current.store.value;

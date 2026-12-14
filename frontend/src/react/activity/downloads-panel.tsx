@@ -155,6 +155,7 @@ function DownloadList({ reconciliation }: { reconciliation: boolean }) {
 }
 
 function TaskCard({ task, writable }: { task: DownloadTask; writable: boolean }) {
+  'use no memo';
   useEntityNames();
   const client = useQueryClient();
   const action = useAction();

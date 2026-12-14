@@ -1,8 +1,7 @@
 /** 常驻媒体、面板与原生宿主适配层；内容由同一棵路由树画。 */
-import { configureBatchDock, configureGlowPicker, configureImmerse, configureManageHeader,
-  configureSettingsPanel, configureSidebar, configureStage } from '../react/entry';
+import { configureGlowPicker, configureManageHeader, configureSidebar } from '../react/entry';
 import { prefetchManagedRoute } from '../react/router/managed-routes';
-import { warmRouteChunks } from '../react/router/route-chunk';
+import { batchDockChunk, immerseChunk, settingsPanelChunk, stageChunk } from '../react/router/resident-chunks';
 import { mountToaster, showToast as emitToast, unmountToaster } from '../react/toaster';
 export { mountToaster } from '../react/toaster';
 import { connectManagedRoutes, openManagedRoute } from '../history';
@@ -23,13 +22,9 @@ export function loadRouter(actions: ShellActions): Promise<void> {
   if (!publish) return Promise.resolve();
   publishedActions = actions;
   publish(actions);
-  let warmed = false;
+  // 首屏不再批量广播全部低频 chunk，改为在侧栏悬停/聚焦与卡片指针按下时按意图预载。
   connectManagedRoutes(Promise.resolve(async (path, props, signal) => {
     await prefetchManagedRoute(path, props, signal);
-    if (!warmed && path.startsWith('/') && !signal.aborted) {
-      warmed = true;
-      warmRouteChunks();
-    }
   }));
   return Promise.resolve();
 }
@@ -61,6 +56,7 @@ let stage: Promise<Bundle.StageApi> | null = null;
 let stageReady: Bundle.StageApi | null = null;
 export function loadStage(host: Bundle.StageHost): Promise<Bundle.StageApi> {
   stage ??= (async () => {
+    const { configureStage } = await stageChunk.preload();
     const api = configureStage(host), container = document.createElement('div');
     container.dataset.stageHost = '';
     await openApplicationResident('stage', container, node => { document.body.append(node); return node });
@@ -73,6 +69,7 @@ let immerse: Promise<Bundle.ImmerseApi> | null = null;
 let immerseReady: Bundle.ImmerseApi | null = null;
 export function loadImmerse(host: Bundle.ImmerseHost): Promise<Bundle.ImmerseApi> {
   immerse ??= (async () => {
+    const { configureImmerse } = await immerseChunk.preload();
     const api = configureImmerse(host), container = document.createElement('div');
     container.dataset.immerseHost = '';
     await openApplicationResident('immerse', container, node => { document.body.append(node); return node });
@@ -85,6 +82,7 @@ let settings: Promise<Bundle.SettingsPanelApi> | null = null;
 let settingsReady: Bundle.SettingsPanelApi | null = null;
 export function loadSettingsPanel(host: Bundle.SettingsPanelHost): Promise<Bundle.SettingsPanelApi> {
   settings ??= (async () => {
+    const { configureSettingsPanel } = await settingsPanelChunk.preload();
     const api = configureSettingsPanel(host), container = document.createElement('div');
     container.dataset.settingsHost = '';
     await openApplicationResident('settings-panel', container, node => { document.body.append(node); return node });
@@ -119,6 +117,7 @@ let batch: Promise<Bundle.BatchDockApi> | null = null;
 let batchReady: Bundle.BatchDockApi | null = null;
 export function loadBatchDock(host: Bundle.BatchDockHost): Promise<Bundle.BatchDockApi> {
   batch ??= (async () => {
+    const { configureBatchDock } = await batchDockChunk.preload();
     const api = configureBatchDock(host);
     await openApplicationResident('batch-dock', host.root);
     batchReady = api; return api;

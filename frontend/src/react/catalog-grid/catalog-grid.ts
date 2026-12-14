@@ -15,6 +15,8 @@ import { readColumnFilters } from '../../column-filters';
 import { javImageKind } from '../../jav-artwork';
 import type { CatalogGridProps, MediaItem, MediaPage } from './types';
 import { queryClient } from '../query';
+import { ensureNamespaces } from '../../i18n';
+import { catalogListChunk, videoWallChunk } from './catalog-chunks';
 import { PORTRAIT } from '../../core/stored-values';
 import { getCatalogListPosition } from './catalog-list-position';
 
@@ -138,17 +140,33 @@ export function catalogQuery(props: CatalogGridProps) {
  *  另一份骨架。同一个键缓存里还有（回到看过的筛选），或岛会认领上一代分页（恢复导航、沉浸墙）时不取，
  *  与 `GridBody` 的初值一致。列表视图与资料页各有自己的取数。 */
 export async function prefetchCatalogGrid(props: CatalogGridProps, view: string, signal: AbortSignal): Promise<void> {
-  if (props.mode === 'items' || props.mode === 'entity' || (view === 'list' && !props.wall)) return;
+  if (props.mode === 'items' || props.mode === 'entity') return;
+  if (view === 'list' && !props.wall) {
+    await catalogListChunk.preload();
+    return;
+  }
+  const chunkReady = props.wall ? videoWallChunk.preload() : Promise.resolve();
   const scope = catalogListScope(props);
   const query = catalogQuery(catalogCardProps(props, getCatalogListPosition(scope).filters.column_filters));
-  if (queryClient.getQueryData(query.queryKey) !== undefined) return;
-  if ((props.restoreNavigation || props.wall) && latestCatalogPages(query.queryKey)) return;
-  await queryClient.fetchInfiniteQuery({
-    queryKey: query.queryKey,
-    queryFn: ({ pageParam }) => query.queryFn({ pageParam: pageParam as number, signal }),
-    initialPageParam: 0,
-    getNextPageParam: query.getNextPageParam,
-  });
+  const cached = queryClient.getQueryData<InfiniteData<GridPage>>(query.queryKey)
+    ?? ((props.restoreNavigation || props.wall) ? latestCatalogPages(query.queryKey) : undefined);
+  if (cached !== undefined) {
+    await Promise.all([
+      chunkReady,
+      !cached.pages[0]?.items.length ? ensureNamespaces(['onboarding']) : Promise.resolve(),
+    ]);
+    return;
+  }
+  const [data] = await Promise.all([
+    queryClient.fetchInfiniteQuery({
+      queryKey: query.queryKey,
+      queryFn: ({ pageParam }) => query.queryFn({ pageParam: pageParam as number, signal }),
+      initialPageParam: 0,
+      getNextPageParam: query.getNextPageParam,
+    }),
+    chunkReady,
+  ]);
+  if (!data?.pages[0]?.items.length) await ensureNamespaces(['onboarding']);
 }
 
 export function entityQuery(props: CatalogGridProps) {

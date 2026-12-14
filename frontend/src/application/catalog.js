@@ -22,7 +22,7 @@ import { PORTRAIT } from '../core/stored-values';
 import { loadStage, stageApi } from '../react/application-residents';
 import { currentBarsContext, entityPageEntry, entityState, openEntity, pushEntityPage, routeEntityPage, sortKeys } from './entity.js';
 import { applicationEffects } from './effects';
-import { managedEntry, managedTaken, openManagedRoute, releaseManagedRoute, updateManagedRoute } from './../history/managed';
+import { managedEntry, managedTaken, openManagedRoute, parkManagedRoute, releaseManagedRoute, updateManagedRoute } from './../history/managed';
 import { catalogFilterSkeletonHtml } from './../catalog-filter-skeleton';
 import { catalogContentSkeletonHtml } from '../catalog-content-skeleton';
 import { discoveryGridSkeletonHtml, junkContentSkeletonHtml } from '../queue-skeleton';
@@ -492,6 +492,16 @@ export function settleCatalog(revision) { catalogState.controller.settle(revisio
 
 export function clearCatalogGrid() {
     const grid=$('#grid');releaseHoverPreviews(grid);releaseManagedRoute(grid);
+    catalogState.controller.clear();grid.innerHTML='';
+  }
+
+export function parkCatalogGrid() {
+    const grid=$('#grid');releaseHoverPreviews(grid);
+    if(catalogState.controller.page==='/'&&gridPainted()&&parkManagedRoute(grid)){
+      catalogState.controller.clear();grid.innerHTML='';
+      return;
+    }
+    releaseManagedRoute(grid);
     catalogState.controller.clear();grid.innerHTML='';
   }
 

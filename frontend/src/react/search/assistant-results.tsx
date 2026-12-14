@@ -157,6 +157,7 @@ export function SearchWorks({ result, source, localOnly = false, historical = fa
   actions?(item: SearchWork): ReactNode; title?: string;
   retry?(): void; retrying?: boolean;
 }) {
+  'use no memo';
   useEntityNames();
   const label = title ?? copy(localOnly && source === 'external' ? 'cachedExternal' : 'scopes.' + source);
   const failureKey = source === 'library' ? 'librarySearchFailed' : 'externalSearchFailed';

@@ -9,6 +9,7 @@ import { cx } from '@/utils/cx';
 import { useState } from 'react';
 import { Text } from 'recharts';
 
+import { MotionConfig } from 'motion/react';
 import { EvilRadarChart } from '@/registry/charts/recharts-radar-chart';
 
 import { shortCount } from '../charts/bar-card';
@@ -74,6 +75,7 @@ export function TasteRadar({ rows, label }: { rows: RankRow[]; label: string }) 
   return (
     <div role="img" aria-label={t('manage:tasteCharts.radarSummary', { label, items: joinList(data.map((row) => row.name)) })}>
       {/* 半径压到六成：维度名排在顶点外侧，七八个字的名字在窄栏里要放得下，不被图框切掉。 */}
+      <MotionConfig reducedMotion="user">
       <EvilRadarChart data={data} config={RADAR_CONFIG} chartProps={{ outerRadius: '58%' }}
         className="aspect-auto h-70 text-text-secondary">
         <EvilRadarChart.PolarGrid />
@@ -84,6 +86,7 @@ export function TasteRadar({ rows, label }: { rows: RankRow[]; label: string }) 
         <EvilRadarChart.Radar dataKey="radius" />
         <ChartTip valueKey="value" />
       </EvilRadarChart>
+      </MotionConfig>
     </div>
   );
 }

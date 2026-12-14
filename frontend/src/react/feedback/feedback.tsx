@@ -15,7 +15,7 @@ import { Radio, RadioGroup } from '@/components/base/radio/radio';
 import { Textarea } from '@/components/base/textarea/textarea';
 import { ApiError, apiGet, apiSend } from '../../api';
 import { appSettingsStore } from '../../appearance/settings';
-import { t } from '../../i18n';
+import { ensureNamespaces, t } from '../../i18n';
 import { pageRuntime } from '../client-updates';
 import { ActionSpinner } from '../components/action-spinner';
 import { CollapseRegion } from '../components/collapse-region';
@@ -718,7 +718,9 @@ function Feedback() {
       data-feedback-corner={corner}
       data-peach-feedback="" data-feedback-launcher="" className="peach-react">
       <Button ref={launcher} type="button" variant="secondary" data-feedback-action="" size="small" leadingIcon={RiChat3Line}
-        onClick={event => begin(event.detail > 0)} onPointerEnter={warmPageCapture} onFocus={warmPageCapture}
+        onClick={event => begin(event.detail > 0)}
+        onPointerEnter={() => { warmPageCapture(); void ensureNamespaces(['server']).catch(() => {}) }}
+        onFocus={() => { warmPageCapture(); void ensureNamespaces(['server']).catch(() => {}) }}
         onPointerDown={event => {
           if (event.button !== 0 || !event.isPrimary || session) return;
           const desktop = desktopCaptureHost();

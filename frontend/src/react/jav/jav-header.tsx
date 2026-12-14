@@ -45,6 +45,7 @@ const HEADER_SEARCH = new Set(['wants']);
 
 /** 同一分区的卡片和表格共用地址中的查询词与候选。 */
 export function JavSectionSearch({ tab, inTable = false }: { tab: string; inTable?: boolean }) {
+  'use no memo';
   const shown = useJavAddress();
   const props = { label: JAV_SEARCH_LABELS[tab] || '', value: new URLSearchParams(shown.search).get('q') || '',
     onQuery: (q: string) => writeJavQuery({ q }), suggest: JAV_SUGGEST[tab] ? { key: `jav-${tab}`, load: JAV_SUGGEST[tab]! } : undefined };
@@ -64,6 +65,7 @@ export function JavTableToolbar({ tab, children }: { tab: 'online' | 'releases' 
  *  分区取自地址（详情压在上面时取它下面那一页），筛选词就是地址里的 `q`；显隐由壳按表面切。
  *  地址不在 JAV 上时页头藏着，选中的那一格停在离开时的分区：回到同一个分区时底板不必再滑一次。 */
 export function JavPageHeader({ navigate, receipt }: { navigate(path: string): void; receipt(message: string): void }) {
+  'use no memo';
   const [download, setDownload] = useState<DownloadPrefill | null>(null);
   const shown = useJavAddress();
   const params = new URLSearchParams(shown.search);

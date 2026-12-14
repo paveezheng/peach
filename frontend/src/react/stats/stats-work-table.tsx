@@ -7,7 +7,7 @@ import { peachHistory } from '@peach/history';
 import { javDisplayName, javTitleHtml } from '../../core/jav-title';
 import { appSettingsStore } from '../../appearance/settings';
 import { t } from '../../i18n';
-import { ListIdentity, ListPeople, useCatalogArtworkWindow } from '../catalog-grid/catalog-list-page';
+import { ListIdentity, ListPeople, useCatalogArtworkWindow } from '../catalog-grid/catalog-list-cells';
 import type { MediaItem } from '../catalog-grid/types';
 import { DataTable, type DataTableProps } from '../components/data-table';
 import { ListCredits } from '../components/list-credits';

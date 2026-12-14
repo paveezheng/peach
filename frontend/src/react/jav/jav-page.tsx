@@ -58,6 +58,7 @@ const MetadataRefreshGlyph = spriteGlyph('refresh-cw');
 export function JavPage({ tab, readOnly, navigate, receipt }: {
   tab: string; readOnly: boolean; navigate(path: string): void; receipt: Receipt;
 }) {
+  'use no memo';
   const [download, setDownload] = useState<DownloadPrefill | null>(null);
   const shown = useJavAddress();
   const params = new URLSearchParams(shown.search);
@@ -88,6 +89,7 @@ function Discover({ readOnly, receipt, resource, query, navigate, clearText }: {
   readOnly: boolean; receipt(message: string): void; resource(work: DownloadPrefill): void; query: string;
   navigate(path: string): void; clearText(): void;
 }) {
+  'use no memo';
   const params = new URLSearchParams(location.search);
   const [scope, changeScope] = useState<DiscoveryScope>(() => params.get('scope') === 'library' ? 'library' : 'external');
   const [tag, changeTag] = useState(() => params.get('tag') || '');

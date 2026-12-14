@@ -7,9 +7,24 @@ import { attachOverlayScrollbar, detachOverlayScrollbar, pruneOverlayScrollbars,
 import { t } from '../i18n';
 
 const horizontalControls=new Map<Element,any>();
-/** 清理已脱离文档的横向滚动控制器，复用滚动观察周期而不常驻额外的全树观察者。 */
+let horizontalRemovalObserver:MutationObserver|null=null;
+function syncHorizontalRemovalObserver():void{
+  if(!horizontalControls.size){
+    horizontalRemovalObserver?.disconnect();
+    horizontalRemovalObserver=null;
+    return;
+  }
+  if(horizontalRemovalObserver||typeof document==='undefined'||!document.body)return;
+  // 仅响应节点移除并按 O(已绑定横排数) 检查 `isConnected`，零全树扫描、零新增节点开销。
+  horizontalRemovalObserver=new MutationObserver(records=>{
+    if(records.some(record=>record.removedNodes.length>0))pruneHorizontalScrollers();
+  });
+  horizontalRemovalObserver.observe(document.body,{childList:true,subtree:true});
+}
+/** 清理已脱离文档的横向滚动控制器，复用滚动观察周期并监听节点移除自动回收。 */
 export function pruneHorizontalScrollers():void{
   for(const [node,item] of horizontalControls)if(!node.isConnected)item.destroy();
+  syncHorizontalRemovalObserver();
 }
 /* 两次滚轮事件隔多久算下一次手势。触控板的惯性尾巴一格一格地来，间隔在几十毫秒；
    人停下来再滚一次，中间隔的比这长得多。 */
@@ -188,9 +203,10 @@ export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,e
   const contents=new MutationObserver(()=>{syncObserved();scheduleUpdate(true)});
   contents.observe(el,{childList:true});
   // 外面手动叫的重算（换了版式、改了内容）连 `overflow-x` 与宽度缓存一起重读。
-  const control={options,update(){update(true)},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;dirty=false;resize.disconnect();observed.clear();contents.disconnect();horizontalControls.delete(el);delete el.dataset.scrollGesture;delete el.dataset.rectanglePan;if(start)delete document.documentElement.dataset.dragScrolling}};
+  const control={options,update(){update(true)},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;dirty=false;resize.disconnect();observed.clear();contents.disconnect();horizontalControls.delete(el);syncHorizontalRemovalObserver();delete el.dataset.scrollGesture;delete el.dataset.rectanglePan;if(start)delete document.documentElement.dataset.dragScrolling}};
   pruneHorizontalScrollers();
   horizontalControls.set(el,control);
+  syncHorizontalRemovalObserver();
   return control;
 }
 

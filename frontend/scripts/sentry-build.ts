@@ -155,7 +155,16 @@ export function browserSymbols(bundleName: 'peach-app' | 'peach-pages', destinat
           const pattern = chunkPattern(bundleName);
           const strays = chunks.filter(name => !pattern.test(name));
           if (strays.length) throw new Error(`chunk 名字不合服务端放行的形态：${strays.join('、')}`);
-          for (const name of [entry, ...chunks]) assertDebugId(directory, name);
+          assertDebugId(directory, entry);
+          for (const name of chunks) {
+            const output = bundle[name];
+            // Rolldown 对不含源码映射的纯运行时辅块（`rolldown-runtime`）或纯重导出门面块不产出 `.map`；其余真实代码块一律强制校验 Debug ID。
+            const hasMap = Boolean(bundle[`${name}.map`]);
+            const isSyntheticChunk = !hasMap && output?.type === 'chunk'
+              && (/^[^.]+\.rolldown-runtime-[A-Za-z0-9_-]+\.js$/.test(name)
+                || /^[\s\S]*?(?:import|export)\s*(?:\{[^}]*\}\s*from\s*)?["']\.\/[^"']+["'];?\s*$/.test(output.code));
+            if (!isSyntheticChunk) assertDebugId(directory, name);
+          }
           const target = resolve(destination);
           if (target === directory) throw new Error('公开产物目录必须与私有 source map 目录分开');
           mkdirSync(target, { recursive: true });

@@ -107,8 +107,8 @@ export async function closeFollowDetail(){
   readFollowView();pushFollowFeed({view:followView()});
 }
 
-export function revealRoutedPage(container){
-  const host=document.createElement('div');host.className='peach-react';
+export function revealRoutedPage(container, reusedHost){
+  const host = reusedHost || Object.assign(document.createElement('div'), { className: 'peach-react' });
   revealSkeleton(container,()=>{container.textContent='';container.append(host)});
   return host;
 }

@@ -57,6 +57,7 @@ export function paintSelection(){
     }
   } else {
     lastDockVisible = false;
+    if (selectMode || dockVisible) mountBatchDock();
   }
 }
 

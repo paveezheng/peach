@@ -28,6 +28,7 @@ export function readAIModelVisibility(connection: Connection, preferences: unkno
 }
 
 export function useAIModelVisibility(connection: Connection): Visibility {
+  'use no memo';
   const store = appSettingsStore();
   useSyncExternalStore(store.subscribe, store.version);
   return readAIModelVisibility(connection, store.value.aiModelVisibility);

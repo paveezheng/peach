@@ -9,6 +9,7 @@ import { cx } from '@/utils/cx';
 import { fmtSize } from '@peach/legacy/core';
 
 import { LinkButton } from '@/components/base/buttons/link-button';
+import { MotionConfig } from 'motion/react';
 import { EvilBarChart } from '@/registry/charts/recharts-bar-chart';
 import { EvilPieChart } from '@/registry/charts/recharts-pie-chart';
 import type { ChartConfig } from '@/registry/ui/recharts-chart';
@@ -57,6 +58,7 @@ export function StorageOverview({ storage, onPick }: { storage: StorageState; on
     [slice.key, { label: slice.label, colors: tone(slice.color) }]));
   const data = slices.map((slice) => ({ slice: slice.key, value: slice.bytes }));
   return (
+    <MotionConfig reducedMotion="user">
     <div className="flex flex-col gap-5 md:flex-row md:items-center">
       {/* 环形图的总量写在圈里：图的容器自带 `flex-1`，在这一行 flex 里换成定宽。 */}
       <div className="relative mx-auto size-48 flex-none" role="img"
@@ -89,6 +91,7 @@ export function StorageOverview({ storage, onPick }: { storage: StorageState; on
         <DiskBar storage={storage} />
       </div>
     </div>
+    </MotionConfig>
   );
 }
 

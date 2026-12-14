@@ -20,7 +20,7 @@ import {
   itemForMedia, type FollowContext, type FollowFeedActions, type FollowFeedHelpers, type FollowGroup, type FollowMedia,
   type FollowPage, type FollowSource, type FollowView,
 } from '../follow-feed/follow-feed';
-import { useFollowWrite } from '../follow-feed/follow-feed-page';
+import { useFollowWrite } from '../follow-feed/use-follow-write';
 import type { PhotoLayout, PhotoSize } from './entity-body';
 import { t } from '../../i18n';
 import { useRectangleSelection } from '../components/rectangle-selection';

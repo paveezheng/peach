@@ -68,6 +68,7 @@ export function CastPopover({ total, label, triggerButton, ...props }: CastPopov
 }
 
 function CastPeople({ people, assetId, code, subscribe, onFilter, onOpenPerson, close }: CastPopoverProps & { close(): void }) {
+  'use no memo';
   useEntityNames();
   const result = useQuery({
     queryKey: itemKey(assetId ?? 0),

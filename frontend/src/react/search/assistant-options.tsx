@@ -1,4 +1,4 @@
-import { useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { Suspense, lazy, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { Dialog, Label, Popover, Radio, RadioGroup, Slider, SliderThumb, SliderTrack, Tab, TabList, TabPanel, Tabs } from 'react-aria-components';
 import { RiAddLine, RiArrowRightLine, RiAttachment2, RiBuilding4Line, RiCalendarLine, RiCloseLine, RiEyeLine, RiPriceTag3Line, RiRestartLine, RiSearchLine, RiSortDesc, RiTranslate2, RiUser3Line } from '@remixicon/react';
@@ -19,8 +19,9 @@ import { EffortFlow } from '../components/effort-flow';
 import { FieldErrorText } from '../components/configuration-fields';
 import { MenuChevron } from '../components/menu-chevron';
 import { MenuDialog } from '../components/menu-dialog';
-import { TableDateBound } from '../components/table-date-bound';
 import { outsideTableDateBound } from '../components/table-column-range';
+
+const TableDateBound = lazy(async () => ({ default: (await import('../components/table-date-bound')).TableDateBound }));
 import type { AIConnection, TaskProfile } from '../settings/ai-connections';
 import { modelIsVisible, readAIModelVisibility, useAIModelVisibility, visibleAIModels } from '../settings/ai-model-visibility';
 import { aiMethodLabel, aiProviderId, groupAIProviders } from '../settings/ai-provider-picker';
@@ -208,8 +209,10 @@ function ConditionRows({ scope, filters, onChange }: { scope: SearchScope; filte
                 onClick={() => onChange('year', '')} />
             </Chip> : null}
             <div data-ai-date-bounds="" className="w-full gap-2">
+              <Suspense fallback={null}>
               {(['releaseFrom', 'releaseTo'] as const).map(bound => <TableDateBound key={bound} label={copy('fields.' + bound)}
                 value={filters[bound] || ''} years={years} latest="" loading={false} onChange={next => onChange(bound, next)} />)}
+              </Suspense>
             </div>
           </div> : <SearchFieldInput field={field} value={filters[field] || ''} onChange={next => onChange(field, next)} />}
         </div> : null}
@@ -405,6 +408,7 @@ function QuickModelResults({ connections, current, preferred, query, onSelect }:
   connections: AIConnection[]; current?: TaskProfile; preferred: string; query: string;
   onSelect(connection: AIConnection, model: AIModel): void;
 }) {
+  'use no memo';
   const catalogs = useQueries({ queries: connections.map(row => aiConnectionModelOptions(row.id)) });
   const store = appSettingsStore();
   useSyncExternalStore(store.subscribe, store.version);

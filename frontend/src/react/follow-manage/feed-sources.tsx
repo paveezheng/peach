@@ -167,6 +167,7 @@ export function FeedSources({ readOnly, toast, selection }: {
     onActivate(): void;
   };
 }) {
+  'use no memo';
   const feeds = useQuery({ queryKey: FEEDS_KEY, queryFn: ({ signal }) => fetchFeeds(signal) });
   const action = useAction();
   const preferences = useTablePreferences(FEED_SOURCE_TABLE, FEED_SOURCE_COLUMNS);

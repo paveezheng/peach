@@ -8,8 +8,8 @@
  * 下排。无限滚动见下面的 `LoadMore`：哨兵进入视口下方一屏
  * 内自动取下一页，点它等于手动取；失败在哨兵后面留一条可重试的 Note，之后只有手动才重试。 */
 import {
-  Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type PointerEvent, type ReactNode, type RefObject,
+  Fragment, Suspense, ViewTransition, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type ComponentProps, type PointerEvent, type ReactNode, type RefObject,
 } from 'react';
 import { useInfiniteQuery, useQuery, type InfiniteData, type QueryKey } from '@tanstack/react-query';
 import { mixFace as mixArtwork, mixLabel, relayoutCovers, wireHoverContainer, type Artwork } from '@peach/card-art';
@@ -32,8 +32,10 @@ import {
   replaceCatalogItem, shortsBoundaries, shortsParams, splitSections, type GridPage, type ShortsCut, type Tile,
 } from './catalog-grid';
 import type { CatalogGridProps, MediaCardLayout, MediaCardHelpers, MediaItem, MediaPage } from './types';
-import { VideoWall } from '../video-wall/video-wall';
-import { finiteWallFilters, wallHasCover } from '../video-wall/wall-layout';
+import { catalogListChunk, videoWallChunk } from './catalog-chunks';
+import type { VideoWall as VideoWallComponent } from '../video-wall/video-wall';
+import type { CatalogListPage as CatalogListPageComponent } from './catalog-list-page';
+import { finiteWallFilters, wallHasCover } from '../video-wall/wall-predicate';
 import { wallEmpty } from '../video-wall/wall-empty';
 import { EmptyStateView } from '../components/empty-state';
 import { LibraryCompletionPrompt, meteredPreviewIds, missingPreviewIds } from '../library-processing/library-completion';
@@ -42,29 +44,64 @@ import { queryClient } from '../query';
 import { registerVisiblePages } from '../result-updates';
 import { prefetchItemIntent } from '../item-detail/item-detail';
 import { prefetchEntityIntent } from '../entity-page/entity-page';
-import { CatalogListPage } from './catalog-list-page';
+import { preloadStageChunk } from '../router/resident-chunks';
+import { preloadRouteByPath } from '../router/managed-routes';
 import { useCatalogListPosition } from './catalog-list-position';
 import { catalogColumns } from './catalog-table-columns';
-import { t } from '../../i18n';
+import { ensureNamespaces, hasLoadedNamespace, localeVersion, subscribeLocales, t } from '../../i18n';
 import { useRectangleSelection } from '../components/rectangle-selection';
 import { SELECTION_STORE_SET, setLogicalCardOrder } from '../../application/selection-store';
+
+const LazyVideoWall = lazy(async () => ({ default: (await videoWallChunk.preload()).VideoWall }));
+const LazyCatalogListPage = lazy(async () => ({ default: (await catalogListChunk.preload()).CatalogListPage }));
+
+function VideoWallHost(props: ComponentProps<typeof VideoWallComponent>) {
+  if (videoWallChunk.loaded()) {
+    const { VideoWall } = videoWallChunk.get();
+    return <VideoWall {...props} />;
+  }
+  return <Suspense fallback={null}><LazyVideoWall {...props} /></Suspense>;
+}
+
+function CatalogListHost(props: ComponentProps<typeof CatalogListPageComponent>) {
+  if (catalogListChunk.loaded()) {
+    const { CatalogListPage } = catalogListChunk.get();
+    return <CatalogListPage {...props} />;
+  }
+  return <Suspense fallback={null}><LazyCatalogListPage {...props} /></Suspense>;
+}
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 export function CatalogGridPage(props: CatalogGridProps) {
   const view = useCatalogView();
   const [position, setPosition] = useCatalogListPosition(catalogListScope(props));
+  const vtMode = prefersReducedMotion() ? 'none' : 'auto';
   if (props.mode === 'items') return <ItemsGrid {...props} />;
   const key = props.mode === 'entity'
     ? `entity:${props.entityKey || ''}:${props.revision}`
     : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical)}:${props.batchSize || 60}:${props.revision}`;
-  if (view === 'list' && !props.wall) return <CatalogListPage key={key} {...props} position={position} setPosition={setPosition} />;
+  if (view === 'list' && !props.wall) {
+    return (
+      <ViewTransition default="none" enter={vtMode} exit={vtMode}>
+        <CatalogListHost key={key} {...props} position={position} setPosition={setPosition} />
+      </ViewTransition>
+    );
+  }
   const scope = props.mode === 'entity' ? 'entity' : `catalog:${!!props.wall}`;
   const encoded = position.filters.column_filters;
-  return <GridBody key={scope} {...catalogCardProps(props, encoded)}
-    filterBar={!props.wall && encoded ? <CatalogColumnFilterChips encoded={encoded} columns={catalogColumns} tagLabel={props.helpers.tagLabel}
-      onChange={next => {
-        const filters: Record<string, string> = next ? { column_filters: next } : {};
-        setPosition(current => ({ ...current, filters, pagination: { ...current.pagination, pageIndex: 0 } }));
-      }} /> : undefined} />;
+  return (
+    <ViewTransition default="none" enter={vtMode} exit={vtMode}>
+      <GridBody key={scope} {...catalogCardProps(props, encoded)}
+        filterBar={!props.wall && encoded ? <CatalogColumnFilterChips encoded={encoded} columns={catalogColumns} tagLabel={props.helpers.tagLabel}
+          onChange={next => {
+            const filters: Record<string, string> = next ? { column_filters: next } : {};
+            setPosition(current => ({ ...current, filters, pagination: { ...current.pagination, pageIndex: 0 } }));
+          }} /> : undefined} />
+    </ViewTransition>
+  );
 }
 
 function Icon({ name }: { name: string }) {
@@ -429,7 +466,7 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     onPagesDirty: dirty => { dirtyPagesRef.current = new Set(dirty) },
   }), [queryIdentity]);
 
-  // 指针按下时提前预取条目详情或实体资料（比 click 提前 ~80-120ms），命中后舞台零等待即开。
+  // 指针按下时提前预取条目详情/舞台 chunk 或实体资料/路由 chunk（比 click 提前 ~80-120ms），命中后舞台零等待即开。
   const onPointerDownCapture = useCallback((event: PointerEvent<HTMLDivElement>) => {
     if (props.selectMode || event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target;
@@ -437,13 +474,17 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     const entityEl = target.closest<HTMLElement>('[data-entity-kind]');
     if (entityEl?.dataset.entityKind && entityEl.dataset.entityName) {
       prefetchEntityIntent(entityEl.dataset.entityKind, entityEl.dataset.entityName);
+      preloadRouteByPath('/performers/*');
       return;
     }
     const cardEl = target.closest<HTMLElement>('[data-media-card][data-id]');
     if (!cardEl || cardEl.dataset.variant === 'resource') return;
     const id = Number(cardEl.dataset.id);
     const item = itemByIdRef.current.get(id);
-    if (item && item.location !== 'online' && item.disposal !== 'trash') prefetchItemIntent(id);
+    if (item && item.location !== 'online' && item.disposal !== 'trash') {
+      prefetchItemIntent(id);
+      preloadStageChunk();
+    }
   }, [props.selectMode]);
 
   const virtualHits = useCallback((box: { left: number; right: number; top: number; bottom: number; host: DOMRect }): string[] | null => {
@@ -472,8 +513,19 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     { selecting: props.selectMode, cacheGeometry: true,
       virtualHits: sharedMetrics && sharedMetrics.rowHeight > 0 ? virtualHits : undefined,
       items: ':scope > [data-media-grid] > [data-media-card][data-id]', start: '[data-media-grid]' });
+  // 空态引导文案在惰性命名空间 `onboarding` 中：仅在网格无条目且未装入时按需补载并刷新空态。
+  const needsOnboardingLocale = Boolean(result.data && !tiles.length && !hasLoadedNamespace('onboarding'));
+  const onboardingLocaleVersion = useSyncExternalStore(
+    needsOnboardingLocale ? subscribeLocales : () => () => {},
+    needsOnboardingLocale ? localeVersion : () => 0,
+  );
+  void onboardingLocaleVersion;
+  useEffect(() => {
+    if (needsOnboardingLocale) void ensureNamespaces(['onboarding']).catch(() => {});
+  }, [needsOnboardingLocale]);
+
   const content = () => {
-    if (wallAvailable && props.wall) return <VideoWall
+    if (wallAvailable && props.wall) return <VideoWallHost
       key={finiteWall ? 'finite' : 'explore'}
       sessionKey={entity ? `entity:${props.entityKey || ''}` : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical)}`}
       items={wallPool} finite={finiteWall} hasMore={!!result.hasNextPage} busy={result.isFetchingNextPage}

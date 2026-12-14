@@ -88,6 +88,7 @@ export interface DataTableProps<T> {
 export function DataTable<T extends RowData>({ preferenceId, label, items, columns, rowId, rowLabel = rowId, selected = EMPTY_SELECTION, onSelected, actions = noActions, controls,
   title = label, titleId, description, footerActions, toolbarActions, toolbarSearch, searchText, panel = true, unit = t('shell:dataTable.recordUnit'), filters, busy,
   contextOperations, remotePage, mediaRows = false, emptyState, unavailable }: DataTableProps<T>) {
+  'use no memo';
   const canSelect = !!onSelected;
   const tableTop = useRef<HTMLDivElement>(null);
   const [localSorting, setLocalSorting] = useState<SortingState>([]);

@@ -55,6 +55,7 @@ export function SortKeys({ sorts, onSort, group = 'catalog', follow = false, fil
   fields?: ReactNode;
   fieldGroup?: ComponentProps<'span'>;
 }) {
+  'use no memo';
   const store = appSettingsStore();
   useSyncExternalStore(store.subscribe, store.version);
   const preference = normalizeSortControl(group, store.value.sortControls?.[group]);

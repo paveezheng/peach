@@ -6,7 +6,7 @@ import { fmtSize } from '@peach/legacy/core';
 
 import { CardTags, Icon } from '../components/card-meta';
 import { QueueFilterChips, QueueIdentity, QueuePicture, QueueTable } from '../components/queue-table';
-import { ListLibrary } from '../catalog-grid/catalog-list-page';
+import { ListLibrary } from '../catalog-grid/catalog-list-cells';
 import type { useQueueSort } from '../components/queue-sort';
 import { JunkActions, junkContextOperations, junkOpenable, junkPreview, junkReasons, useJunkActions } from './junk-card';
 import { junkKindMeta, type JunkItem, type JunkQueueActions, type JunkView } from './junk-queue';

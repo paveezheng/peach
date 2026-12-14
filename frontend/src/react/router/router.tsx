@@ -20,17 +20,17 @@
  * 一处渲染错误只带走抛错的那一面：每一面各套一层错误边界（`SurfaceBoundary`），根上不套，两组 `<Routes>` 不随
  * 某一面卸掉。错误经根的 `onCaughtError` 交给 `reportError`，每次一条。 */
 import {
-  Component, createContext, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode,
-  type RefObject,
+  Activity, Component, Suspense, ViewTransition, createContext, lazy, memo, useContext, useEffect, useLayoutEffect,
+  useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject,
 } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import type { RootOptions } from 'react-dom/client';
 import { Route, Router, Routes, useLocation, useNavigate, type NavigateFunction } from 'react-router';
 import { esc } from '../../core';
-import { t } from '../../i18n';
+import { ensureNamespaces, t } from '../../i18n';
 
 import {
-  failManagedRoute, listenManagedEntry, managedEntries, navigationBackground, OVERLAY_PATHS, peachHistory,
+  failManagedRoute, listenManagedEntry, managedRenderEntries, navigationBackground, OVERLAY_PATHS, peachHistory,
   PREFERENCE_PATHS, isPreferencePath, settingsBackgroundOf, bootEntry,
   type ManagedEntry, type Navigation,
 } from '@peach/history';
@@ -38,14 +38,16 @@ import {
 import { Providers } from '../providers';
 import { LibraryProcessingDock } from '../library-processing/library-processing-dock';
 import { NetworkBanner } from '../network-banner';
-import { TutorialCenter } from '../onboarding/tutorial-center';
 import { ClientUpdateBanner } from '../client-updates';
 import { ReleaseNotice } from '../release-notice';
 import { useDeferredBootReady } from '../use-deferred-boot';
 import { showToast } from '../toaster';
 import { SettingsMatch } from './pages/settings';
 import { CatalogChrome } from './pages/catalog';
-import { MediaDirectoryBrowser } from '../catalog-folders/media-directory';
+import { directorySnapshot, subscribeDirectory } from '../catalog-folders/media-directory-navigation';
+import { listenGuide, openGuide, type GuideProgress } from '../../onboarding/guide-state';
+import { TUTORIAL_PROGRESS_KEY } from '../../query/bootstrap';
+import { queryClient } from '../query';
 import {
   BROWSE_ROUTES, CATALOG_PATHS, CATALOG_ROUTES, ENTITY_ROUTES, IMMERSE_ROUTES, INDEX_ROUTES, MANAGED_ROUTES, REDIRECT_ROUTES,
   isManagedPath, isRoutedPath, managedPage,
@@ -103,12 +105,58 @@ export function managedGo(path: string, actions: ShellActions, navigate: Navigat
  * （或刚撤掉它），晚一拍画就是一帧空白。每次打开领一个代次，页面按代次重挂，首屏读的是刚取回的缓存。
  * 就地更新（`updateManagedRoute`）只换那一页的 props、代次不变，照常排进下一次渲染：壳的开关可能就是从
  * 页面自己的 effect 里推过来的，那里不能 `flushSync`。 */
+const LazyMediaDirectoryBrowser = lazy(async () => {
+  const { MediaDirectoryBrowser } = await import('../catalog-folders/media-directory');
+  return { default: MediaDirectoryBrowser };
+});
+
+function MediaDirectoryHost() {
+  const snapshot = useSyncExternalStore(subscribeDirectory, directorySnapshot);
+  const [mounted, setMounted] = useState(() => snapshot !== null);
+  if (snapshot !== null && !mounted) setMounted(true);
+  if (!mounted) return null;
+  return <Suspense fallback={null}><LazyMediaDirectoryBrowser /></Suspense>;
+}
+
+const LazyTutorialCenter = lazy(async () => {
+  await ensureNamespaces(['onboarding']);
+  const { TutorialCenter } = await import('../onboarding/tutorial-center');
+  return { default: TutorialCenter };
+});
+
+function TutorialCenterHost({ actions, deferred }: { actions: ShellActions; deferred: boolean }) {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    if (mounted) return;
+    const progress = queryClient.getQueryData<GuideProgress>(TUTORIAL_PROGRESS_KEY);
+    const alreadySettled = Boolean(progress?.completed || progress?.invited);
+    if (deferred && !alreadySettled) {
+      setMounted(true);
+      return;
+    }
+    let unsub: (() => void) | null = null;
+    unsub = listenGuide((request) => {
+      unsub?.();
+      unsub = null;
+      openGuide(request);
+      setMounted(true);
+    });
+    return () => { unsub?.() };
+  }, [deferred, mounted]);
+  if (!mounted) return null;
+  return <Suspense fallback={null}><LazyTutorialCenter actions={actions} /></Suspense>;
+}
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
 function ManagedSurface() {
   const actions = useContext(ShellActionsContext);
-  const [entries, setEntries] = useState<readonly ManagedEntry[]>(managedEntries);
+  const [entries, setEntries] = useState<readonly ManagedEntry[]>(managedRenderEntries);
   const navigate = useRef<NavigateFunction | null>(null);
   useLayoutEffect(() => {
-    setEntries(managedEntries());
+    setEntries(managedRenderEntries());
     return listenManagedEntry((next, sync) => {
       if (sync) flushSync(() => setEntries(next));
       else setEntries(next);
@@ -122,7 +170,9 @@ function ManagedSurface() {
       <NavigateInto target={navigate} />
       {actions ? entries.map((entry) => (
         <SurfaceBoundary key={entry.revision} entry={entry}>
-          <ManagedPortal entry={entry} actions={actions} go={go} />
+          <Activity mode={entry.hidden ? 'hidden' : 'visible'}>
+            <ManagedPortal entry={entry} actions={actions} go={go} />
+          </Activity>
         </SurfaceBoundary>)) : null}
     </>
   );
@@ -155,13 +205,20 @@ const ManagedPortal = memo(function ManagedPortal(
   { entry, actions, go }: { entry: ManagedEntry; actions: ShellActions; go: (path: string) => void },
 ) {
   if (!isRoutedPath(entry.path)) return null;
-  return createPortal(managedPage(entry.path, entry.props, actions, go), entry.host, String(entry.revision));
+  const vtMode = prefersReducedMotion() ? 'none' : 'auto';
+  const page = managedPage(entry.path, entry.props, actions, go);
+  // 路由页用 React 19.3 `<ViewTransition>` 包裹：在 `startTransition` 中启用原生视图过渡，同步 `flushSync` 与减弱动效下零开销直通。
+  const content = entry.path.startsWith('/')
+    ? <ViewTransition default="none" enter={vtMode} exit={vtMode}>{page}</ViewTransition>
+    : page;
+  return createPortal(content, entry.host, String(entry.revision));
 });
 
 /* 页面组的 `location` 一直给（没有背景就给当前地址）：给与不给之间 `<Routes>` 会多包一层 `LocationContext`，
  * 来回切换就会把页面元素拆掉重挂。背景读的是当前条目（`navigationBackground`），启动那一条当作没有。
  * 两组按页面分段，段与段之间隔开几行。 */
 function RouteGroups({ children }: { children?: ReactNode }) {
+  'use no memo';
   const location = useLocation();
   // 同一条目重放时地址不变、`useLocation` 不触发重渲染，代次照样变：启动那一条重放之后要开始读背景。
   useOpenEpoch();
@@ -241,12 +298,12 @@ export function RouterRoot({ children, actions = null, background, processing = 
         <PeachRouter>
           <ManagedSurface />
           <CatalogChrome />
-          <MediaDirectoryBrowser />
+          <MediaDirectoryHost />
           <QueueRequests />
           {deferredResidents && actions ? <LibraryProcessingDock toast={actions.toast} /> : null}
           {deferredResidents && actions ? <NetworkBanner /> : null}
           {deferredResidents && actions ? <ClientUpdateBanner navigate={actions.navigate} /> : null}
-          {processing && actions ? <TutorialCenter actions={actions} /> : null}
+          {processing && actions ? <TutorialCenterHost actions={actions} deferred={deferredResidents} /> : null}
           {deferredResidents && actions ? <ReleaseNotice navigate={actions.navigate} /> : null}
           <RouteGroups>{children}</RouteGroups>
         </PeachRouter>

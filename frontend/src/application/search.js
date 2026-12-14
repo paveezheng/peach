@@ -22,7 +22,8 @@ import { searchMorphFrames } from './search-morph.js';
 import { immerseApi, settingsPanelApi, stageApi } from '../react/application-residents';
 import { openDrawer } from './layout.js';
 import { setSelectMode } from './selection.js';
-import { clickPlayerControl, seekVideoBy, toggleVideoPlayback } from './../player/index';
+import { clickPlayerControl } from '../player/controls';
+import { seekVideoBy, toggleVideoPlayback } from '../player/playback';
 import { t } from '../i18n';
 export const searchState = { searchControl: undefined, searchActions: undefined, searchHelpers: undefined, searchMorph: undefined, searchMorphViewport: undefined };
 

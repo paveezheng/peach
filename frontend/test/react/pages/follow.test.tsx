@@ -16,7 +16,13 @@ const REACT_IMPORT_TIMEOUT_MS = 30_000;
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-beforeAll(async () => { await import('../../../src/react/router/router') }, REACT_IMPORT_TIMEOUT_MS);
+beforeAll(async () => {
+  await Promise.all([
+    import('../../../src/react/router/router'),
+    import('../../../src/react/follow-feed/follow-feed-page'),
+    import('../../../src/react/playlists/playlists-page'),
+  ]);
+}, REACT_IMPORT_TIMEOUT_MS);
 
 async function load(path = '/') {
   vi.resetModules();

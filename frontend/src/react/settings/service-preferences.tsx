@@ -99,6 +99,7 @@ export function VideoThumbnailControls({ epoch = 0, disabled = false }: { epoch?
 }
 
 export function FollowPreferenceRows({ receipt }: { receipt(message: string): void }) {
+  'use no memo';
   const store = appSettingsStore();
   useSyncExternalStore(store.subscribe, store.version);
   const settings = useQuery({ queryKey: SETTINGS_KEY, queryFn: ({ signal }) => fetchSettings(signal), refetchOnMount: 'always' });

@@ -30,6 +30,7 @@ export function FolderBrowseToggle() {
 }
 
 function FolderBrowseControl() {
+  'use no memo';
   const address = useLocation();
   const actions = useContext(ShellActionsContext);
   const store = appSettingsStore();
@@ -61,6 +62,7 @@ function RoutedFolderWorkspace({ children, enabled }: { children: ReactNode; ena
 export function CatalogFolders({ treeTarget, headerTarget, enabled = true }: {
   treeTarget?: HTMLElement; headerTarget?: HTMLElement; enabled?: boolean;
 } = {}) {
+  'use no memo';
   const address = useLocation();
   const actions = useContext(ShellActionsContext);
   const store = appSettingsStore();

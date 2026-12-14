@@ -71,6 +71,7 @@ function ManageHeader({ host: at, props: current }: { host: ManageHeaderHost; pr
 
 /** 管理导航使用中性填充选中态；切换后把当前项滚入可见区域。 */
 function ManageBar({ host: at, pressed: key, menu }: Pick<ManageHeaderProps, 'menu'> & { host: ManageHeaderHost; pressed: string }) {
+  'use no memo';
   const row = useRef<HTMLDivElement>(null);
   useSyncExternalStore(at.store.subscribe, at.store.version);
   const order = normalizeManageOrder(at.store.value.manageOrder);

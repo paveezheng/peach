@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { MotionConfig } from 'motion/react';
 import { EvilBarChart } from '@/registry/charts/recharts-bar-chart';
 import { Select, SelectItem } from '@/components/base/select/select';
 import { apiGet } from '../../api';
@@ -118,6 +119,7 @@ export function AIUsageDashboard({ active, available, accessRestricted, provider
           <Help>{usage.start} – {usage.end}</Help>
         </div>
         <div className="relative min-w-0 rounded-xl bg-background-primary-default px-2 pt-2 sm:px-3" data-ai-usage-history="">
+          <MotionConfig reducedMotion="user">
           <EvilBarChart data={history} config={config} stackType="stacked" barRadius={3}
             className="aspect-auto h-48 min-w-0 flex-none text-text-secondary">
             <EvilBarChart.Grid />
@@ -129,6 +131,7 @@ export function AIUsageDashboard({ active, available, accessRestricted, provider
             <EvilBarChart.Legend />
             {total.requests && (metric === 'requests' || total.measured) ? <ChartTip format={number.format} /> : null}
           </EvilBarChart>
+          </MotionConfig>
           {!total.requests || (metric === 'tokens' && !total.measured) ? <p
             className="pointer-events-none absolute inset-x-2 top-1/3 text-center text-body-2-regular text-text-secondary"
             data-copy-key={'settings.aiLibrary.usage.' + (total.requests ? 'unreported' : 'empty')}>

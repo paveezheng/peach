@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useDatalistSuggest } from '../search/datalist-suggest';
 import { librarySuggest } from '../search/library-suggest';
 import { useQuery } from '@tanstack/react-query';
-import { AnimatePresence, motion, useIsPresent, useReducedMotion } from 'motion/react';
+import { AnimatePresence, MotionConfig, motion, useIsPresent, useReducedMotion } from 'motion/react';
 import { FocusScope } from 'react-aria/FocusScope';
 import { cardArtwork, entityAvatar } from '@peach/card-art';
 import { entityPath, fmtDur, requestErrorMessage } from '@peach/legacy/core';
@@ -686,5 +686,5 @@ export function VideoWall({ items, finite, hasMore, busy, loading = false, error
       </Note>
     </div> : null}
   </div>;
-  return createPortal(wall, portal);
+  return createPortal(<MotionConfig reducedMotion="user">{wall}</MotionConfig>, portal);
 }

@@ -1,0 +1,18 @@
+/* 英文界面首屏核心命名空间（随当前界面语言单包按需加载，不与中文包同打进主入口）。 */
+import catalog from '../../../resources/locales/en/catalog.json' with { type: 'json' };
+import cleanup from '../../../resources/locales/en/cleanup.json' with { type: 'json' };
+import follow from '../../../resources/locales/en/follow.json' with { type: 'json' };
+import manage from '../../../resources/locales/en/manage.json' with { type: 'json' };
+import navigation from '../../../resources/locales/en/navigation.json' with { type: 'json' };
+import settings from '../../../resources/locales/en/settings.json' with { type: 'json' };
+import shell from '../../../resources/locales/en/shell.json' with { type: 'json' };
+
+export const coreBundles = {
+  navigation,
+  shell,
+  catalog,
+  settings,
+  manage,
+  follow,
+  cleanup,
+} as const;

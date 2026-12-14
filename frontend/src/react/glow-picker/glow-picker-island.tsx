@@ -33,6 +33,7 @@ export function GlowPickerSurface() {
 }
 
 function GlowPicker({ host: at }: { host: GlowPickerHost }) {
+  'use no memo';
   const { store } = at;
   useSyncExternalStore(store.subscribe, store.version);
   const { homeGlow: glow, accent } = store.value;
