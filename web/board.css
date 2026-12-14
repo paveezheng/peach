@@ -1,4 +1,4 @@
-@import url('/vendor/inter/5.3.0/index.css');
+/* Inter 字体声明已提前到 `web/index.html` 并行预加载，避免 `@import` 瀑布阻塞首帧。 */
 /* Translucent navigation experiment, using browser-native backdrop compositing. */
 /* 底色薄到能看见身后的东西在动，可读性交给 `--glass-lume`：Apple 的 regular 变体
    「blurs and adjusts the luminosity of background content」，压暗（暗色）或提亮（浅色）
@@ -365,13 +365,10 @@ body #stats [data-section-items]>[aria-selected]:focus-visible{outline:2px solid
 .iconswitch[data-board-segments]{position:relative;display:inline-flex;align-items:center;gap:2px;padding:4px;border:0;border-radius:10px;background:var(--color-background-tertiary-default)}
 .iconswitch[data-board-segments]>label{position:relative;z-index:1;border:0;border-radius:6px}
 .iconswitch[data-board-segments]>label:has(input:checked){background:transparent;box-shadow:none}
-/* 换位走 `translate`，由 `moveGlidePane` 给同一段弹簧动作——这块底板和筛选条上那块
-   玻璃说的是同一件事，动法也只有一种。留给这里的只有尺寸：那是布局属性，交给过渡
-   平滑就够，跟着位移一起过冲会让它在停下之前先胖出去一圈。 */
+/* 换位与弹性拉伸全部交由 `moveGlidePane` 的合成线程 `translate` + `scale` 完成，避免逐帧 `width`/`height` 布局回流。 */
 .board-segment-thumb{position:absolute;left:0;top:0;pointer-events:none;border-radius:6px;
   will-change:translate,scale;background:var(--color-background-primary-default);box-shadow:var(--elevation-xs)}
-.board-segments-ready>.board-segment-thumb{
-  transition:width calc(var(--spring-pane-ms,200) * 1ms) ease,height calc(var(--spring-pane-ms,200) * 1ms) ease}
+.board-segments-ready>.board-segment-thumb{transition:none}
 @media(prefers-reduced-motion:reduce){.board-segments-ready>.board-segment-thumb{transition:none}}
 :root[data-theme="dark"]{--page:#111;--ground:#1c1c1c;--surface:#232323;--sunk:#171717;--ink:#fafafa;--ink-2:#d4d4d4;--muted:#a3a3a3;--line:#383838;--line-soft:#303030;--inset:#303030;--picked:#303030;--hover:rgba(255,255,255,.07);--tungsten:#60a5fa}
 /* 侧栏光晕由设置里的「侧栏光晕」一项决定开关：关掉时 --glow-strength 是 0，

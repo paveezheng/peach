@@ -250,7 +250,7 @@ body[data-ai-agent-settings-open] [data-feedback-launcher] { visibility: hidden;
 }
 
 [data-ai-search-composer-motion] button:is([data-ai-composer-trigger], [data-ai-composer-send]) {
-  transition: background-color 220ms ease, border-radius 220ms ease, box-shadow 220ms ease, backdrop-filter 220ms ease;
+  transition: background-color 220ms ease, border-radius 220ms ease, box-shadow 220ms ease;
 }
 
 [data-ai-search-composer-motion="active"] [data-ai-search-composer] button:is([data-ai-composer-trigger], [data-ai-composer-stop]) {
