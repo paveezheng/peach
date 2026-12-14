@@ -225,6 +225,18 @@ const schedule=(element:Element)=>{
   if(!frame)frame=requestAnimationFrame(paint);
 };
 
+let textObserver:MutationObserver|null=null;
+const SKIP_TRUNCATE_SUBTREE='[data-media-card]:not([data-variant="resource"]),[data-follow-item],[data-photo-cell],[data-index-cell],.ovtrack,.ui-ov-edges,[data-glass-backdrop],[data-glass-refract],[data-glass-drift]';
+
+const syncElementText=(target:HTMLElement)=>{
+  const state=states.get(target);
+  if(state&&target.textContent!==state.rendered){
+    state.full=target.textContent||'';
+    if(target.dataset.middleTitle==='true')target.removeAttribute('title');
+    schedule(target);
+  }
+};
+
 const bind=(element:Element)=>{
   if(!(element instanceof HTMLElement))return;
   if(!states.has(element))states.set(element,{full:element.textContent||'',rendered:element.textContent||''});
@@ -233,6 +245,8 @@ const bind=(element:Element)=>{
     /* 按父级量的元素跟着父级的尺寸重算：它自己的盒子只会随文字变，不会随窗口变。 */
     if(element.dataset.middleTruncateWithin!==undefined&&element.parentElement)resizeObserver?.observe(element.parentElement);
     else resizeObserver?.observe(element);
+    /* 文本变动仅观察已绑定的截断节点自身，避免整份 document.body 的 characterData 回调风暴。 */
+    textObserver?.observe(element,{characterData:true,childList:true,subtree:true});
   }
   schedule(element);
 };
@@ -240,9 +254,15 @@ const bind=(element:Element)=>{
 const scan=(node:Node)=>{
   if(node.nodeType!==Node.ELEMENT_NODE)return;
   const element=node as Element;
+  if(element.matches(SKIP_TRUNCATE_SUBTREE))return;
   if(element.matches('[data-middle-truncate]'))bind(element);
-  element.querySelectorAll('[data-middle-truncate]').forEach(bind);
+  if(element.childElementCount)element.querySelectorAll('[data-middle-truncate]').forEach(bind);
 };
+
+/** 显式绑定单个截断节点或子树，供 React ref/局部刷新直接调用。 */
+function bindMiddleTruncate(node:Element|null):void{
+  if(node)scan(node);
+}
 
 function initMiddleTruncate(root:Document|Element=document):()=>void{
   disposeTruncation?.();
@@ -254,21 +274,23 @@ function initMiddleTruncate(root:Document|Element=document):()=>void{
     entry.target.querySelectorAll?.(':scope>[data-middle-truncate-within]').forEach(schedule);
   }));
   const resize=resizeObserver;
-  scan((root as Document).documentElement||root);
-  const mutations=new MutationObserver(records=>records.forEach(record=>{
+  textObserver=new MutationObserver(records=>{
     if(!live)return;
-    record.addedNodes.forEach(scan);
-    const element=record.target.nodeType===Node.TEXT_NODE?record.target.parentElement:record.target as Element;
-    const target=element?.closest?.('[data-middle-truncate]') as HTMLElement|null|undefined;
-    if(!target)return;
-    const state=states.get(target);
-    if(state&&target.textContent!==state.rendered){
-      state.full=target.textContent||'';
-      if(target.dataset.middleTitle==='true')target.removeAttribute('title');
-      schedule(target);
+    for(const record of records){
+      const element=record.target.nodeType===Node.TEXT_NODE?record.target.parentElement:record.target as Element;
+      const target=element?.closest?.('[data-middle-truncate]') as HTMLElement|null|undefined;
+      if(target)syncElementText(target);
     }
-  }));
-  mutations.observe((root as Document).body||root,{childList:true,characterData:true,subtree:true});
+  });
+  const text=textObserver;
+  scan((root as Document).documentElement||root);
+  const mutations=new MutationObserver(records=>{
+    if(!live)return;
+    for(const record of records){
+      if(record.addedNodes.length)record.addedNodes.forEach(scan);
+    }
+  });
+  mutations.observe((root as Document).body||root,{childList:true,subtree:true});
   document.fonts?.ready?.then(()=>{if(live)root.querySelectorAll('[data-middle-truncate]').forEach(schedule)});
   const copy:EventListener=event=>{
     const selection=document.getSelection();
@@ -282,13 +304,13 @@ function initMiddleTruncate(root:Document|Element=document):()=>void{
   root.addEventListener('copy',copy);
   const dispose=()=>{
     if(!live)return;live=false;
-    resize.disconnect();mutations.disconnect();root.removeEventListener('copy',copy);probe?.box.remove();
+    resize.disconnect();text.disconnect();mutations.disconnect();root.removeEventListener('copy',copy);probe?.box.remove();
     if(frame)cancelAnimationFrame(frame);
     frame=0;scheduled.clear();
-    if(disposeTruncation===dispose){disposeTruncation=null;resizeObserver=null}
+    if(disposeTruncation===dispose){disposeTruncation=null;resizeObserver=null;textObserver=null}
   };
   disposeTruncation=dispose;
   return dispose;
 }
 
-export { initMiddleTruncate, middleTruncateText };
+export { bindMiddleTruncate, initMiddleTruncate, middleTruncateText };

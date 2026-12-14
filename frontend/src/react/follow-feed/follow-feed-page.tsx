@@ -576,22 +576,33 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
   const rectangle = useRectangleSelection(facets.visible.length && actions.selectRectangle
     ? (keys, add) => actions.selectRectangle?.(keys.map(Number), add) : undefined, { selecting: props.selectMode });
   const write = useFollowWrite(props);
+  const masonry = images && props.photoLayout === 'masonry';
   const wall = images ? { 'data-size': props.photoSize, 'data-layout': props.photoLayout, 'data-images-only': String(props.imagesOnly) } : {};
-  const wallRef = useMasonryGrid(images && props.photoLayout === 'masonry',
-    `${props.photoSize}:${facets.visible.map((group) => group.primary.id).join(',')}`);
+  const { ref: wallRef, columns: masonryColumns, gap: masonryGap } = useMasonryGrid(masonry);
+  const renderCard = (group: FollowGroup) => {
+    const source = facets.byId.get(group.primary?.source_id as number);
+    const siblings = (source?.author_key && facets.authorSources.get(source.author_key)) || [];
+    const id = group.primary.id;
+    return (
+      <FollowCard key={`${id}:${view.media}`} group={group} authorSources={siblings} media={view.media} retryKey={retryKey}
+        context={context} selected={props.selected.has(cardId(group, view))} selectMode={props.selectMode}
+        busy={write.busy.get(cardId(group, view)) || ''} failure={write.failures.get(cardId(group, view)) || ''}
+        actions={actions} onStatus={write.status} onSave={write.save} />
+    );
+  };
   let body: ReactNode;
   if (facets.visible.length) {
-    body = facets.visible.map((group) => {
-      const source = facets.byId.get(group.primary?.source_id as number);
-      const siblings = (source?.author_key && facets.authorSources.get(source.author_key)) || [];
-      const id = group.primary.id;
-      return (
-        <FollowCard key={`${id}:${view.media}`} group={group} authorSources={siblings} media={view.media} retryKey={retryKey}
-          context={context} selected={props.selected.has(cardId(group, view))} selectMode={props.selectMode}
-          busy={write.busy.get(cardId(group, view)) || ''} failure={write.failures.get(cardId(group, view)) || ''}
-          actions={actions} onStatus={write.status} onSave={write.save} />
-      );
-    });
+    if (masonry && masonryColumns > 1) {
+      const buckets: FollowGroup[][] = Array.from({ length: masonryColumns }, () => []);
+      facets.visible.forEach((group, index) => buckets[index % masonryColumns]!.push(group));
+      body = buckets.map((bucket, col) => (
+        <div key={col} data-masonry-col="" style={{ display: 'flex', flexDirection: 'column', gap: masonryGap, minWidth: 0 }}>
+          {bucket.map(renderCard)}
+        </div>
+      ));
+    } else {
+      body = facets.visible.map(renderCard);
+    }
   } else {
     body = <Empty data={data} filtered={!!(view.status || facets.author || facets.provider || view.work || view.tags.length || view.durMin || view.durMax || view.q)}
       checkAction={checkAction} clear={() => actions.route({ ...view, status: '', author: '', provider: '', work: '', tags: [], durMin: 0, durMax: 0, q: '',
