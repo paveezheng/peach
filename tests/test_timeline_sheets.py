@@ -272,5 +272,111 @@ class GenerateLibraryTests(unittest.TestCase):
         self.assertEqual(state["stopped"], timeline_sheets.STOPPED_BY_USER)
 
 
+class PyAvTimelineAndHoverPreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="timeline-pyav-"))
+        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+        self.video = self.root / "sample.mp4"
+        self._make_mp4(self.video, seconds=18)
+
+    @staticmethod
+    def _make_mp4(target: Path, seconds: int = 18) -> None:
+        import av
+        import numpy as np
+
+        with av.open(str(target), mode="w") as container:
+            stream = container.add_stream("libx264", rate=2)
+            stream.codec_context.width = 640
+            stream.codec_context.height = 360
+            stream.codec_context.pix_fmt = "yuv420p"
+            stream.codec_context.options = {"g": "2", "preset": "ultrafast"}
+            for idx in range(seconds * 2):
+                arr = np.zeros((360, 640, 3), dtype=np.uint8)
+                arr[:, :, 0] = (idx * 7) % 255
+                arr[:, :, 1] = 120
+                arr[:, :, 2] = 200
+                frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+
+    def test_pyav_builds_webp_sheet_with_zero_ffmpeg_spawns_and_striped_locks(self):
+        from PIL import Image
+        from peach import frame_capture
+
+        sheets_root = self.root / "sheets"
+        with patch.object(frame_capture, "run_task_process", side_effect=AssertionError("PyAV 快路径不应启动 ffmpeg")):
+            meta = timeline_sheets.build("ffmpeg", str(self.video), 18.0, sheets_root, 42, 3)
+        self.assertEqual(meta["frames"], 6)
+        self.assertEqual(meta["sheets"], 1)
+        webp = timeline_sheets.sheet_webp_path(sheets_root, 42, 0)
+        self.assertTrue(webp.is_file())
+        self.assertEqual(timeline_sheets.existing_sheet_path(sheets_root, 42, 0), webp)
+        self.assertTrue(timeline_sheets.is_current(sheets_root, 42, 3))
+        with Image.open(webp) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertEqual(img.width, 320 * timeline_sheets.COLUMNS)
+        # 不同资产应映射不同条带锁，不再全局串行阻塞。
+        self.assertIsNot(timeline_sheets._asset_lock(1), timeline_sheets._asset_lock(2))
+
+    def test_build_hover_preview_produces_480px_muted_mp4(self):
+        import av
+        from peach import frame_capture
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg unavailable in PATH")
+        dest = self.root / "hover" / "42.mp4"
+        ok = frame_capture.build_hover_preview(ffmpeg, str(self.video), 18.0, dest)
+        self.assertTrue(ok)
+        self.assertTrue(dest.is_file())
+        with av.open(str(dest)) as container:
+            self.assertEqual(len(container.streams.video), 1)
+            self.assertEqual(len(container.streams.audio), 0)
+            self.assertLessEqual(container.streams.video[0].codec_context.width, frame_capture.HOVER_PREVIEW_WIDTH)
+
+    def test_hover_preview_route_returns_202_nonblocking_then_200_and_304(self):
+        from peach.api import create_app
+        from peach.config import PeachSettings
+        from support.web import route_client
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg unavailable in PATH")
+        db = fresh_ledger(self.root)
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO asset(id,location,path,name,medium,duration,first_seen,last_seen) "
+            "VALUES(1,'local',?,'sample.mp4','video',18.0,'2026-09-01','2026-09-01')",
+            (str(self.video),),
+        )
+        conn.commit()
+        conn.close()
+        app = create_app(PeachSettings(
+            db_path=db, configured=True, token="",
+            allowed_media_roots=(self.root,),
+            candidate_root=self.root / "generated",
+        ))
+        with route_client(app) as client:
+            first = client.get("/hover-preview?id=1")
+            self.assertEqual(first.status_code, 202)
+            self.assertEqual(first.headers.get("x-peach-hover-preview"), "building")
+            # 等待后台 CPU 池完成 480px 静音片段生成。
+            deadline = time.monotonic() + 15.0
+            ready = None
+            while time.monotonic() < deadline:
+                resp = client.get("/hover-preview?id=1")
+                if resp.status_code == 200:
+                    ready = resp
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(ready, "后台悬停预览未在超时内就绪")
+            self.assertEqual(ready.headers["content-type"], "video/mp4")
+            self.assertGreater(len(ready.content), 1024)
+            not_mod = client.get("/hover-preview?id=1", headers={"If-None-Match": ready.headers["etag"]})
+            self.assertEqual(not_mod.status_code, 304)
+
+
 if __name__ == "__main__":
     unittest.main()

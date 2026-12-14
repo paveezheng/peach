@@ -747,3 +747,71 @@ class UnavailableReasonTests(unittest.TestCase):
 
     def test_a_reason_raised_elsewhere_has_no_protocol_value(self):
         self.assertEqual(PreviewUnavailable("errors.libraryProcessing.ffmpegMissing").reason, "")
+
+
+class MediaPipelinePreviewOptimizationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+
+    def test_pyvips_thumbnail_matches_bounds_and_skips_svg(self):
+        source = self.root / "wide.jpg"
+        Image.new("RGB", (2400, 1600), (140, 110, 90)).save(source, "JPEG", quality=92)
+        service = previews.DerivedImageService(
+            self.root / "cover-thumbs",
+            edge=previews.COVER_SMALL_THUMB_EDGE,
+            quality=previews.COVER_SMALL_THUMB_QUALITY,
+        )
+        derived = service.thumbnail("ABC-001", source)
+        self.assertIsNotNone(derived)
+        with Image.open(derived) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertEqual(img.size, (800, 533))
+        # 验证快速缓存路径跳过 `.rule` 重复读取，并在原件替换后立即失效。
+        with mock.patch.object(artifact_rules, "current", side_effect=AssertionError("命中 fast_cached 不应再读 .rule")):
+            hit = service.fast_cached("ABC-001", source)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], derived)
+
+        replacement = self.root / "wide-new.jpg"
+        Image.new("RGB", (1800, 1200), (40, 160, 210)).save(replacement, "JPEG", quality=92)
+        replacement.replace(source)
+        self.assertIsNone(service.fast_cached("ABC-001", source))
+
+        svg = self.root / "vector.img"
+        svg.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'/>")
+        self.assertIsNone(service.thumbnail("svg-key", svg))
+
+    def test_photo_thumbnail_webp_mode_and_cover_prewarm_and_hot_cache(self):
+        from peach.media_executors import HOT_MEDIA_CACHE
+
+        photo = self.root / "photo.jpg"
+        Image.new("RGB", (2000, 1500), (80, 140, 200)).save(photo, "JPEG", quality=90)
+        photos = previews.PhotoThumbnailService(self.root / "photos")
+        webp_thumb = photos.thumbnail(7, photo, webp=True)
+        self.assertEqual(webp_thumb.suffix, ".webp")
+        self.assertEqual(photos.cached(7, webp=True), webp_thumb)
+        with Image.open(webp_thumb) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertLessEqual(img.width, photos.width)
+
+        cover_root = self.root / "covers"
+        cover_root.mkdir()
+        cover = cover_root / "SSIS-001.jpg"
+        Image.new("RGB", (2400, 1600), (200, 90, 60)).save(cover, "JPEG", quality=92)
+        previews.prewarm_cover_thumb(cover_root, "SSIS-001", cover)
+        expected = previews.DerivedImageService(
+            previews.cover_thumb_root(cover_root),
+            edge=previews.COVER_SMALL_THUMB_EDGE,
+            quality=previews.COVER_SMALL_THUMB_QUALITY,
+        ).path_for("SSIS-001")
+        self.assertTrue(expected.is_file())
+
+        st = expected.stat()
+        first = HOT_MEDIA_CACHE.get_or_load(expected, st, "image/webp")
+        self.assertIsNotNone(first)
+        second = HOT_MEDIA_CACHE.get_or_load(expected, st, "image/webp")
+        self.assertIs(first, second)
+        HOT_MEDIA_CACHE.invalidate_path(expected)
+        self.assertIsNone(HOT_MEDIA_CACHE.get(expected, st))

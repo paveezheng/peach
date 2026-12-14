@@ -499,6 +499,29 @@ class SubtitleApiTests(unittest.TestCase):
         with self._client() as client:
             self.assertEqual(client.get("/api/assets/1/subtitles/1").status_code, 404)
 
+    def test_subtitle_lru_cache_avoids_second_read_and_returns_304(self):
+        from peach import web_subtitle_tracks
+
+        web_subtitle_tracks.clear_subtitle_cache()
+        target = (self.media / "ABP-758.chs.srt").resolve()
+        reads = []
+        orig_read_bytes = Path.read_bytes
+
+        def counted_read_bytes(path_obj):
+            if path_obj.resolve() == target:
+                reads.append(path_obj)
+            return orig_read_bytes(path_obj)
+
+        with self._client() as client, mock.patch.object(Path, "read_bytes", counted_read_bytes):
+            listing = client.get("/api/assets/1/subtitles")
+            self.assertEqual(listing.status_code, 200)
+            first = client.get("/api/assets/1/subtitles/0")
+            self.assertEqual(first.status_code, 200)
+            self.assertIn("etag", first.headers)
+            second = client.get("/api/assets/1/subtitles/0", headers={"If-None-Match": first.headers["etag"]})
+            self.assertEqual(second.status_code, 304)
+        self.assertEqual(len(reads), 1)
+
     def test_an_unreadable_encoding_answers_415(self):
         with self._client() as client:
             response = client.get("/api/assets/1/subtitles/2")

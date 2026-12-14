@@ -954,5 +954,82 @@ class SystemMetadataTests(_ScanCase):
         self.assertTrue(all((self.media / name).is_file() for name in names))
 
 
+class ScanBatchingAndIdentityIndexTests(_ScanCase):
+    def test_single_movie_folders_batch_commit_and_use_sqlite_identity_index(self):
+        from peach import file_identity
+
+        # 清理 _ScanCase 默认放的 3 个样例文件，构造纯 60 个单影片目录。
+        for existing in list(self.media.rglob("*")):
+            if existing.is_file():
+                existing.unlink()
+        for existing in sorted(self.media.rglob("*"), reverse=True):
+            if existing.is_dir():
+                existing.rmdir()
+        for i in range(60):
+            folder = self.media / f"MV-{i:03d}"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"MV-{i:03d}.mp4").write_bytes(b"0" * 16)
+        real_upsert = scan._upsert_records
+        upsert_calls = []
+
+        def counted_upsert(connection, records, *args, **kwargs):
+            upsert_calls.append(len(records))
+            return real_upsert(connection, records, *args, **kwargs)
+
+        options = dict(declared_roots={"local": (r"R:\media",)}, mounts={"local": (self.media,)}, windows=False)
+        with patch.object(scan, "_upsert_records", counted_upsert):
+            result, _ = self._scan(r"R:\media", **options)
+        self.assertEqual(result.files, 60)
+        # 60 个单影片目录应在一次批量提交内落库，而非 60 次逐目录提交。
+        self.assertEqual(len(upsert_calls), 1)
+        self.assertEqual(upsert_calls[0], 60)
+        paths = self._paths()
+        self.assertTrue(all("\\" in p and not p.startswith("/") for p in paths))
+
+        index = file_identity.FileIdentityIndex(self.db)
+        self.assertTrue(index.db_path.is_file())
+        self.assertFalse(index.path.exists())
+        self.assertEqual(len(index.rows), 60)
+
+        # 提供 registered/asset_id 时 relocate/observe 跳过逐文件 SELECT。
+        class NoSelectConn:
+            def execute(self, sql, *args, **kwargs):
+                raise AssertionError(f"不应执行 SQL: {sql}")
+
+        sample_file = self.media / "MV-000" / "MV-000.mp4"
+        st = sample_file.stat()
+        registered = {p.casefold() for p in paths}
+        self.assertFalse(
+            index.relocate(NoSelectConn(), "local", r"R:\media\MV-000\MV-000.mp4", sample_file, st, registered=registered)
+        )
+        index.observe(NoSelectConn(), "local", r"R:\media\MV-000\MV-000.mp4", sample_file, st, asset_id=9999)
+        self.assertIn("9999", index.dirty)
+        index.save()
+        self.assertEqual(index.dirty, {})
+        reloaded = file_identity.FileIdentityIndex(self.db)
+        self.assertIn("9999", reloaded.rows)
+
+    def test_legacy_json_identity_index_is_migrated_on_open(self):
+        import json
+        from peach import file_identity
+
+        index_init = file_identity.FileIdentityIndex(self.db)
+        index_init.path.parent.mkdir(parents=True, exist_ok=True)
+        index_init.path.write_text(
+            json.dumps({
+                "7": {
+                    "id": 7,
+                    "location": "local",
+                    "path": r"R:\media\OLD.mp4",
+                    "native": str(self.media / "OLD.mp4"),
+                    "identity": [1, 2, 3, 4, 5],
+                }
+            }),
+            encoding="utf-8",
+        )
+        loaded = file_identity.FileIdentityIndex(self.db)
+        self.assertEqual(loaded.rows["7"]["path"], r"R:\media\OLD.mp4")
+
+
 if __name__ == "__main__":
     unittest.main()
