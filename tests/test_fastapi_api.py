@@ -2260,7 +2260,13 @@ class FastApiContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["total"], 1)
         self.assertTrue(data["items"][0]["has_thumb"])
         self.assertNotIn("path", data["items"][0])
-        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.headers["cache-control"], "private, no-cache")
+        self.assertIn("etag", response.headers)
+        revalidated = await self.client.get(
+            "/api/items?t=secret&loc=local&limit=10",
+            headers={"If-None-Match": response.headers["etag"]},
+        )
+        self.assertEqual(revalidated.status_code, 304)
 
         scoped = await self.client.get("/api/facets?t=secret&id=1")
         self.assertEqual(scoped.status_code, 200)
