@@ -40,6 +40,9 @@ def _cached_movie(code, contract, *, remember=True):
     return _cached_movie_and_fields(code, contract, discovery_metadata(contract), remember=remember)[0]
 
 
+_DEFAULT_CACHED_MOVIE = _cached_movie
+
+
 def _external(connection, contract, *, new_releases=False):
     listed = web_feeds.register_listed(contract, connection, filter_tags=new_releases)
     rows = [dict(row) for row in connection.execute(
@@ -51,8 +54,13 @@ def _external(connection, contract, *, new_releases=False):
     decisions = load_genre_decisions(connection)
     original_tags = read_settings(connection).get("sourceTagsOriginal") is True
     metadata = discovery_metadata(contract)
+    use_fast_movie = _cached_movie is _DEFAULT_CACHED_MOVIE
     for row in rows:
-        detail, metadata_fields = _cached_movie_and_fields(row["code"], contract, metadata)
+        if use_fast_movie:
+            detail, metadata_fields = _cached_movie_and_fields(row["code"], contract, metadata)
+        else:
+            detail = _cached_movie(row["code"], contract)
+            _, metadata_fields = metadata.peek(row["code"])
         row['cover_url'] = discovery_cover_url(row, detail)
         projection = _source_fields(detail, decisions)
         tags = [tag["name"] for tag in projection["tag_refs"]]

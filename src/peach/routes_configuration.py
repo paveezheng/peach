@@ -278,10 +278,8 @@ async def client_error(request: Request):
 
 def configurable(request: Request) -> bool:
     """配置只向已配置的托盘服务的本机调用方开放；调试 serve 免掉托管那两条。"""
-    if dev_environment():
-        return local_client(request)
-    return (managed_configuration() and bool(request.app.state.settings.configured)
-            and local_client(request))
+    from . import web_entry
+    return web_entry.configurable(request, managed=managed_configuration, local=local_client)
 
 
 def _read_section(result: dict, key: str, reader) -> None:

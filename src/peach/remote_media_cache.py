@@ -246,6 +246,23 @@ class RemoteMediaCache:
                     yield chunk
         return StreamingResponse(body(), status_code=206, headers=response_headers)
 
+    def _serve_captured_thumb(self, key: str, request, slot, upstream, forwarded, *,
+                              headers, version, thumb: int, content_range, complete_range,
+                              on_complete, close):
+        """将完整原图原子落盘后再返回派生 WebP 缩略图，避免向卡片网格直发数 MB 原图。"""
+        try:
+            for _chunk in self._capture_response(
+                slot, upstream, forwarded, accepted=True,
+                content_range=content_range, complete_range=complete_range, on_complete=on_complete,
+            ):
+                pass
+        finally:
+            close()
+        hit = self.response(key, request, headers=headers, version=version, thumb=thumb)
+        if hit is not None:
+            return hit
+        return Response(status_code=404, headers={"cache-control": "no-store"})
+
     def stream(self, key: str, request, fetch, *, headers=None, on_complete=None,
                version: str | None = None, thumb: int = 0):
         """流式写入不等待整片下载；中断、长度不符与错误页不成为缓存命中。"""
@@ -309,19 +326,12 @@ class RemoteMediaCache:
             mime = forwarded.get("content-type", "").split(";", 1)[0].strip().lower()
             if (thumb in (1, 2) and accepted and upstream.status_code == 200
                     and mime.startswith("image/") and mime != "image/gif"):
-                # 请求明确要缩略图档：先原子落盘原件再派生 WebP 返回，避免向卡片网格直发数 MB 原图。
-                try:
-                    for _chunk in self._capture_response(
-                        slot, upstream, forwarded, accepted=True,
-                        content_range=content_range, complete_range=complete_range, on_complete=on_complete,
-                    ):
-                        pass
-                finally:
-                    close()
-                hit = self.response(key, request, headers=headers, version=version, thumb=thumb)
-                if hit is not None:
-                    return hit
-                return Response(status_code=404, headers={"cache-control": "no-store"})
+                return self._serve_captured_thumb(
+                    key, request, slot, upstream, forwarded,
+                    headers=headers, version=version, thumb=thumb,
+                    content_range=content_range, complete_range=complete_range,
+                    on_complete=on_complete, close=close,
+                )
             def body():
                 try:
                     yield from self._capture_response(slot, upstream, forwarded, accepted=accepted,

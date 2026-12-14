@@ -126,7 +126,10 @@ class ImageReader:
         return texts
 
     def _windows(self, paths):
-        executable = shutil.which('powershell.exe')
+        try:
+            executable = shutil.which('powershell.exe')
+        except AttributeError:
+            executable = None
         if executable is None:
             raise OcrUnavailable('Windows PowerShell unavailable', engine=True)
         helper = PROJECT_ROOT / 'resources/ocr/windows.ps1'

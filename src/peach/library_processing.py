@@ -3447,10 +3447,50 @@ def _capture_preview_cell(capture, timestamp, duration, *, deadline, progress):
     return False, diagnostic
 
 
+def _capture_preview_ffmpeg(config, choice, video, duration, destination, *, deadline, remaining, progress):
+    """FFmpeg 回退路径：逐格抽 9 帧并在临时目录合成 3×3 九宫格。"""
+    from . import frame_capture
+    from .fsutil import atomic_path
+    from .hardware_transcode import frame_decode_options
+
+    decode_options = frame_decode_options(str(choice.path), str(video))
+    with tempfile.TemporaryDirectory(prefix='peach-preview-') as temporary:
+        frames = Path(temporary)
+        for index in range(9):
+            if metadata_only(config.directory('state')):
+                return False
+            progress()
+            timestamp = duration * (0.03 + 0.94 * (index + 0.5) / 9)
+            captured, diagnostic = _capture_preview_cell(
+                lambda at, detail, destination=frames / f's{index:02d}.jpg': frame_capture.capture_with_retry(
+                    str(choice.path), str(video), at, destination,
+                    diagnostics=detail, timeout=remaining(45), decode_options=decode_options),
+                timestamp, duration, deadline=deadline, progress=progress)
+            if not captured:
+                for attempt in diagnostic.get('attempts', []):
+                    attempt['stderr'] = attempt.get('stderr', '').replace(str(video), '<media>')[-4096:]
+                diagnostic['stderr'] = diagnostic.get('stderr', '').replace(str(video), '<media>')[-4096:]
+                diagnostic.update(frame_index=index, duration_seconds=duration,
+                                  tool_source=choice.source if hasattr(choice, 'source') else 'unknown',
+                                  tool_name=Path(choice.path).name)
+                raise _PreviewCaptureError(diagnostic)
+        progress()
+        try:
+            with atomic_path(destination) as output:
+                if not frame_capture.tile_frames(str(choice.path), str(frames / 's%02d.jpg'), 3, 3, output,
+                                                 timeout=remaining(60)):
+                    raise UserValueError('errors.libraryProcessing.previewNotGenerated')
+                if not measure_image_file(output):
+                    raise UserValueError('errors.libraryProcessing.previewUnreadable')
+        except OSError as error:
+            raise _ProcessingPersistenceError('errors.libraryProcessing.previewNotSaved',
+                                              {'error': str(error)}) from error
+    return True
+
+
 def _generate_preview(config, row, database, resolver, *, progress):
     """复用九宫格抽帧原语，产物可用后在共享写锁内登记。"""
     from . import frame_capture, media_probe
-    from .fsutil import atomic_path
     from .previews import PreviewUnavailable
 
     deadline = deadline_after(PREVIEW_TIMEOUT_SECONDS)
@@ -3511,39 +3551,11 @@ def _generate_preview(config, row, database, resolver, *, progress):
                         and measure_image_file(destination)):
                     pyav_ok = True
         if not pyav_ok:
-            from .hardware_transcode import frame_decode_options
-            decode_options = frame_decode_options(str(choice.path), str(video))
-            with tempfile.TemporaryDirectory(prefix='peach-preview-') as temporary:
-                frames = Path(temporary)
-                for index in range(9):
-                    if metadata_only(config.directory('state')):
-                        return False
-                    progress()
-                    timestamp = duration * (0.03 + 0.94 * (index + 0.5) / 9)
-                    captured, diagnostic = _capture_preview_cell(
-                        lambda at, detail, destination=frames / f's{index:02d}.jpg': frame_capture.capture_with_retry(
-                            str(choice.path), str(video), at, destination,
-                            diagnostics=detail, timeout=remaining(45), decode_options=decode_options),
-                        timestamp, duration, deadline=deadline, progress=progress)
-                    if not captured:
-                        for attempt in diagnostic.get('attempts', []):
-                            attempt['stderr'] = attempt.get('stderr', '').replace(str(video), '<media>')[-4096:]
-                        diagnostic['stderr'] = diagnostic.get('stderr', '').replace(str(video), '<media>')[-4096:]
-                        diagnostic.update(frame_index=index, duration_seconds=duration,
-                                          tool_source=choice.source if hasattr(choice, 'source') else 'unknown',
-                                          tool_name=Path(choice.path).name)
-                        raise _PreviewCaptureError(diagnostic)
-                progress()
-                try:
-                    with atomic_path(destination) as output:
-                        if not frame_capture.tile_frames(str(choice.path), str(frames / 's%02d.jpg'), 3, 3, output,
-                                                         timeout=remaining(60)):
-                            raise UserValueError('errors.libraryProcessing.previewNotGenerated')
-                        if not measure_image_file(output):
-                            raise UserValueError('errors.libraryProcessing.previewUnreadable')
-                except OSError as error:
-                    raise _ProcessingPersistenceError('errors.libraryProcessing.previewNotSaved',
-                                                      {'error': str(error)}) from error
+            if not _capture_preview_ffmpeg(
+                config, choice, video, duration, destination,
+                deadline=deadline, remaining=remaining, progress=progress,
+            ):
+                return False
     artifact_rules.remember(destination)
     progress()
     with database.write_transaction() as connection:

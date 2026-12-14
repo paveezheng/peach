@@ -217,6 +217,46 @@ def _build_with_pyav(source: str, duration: float, directory: Path, asset_id: in
     return (made, produced) if produced else None
 
 
+def _write_timeline_meta(root, asset_id, interval, made: int, produced: int, *, fmt: str | None = None) -> dict:
+    """原子落盘时间轴雪碧图元数据清单。"""
+    meta = {
+        "interval": int(interval), "frames": made, "sheets": produced,
+        "columns": COLUMNS, "rows": ROWS, "frame_width": FRAME_WIDTH,
+        "made_at": time.time(),
+    }
+    if fmt is not None:
+        meta["format"] = fmt
+    with atomic_path(meta_path(root, asset_id)) as destination:
+        destination.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return meta
+
+
+def _capture_sheet_frames(ffmpeg, source, timestamps, temporary: Path, *, unpatched: bool, decode_options, active) -> bool:
+    """抓取单张雪碧图对应的全部时间点缩略帧（未打桩且多帧时 4 路并发）。"""
+    if unpatched and len(timestamps) > 1:
+        def _grab(item):
+            off, ts = item
+            if not active():
+                return
+            capture_with_retry(
+                ffmpeg, source, ts, temporary / f"s{off:03d}.jpg",
+                width=FRAME_WIDTH, timeout=20, decode_options=decode_options,
+            )
+        with ThreadPoolExecutor(max_workers=min(4, len(timestamps)), thread_name_prefix="peach-timeline") as pool:
+            for _ in pool.map(_grab, timestamps):
+                if not active():
+                    return False
+        return True
+    for offset, timestamp in timestamps:
+        if not active():
+            return False
+        capture_with_retry(
+            ffmpeg, source, timestamp, temporary / f"s{offset:03d}.jpg",
+            width=FRAME_WIDTH, timeout=20, decode_options=decode_options,
+        )
+    return True
+
+
 def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
     total = frame_count(duration, interval)
     if total < 2:
@@ -233,13 +273,7 @@ def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
     if unpatched:
         pyav_result = _build_with_pyav(source, duration, directory, asset_id, root, interval, total, sheets, active=active)
         if pyav_result is not None:
-            made, produced = pyav_result
-            meta = {"interval": int(interval), "frames": made, "sheets": produced,
-                    "columns": COLUMNS, "rows": ROWS, "frame_width": FRAME_WIDTH,
-                    "format": "webp", "made_at": time.time()}
-            with atomic_path(meta_path(root, asset_id)) as destination:
-                destination.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-            return meta
+            return _write_timeline_meta(root, asset_id, interval, *pyav_result, fmt="webp")
         if not active():
             return {}
         from . import media_io
@@ -251,13 +285,7 @@ def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
                 columns=COLUMNS, rows=ROWS, edge_margin=EDGE_MARGIN, webp=True,
             )
             if one_pass is not None and active():
-                made, produced = one_pass
-                meta = {"interval": int(interval), "frames": made, "sheets": produced,
-                        "columns": COLUMNS, "rows": ROWS, "frame_width": FRAME_WIDTH,
-                        "format": "webp", "made_at": time.time()}
-                with atomic_path(meta_path(root, asset_id)) as destination:
-                    destination.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-                return meta
+                return _write_timeline_meta(root, asset_id, interval, *one_pass, fmt="webp")
     made = 0
     produced = 0
     for index in range(sheets):
@@ -273,29 +301,12 @@ def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
                 if timestamp >= duration:
                     break
                 timestamps.append((offset, timestamp))
-            slots = len(timestamps)
-            if unpatched and slots > 1:
-                def _grab(item, temp_dir=temporary):
-                    off, ts = item
-                    if not active():
-                        return
-                    capture_with_retry(
-                        ffmpeg, source, ts, temp_dir / f"s{off:03d}.jpg",
-                        width=FRAME_WIDTH, timeout=20, decode_options=decode_options,
-                    )
-                with ThreadPoolExecutor(max_workers=min(4, slots), thread_name_prefix="peach-timeline") as pool:
-                    for _ in pool.map(_grab, timestamps):
-                        if not active():
-                            return {}
-            else:
-                for offset, timestamp in timestamps:
-                    if not active():
-                        return {}
-                    capture_with_retry(ffmpeg, source, timestamp,
-                                       temporary / f"s{offset:03d}.jpg",
-                                       width=FRAME_WIDTH, timeout=20,
-                                       decode_options=decode_options)
-            captured = _fill_gaps(temporary, slots)
+            if not _capture_sheet_frames(
+                ffmpeg, source, timestamps, temporary,
+                unpatched=unpatched, decode_options=decode_options, active=active,
+            ):
+                return {}
+            captured = _fill_gaps(temporary, len(timestamps))
             if captured < 2:
                 if produced:
                     break
@@ -314,12 +325,7 @@ def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
             shutil.rmtree(temporary, ignore_errors=True)
     # `frames` 是连续的格子数，末张的行数由它反算（`ceil(余数 / columns)`）：那一张
     # 通常不满 10 行，按 `rows` 去算格子位置会在图外面取到空白。
-    meta = {"interval": int(interval), "frames": made, "sheets": produced,
-            "columns": COLUMNS, "rows": ROWS, "frame_width": FRAME_WIDTH,
-            "made_at": time.time()}
-    with atomic_path(meta_path(root, asset_id)) as destination:
-        destination.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-    return meta
+    return _write_timeline_meta(root, asset_id, interval, made, produced)
 
 
 #: 本机磁盘上的片子才预生成。这个清单是判据也是文案依据，改它就是改功能范围。

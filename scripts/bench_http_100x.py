@@ -46,7 +46,13 @@ from peach import (  # noqa: E402
 )
 from peach.api import create_app  # noqa: E402
 from peach.config import PeachSettings  # noqa: E402
-from support.ledger import fresh_ledger  # noqa: E402
+from peach.genre_taxonomy import CONTENT_GENRES  # noqa: E402
+
+
+def _fresh_ledger(directory: Path, name: str = "ledger.db") -> Path:
+    db = directory.resolve() / name
+    migrations.upgrade(db, ROOT / "migrations")
+    return db
 
 
 def _make_settings(root: Path, page: Path) -> PeachSettings:
@@ -95,7 +101,7 @@ def _seed_temp_app(root: Path, *, asset_count: int = 1200, entity_count: int = 4
         '</head><body><div id="app"></div></body></html>',
         encoding="utf-8",
     )
-    fresh_ledger(root)
+    _fresh_ledger(root)
     settings = _make_settings(root, page)
     app = create_app(settings)
     with app.state.database.write_transaction() as conn:
@@ -229,6 +235,7 @@ async def bench_h2_wire_and_etag(app) -> dict:
 
 
 def bench_h2_encode_compress() -> dict:
+    sample_tags = [*list(CONTENT_GENRES)[:2], "4K", list(CONTENT_GENRES)[2]]
     payload = {
         "ok": True,
         "total": 2000,
@@ -236,10 +243,10 @@ def bench_h2_encode_compress() -> dict:
             {
                 "id": i,
                 "code": f"SSIS-{i:04d}",
-                "title": f"作品样本标题 {i:04d} — High Resolution Collection",
+                "title": f"Sample Title {i:04d} — High Resolution Collection",
                 "duration": 7215.5,
                 "location": "115",
-                "tags": ["剧情", "单体作品", "4K", "中文字幕"],
+                "tags": sample_tags,
                 "performers": [{"id": i % 200 + 1, "name": f"Performer {i % 200 + 1}"}],
                 "cover_version": f"{1790000000000000 + i:x}",
             }

@@ -662,14 +662,15 @@ class Http100xWireBootSseBulkheadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_boot_shell_inlines_escaped_bootstrap_versioned_immutable_assets_and_preloads(self):
         # Inject '</script><img src=x>' into inline sources payload to verify HTML-safe \u003c escaping
-        real_sources = routes_api.sources_payload
+        from peach import web_entry
+        real_sources = web_entry.sources_payload
 
         def xss_sources(req):
             data = dict(real_sources(req))
             data["xss_probe"] = "</script><img src=x>"
             return data
 
-        with patch.object(routes_api, "sources_payload", side_effect=xss_sources):
+        with patch.object(web_entry, "sources_payload", side_effect=xss_sources):
             shell = await self.client.get(
                 "/?t=secret", headers={"Accept-Encoding": "zstd, gzip"}, follow_redirects=True,
             )

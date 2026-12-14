@@ -1200,10 +1200,7 @@ def _edition_badge(name, code, tags: tuple[str, ...], source_names: tuple[str, .
     return str(badges[0]) if badges else CENSORED
 
 
-_EDITION_TAG_NAMES = (
-    "ai去码", "无码破解", "无码流出", "无码",
-    "中文字幕", "内嵌字幕", "外挂字幕", "中字",
-)
+from .catalog_vocabulary import EDITION_EVIDENCE_TAGS as _EDITION_TAG_NAMES
 
 
 def _group_title(code: str, row: dict, fallback: str) -> dict:

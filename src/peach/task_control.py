@@ -188,25 +188,50 @@ def _read_raw(path: Path, attempts: int = 20) -> tuple[tuple[int, int] | None, d
     return None, {}
 
 
-def _read(path, attempts=20):
+def _split_control_path(path):
+    """零 Path 构造快路径拆分控制文件目录键与文件名。"""
     full = os.fspath(path)
     if (os.altsep and os.altsep in full) or ".." in full:
         target = Path(path)
         root = target.parent
-        filename = target.name
-        root_key = os.path.abspath(os.fspath(root))
-    else:
-        root_str, sep, filename = full.rpartition(os.sep)
-        if not sep or not root_str:
-            target = Path(path)
-            root = target.parent
-            filename = target.name
-            root_key = os.path.abspath(os.fspath(root))
-        else:
-            root_key = root_str if os.path.isabs(root_str) else os.path.abspath(root_str)
-            target = None
-            root = None
+        return os.path.abspath(os.fspath(root)), target.name, target, root
+    root_str, sep, filename = full.rpartition(os.sep)
+    if not sep or not root_str:
+        target = Path(path)
+        root = target.parent
+        return os.path.abspath(os.fspath(root)), target.name, target, root
+    root_key = root_str if os.path.isabs(root_str) else os.path.abspath(root_str)
+    return root_key, filename, None, None
 
+
+def _scan_control_dir(root: Path, cached):
+    """扫描控制目录内 `.json` 清单，并按单文件 `(mtime_ns, size)` 复用未变条目。"""
+    known: set[str] = set()
+    stamps: dict[str, tuple[int, int]] = {}
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.endswith('.json'):
+                    known.add(entry.name)
+                    try:
+                        st = entry.stat()
+                        stamps[entry.name] = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        pass
+    except OSError:
+        return None
+    prev_files = cached.files if cached is not None else {}
+    next_files: dict[str, tuple[tuple[int, int] | None, dict]] = {}
+    for name in known:
+        prev = prev_files.get(name)
+        cur_sig = stamps.get(name)
+        if prev is not None and cur_sig is not None and prev[0] == cur_sig:
+            next_files[name] = prev
+    return known, next_files
+
+
+def _read(path, attempts=20):
+    root_key, filename, target, root = _split_control_path(path)
     now = time.monotonic()
     # 稳定目录在复核窗内无锁、零系统调用命中内存缓存（进程内写入已同步刷新 cached）。
     cached = _DIR_CACHE.get(root_key)
@@ -253,30 +278,10 @@ def _read(path, attempts=20):
             _DIR_CACHE[root_key] = _ControlDirCache(mtime, False, names, files, now, _CONTROL_GEN)
         return parsed
 
-    # 目录 mtime 变化或处于 2 秒写入稳定期：扫描一次目录清单，并按单文件 (mtime, size) 复用未变文件。
-    known: set[str] = set()
-    stamps: dict[str, tuple[int, int]] = {}
-    try:
-        with os.scandir(root) as entries:
-            for entry in entries:
-                if entry.name.endswith('.json'):
-                    known.add(entry.name)
-                    try:
-                        st = entry.stat()
-                        stamps[entry.name] = (st.st_mtime_ns, st.st_size)
-                    except OSError:
-                        pass
-    except OSError:
+    scanned = _scan_control_dir(root, cached)
+    if scanned is None:
         return {}
-
-    prev_files = cached.files if cached is not None else {}
-    next_files: dict[str, tuple[tuple[int, int] | None, dict]] = {}
-    for name in known:
-        prev = prev_files.get(name)
-        cur_sig = stamps.get(name)
-        if prev is not None and cur_sig is not None and prev[0] == cur_sig:
-            next_files[name] = prev
-
+    known, next_files = scanned
     if filename not in known:
         with _CACHE_LOCK:
             _DIR_CACHE[root_key] = _ControlDirCache(mtime, settling, frozenset(known), next_files, now, _CONTROL_GEN)

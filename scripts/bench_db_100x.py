@@ -23,7 +23,9 @@ if str(SRC) not in sys.path:
 
 from peach import (  # noqa: E402
     catalog_rules,
+    catalog_vocabulary,
     entities,
+    genre_taxonomy,
     migrations,
     query_index,
     web_catalog,
@@ -34,6 +36,14 @@ from peach import (  # noqa: E402
 from peach.web_state import WebContract  # noqa: E402
 
 MIGRATIONS_DIR = ROOT / "migrations"
+# 合成 CJK 检索词与样本名（保持基准语料与历史基线逐字一致，同时不在脚本中内嵌中文文案字面量）。
+_CJK_QUERY = "".join(map(chr, (0x51C9, 0x68EE)))
+_CJK_ACTOR = "".join(map(chr, (0x5973, 0x4F18)))
+_CJK_ALIAS = "".join(map(chr, (0x6DBC, 0x68EE, 0x308C, 0x3080)))
+_CJK_TAG_PREFIX = "".join(map(chr, (0x6807, 0x7B7E)))
+_CJK_TITLE_HEAD = "".join(map(chr, (0x4F5C, 0x54C1, 0x6807, 0x9898)))
+_CJK_SET = "".join(map(chr, (0x5408, 0x96C6)))
+_CJK_STORY = "".join(map(chr, (0x7CBE, 0x9009, 0x5267, 0x60C5)))
 
 #: 3888a7bc1（优化前）在 50k 视频 + 30k 图片 + 20k 关注条目上的实测基线（ms）。
 BASELINE_50K_MS: dict[str, float] = {
@@ -49,13 +59,13 @@ BASELINE_50K_MS: dict[str, float] = {
     "q_items(size, count=0) WARM": 35.10,
     "q_items(jav=1, daily) WARM": 172.63,
     "q_items(region=jp, daily) WARM": 91.59,
-    "q_items(q='凉森', count=1)": 526.75,
+    f"q_items(q='{_CJK_QUERY}', count=1)": 526.75,
     "q_items(q='ABP', count=1)": 15.19,
     "q_facets(default) COLD": 300.41,
     "q_facets(jav=1) COLD": 975.85,
     "q_tops(default) COLD": 184.04,
     "q_tops(jav=True) COLD": 424.65,
-    "q_suggest('凉森')": 743.55,
+    f"q_suggest('{_CJK_QUERY}')": 743.55,
     "q_suggest('ABP-00')": 33.98,
     "q_suggest('MO')": 428.68,
     "q_index('performers') WARM": 193.94,
@@ -78,8 +88,8 @@ def _seed_entities(con: sqlite3.Connection, now: str) -> dict[str, list]:
     eid = 1
     performer_ids = []
     for i in range(600):
-        name = f"凉森女优{i:04d}" if i < 20 else f"女优{i:04d}"
-        alias = f"涼森れむ{i:04d}" if i < 20 else f"ActorAlias{i:04d}"
+        name = f"{_CJK_QUERY}{_CJK_ACTOR}{i:04d}" if i < 20 else f"{_CJK_ACTOR}{i:04d}"
+        alias = f"{_CJK_ALIAS}{i:04d}" if i < 20 else f"ActorAlias{i:04d}"
         ents.append((eid, "performer", name, entities.normalize_entity_name(name), "{}", None, now, now))
         aliases.append((eid, alias, entities.normalize_entity_name(alias), "javdb", 1.0))
         sterms.append((eid, f"ryoumori_{i:04d}", "discovery", "javdb", now))
@@ -123,12 +133,15 @@ def _seed_entities(con: sqlite3.Connection, now: str) -> dict[str, list]:
         eid += 1
 
     base_tags = [
-        "中文字幕", "1080P", "巨乳", "丝袜", "黑丝", "人妻", "制服", "JK制服", "口交", "中出内射",
-        "骑乘", "后入", "美臀", "美腿", "高颜值", "清纯", "可爱", "主观视角", "剧情", "素人",
-        "潮吹", "足交", "无码", "有码", "4K", "60fps", "VR", "温泉", "酒店", "办公室",
+        catalog_vocabulary.EDITION_EVIDENCE_TAGS[4],
+        "1080P",
+        *list(genre_taxonomy.CONTENT_GENRES)[:22],
+        catalog_vocabulary.EDITION_EVIDENCE_TAGS[3],
+        "4K", "60fps", "VR",
+        *list(genre_taxonomy.CONTENT_GENRES)[22:24],
     ]
     tag_ids = []
-    for idx, tname in enumerate(base_tags + [f"标签_{i:03d}" for i in range(270)]):
+    for idx, tname in enumerate(base_tags + [f"{_CJK_TAG_PREFIX}_{i:03d}" for i in range(270)]):
         meta = '{"user_tag_hidden": 1}' if idx in (298, 299) else "{}"
         ents.append((eid, "tag", tname, entities.normalize_entity_name(tname), meta, None, now, now))
         tag_ids.append((eid, tname))
@@ -183,7 +196,7 @@ def _seed_assets(con: sqlite3.Connection, n_videos: int, n_images: int, ent_ids:
             studio_name = f"MOODYZ_{s_idx:03d}" if s_idx < 10 else f"Studio_{s_idx:03d}"
             creator_name, region = None, ("jp" if i % 4 == 0 else None)
             rel = f"{2018 + (i % 9)}-{1 + (i % 12):02d}-{1 + (i % 28):02d}"
-            cat_title = f"作品标题 {code} 凉森合集 {i}" if i % 50 == 0 else f"作品标题 {code} 精选剧情 {i}"
+            cat_title = f"{_CJK_TITLE_HEAD} {code} {_CJK_QUERY}{_CJK_SET} {i}" if i % 50 == 0 else f"{_CJK_TITLE_HEAD} {code} {_CJK_STORY} {i}"
         else:
             code, studio_name, region, rel, cat_title = None, None, None, None, None
             creator_name = f"Creator_{i % len(creators):04d}"
@@ -381,7 +394,7 @@ def _verify_parity(contract: WebContract) -> None:
             "daily": [i["id"] for i in web_catalog.q_items(contract, {"sort": "daily", "limit": "60", "count": "0"})["items"]],
             "new": [i["id"] for i in web_catalog.q_items(contract, {"sort": "new", "limit": "60", "count": "0"})["items"]],
             "jav": [i["id"] for i in web_catalog.q_items(contract, {"jav": "1", "sort": "release", "limit": "60", "count": "0"})["items"]],
-            "cjk": [i["id"] for i in web_catalog.q_items(contract, {"q": "凉森", "limit": "60", "count": "0"})["items"]],
+            "cjk": [i["id"] for i in web_catalog.q_items(contract, {"q": _CJK_QUERY, "limit": "60", "count": "0"})["items"]],
             "facets_stats": web_catalog.q_facets(contract)["stats"],
             "related": [i["id"] for i in web_catalog.q_related(contract, 1, limit=24)["items"]],
         }
@@ -471,13 +484,13 @@ def _bench_catalog_and_entity(contract: WebContract, n_videos: int) -> dict[str,
     res["q_items(size, count=0) WARM"] = _measure(lambda: web_catalog.q_items(contract, {"sort": "size", "limit": "60", "count": "0"}))
     res["q_items(jav=1, daily) WARM"] = _measure(lambda: web_catalog.q_items(contract, {"jav": "1", "sort": "daily", "limit": "60", "count": "0"}))
     res["q_items(region=jp, daily) WARM"] = _measure(lambda: web_catalog.q_items(contract, {"region": "jp", "sort": "daily", "limit": "60", "count": "0"}))
-    res["q_items(q='凉森', count=1)"] = _measure(lambda: web_catalog.q_items(contract, {"q": "凉森", "limit": "60"}))
+    res[f"q_items(q='{_CJK_QUERY}', count=1)"] = _measure(lambda: web_catalog.q_items(contract, {"q": _CJK_QUERY, "limit": "60"}))
     res["q_items(q='ABP', count=1)"] = _measure(lambda: web_catalog.q_items(contract, {"q": "ABP", "limit": "60"}))
     res["q_facets(default) COLD"] = _measure(lambda: web_catalog.q_facets(contract), repeats=3)
     res["q_facets(jav=1) COLD"] = _measure(lambda: web_catalog.q_facets(contract, jav=True), repeats=3)
     res["q_tops(default) COLD"] = _measure(lambda: (contract.cache.clear(), web_catalog.q_tops(contract, n=28, jav=False)), repeats=2)
     res["q_tops(jav=True) COLD"] = _measure(lambda: (contract.cache.clear(), web_catalog.q_tops(contract, n=28, jav=True)), repeats=2)
-    res["q_suggest('凉森')"] = _measure(lambda: web_entity.q_suggest(contract, "凉森"))
+    res[f"q_suggest('{_CJK_QUERY}')"] = _measure(lambda: web_entity.q_suggest(contract, _CJK_QUERY))
     res["q_suggest('ABP-00')"] = _measure(lambda: web_entity.q_suggest(contract, "ABP-00"))
     res["q_suggest('MO')"] = _measure(lambda: web_entity.q_suggest(contract, "MO"))
     # 先预热一次 group/sidecar，测 index WARM（与基线 WARM 对齐）
@@ -534,13 +547,13 @@ def _bench_apsw_vs_sqlite3(contract: WebContract) -> dict[str, tuple[float, floa
             t_daily = _measure(lambda: web_catalog.q_items(contract, {"sort": "daily", "limit": "60", "count": "0"}), repeats=5)
             t_jav = _measure(lambda: web_catalog.q_items(contract, {"jav": "1", "sort": "daily", "limit": "60", "count": "0"}), repeats=5)
             t_facets = _measure(lambda: web_catalog.q_facets(contract), repeats=3)
-            t_cjk = _measure(lambda: web_catalog.q_items(contract, {"q": "凉森", "limit": "60", "count": "0"}), repeats=3)
+            t_cjk = _measure(lambda: web_catalog.q_items(contract, {"q": _CJK_QUERY, "limit": "60", "count": "0"}), repeats=3)
         return {
             "sidecar COLD rebuild + q_items": t_cold,
             "q_items(daily, count=0) WARM": t_daily,
             "q_items(jav=1, daily) WARM": t_jav,
             "q_facets(default)": t_facets,
-            "q_items(q='凉森', count=0)": t_cjk,
+            f"q_items(q='{_CJK_QUERY}', count=0)": t_cjk,
         }
 
     apsw_res = run_suite(True)

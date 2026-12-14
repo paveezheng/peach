@@ -177,3 +177,47 @@ def runtime_fact_entries(config) -> list[dict[str, object]]:
         installed(untrunc, "untrunc")
     return [row for row in entries
             if not (row["term"] in ("FFmpeg", "untrunc") and row.get("value_code") == _AVAILABLE)]
+
+
+def dev_environment() -> bool:
+    """调试用的裸 serve：`--no-auth` 启动时由 CLI 置上 `PEACH_DEV=1`。"""
+    import os
+    return os.environ.get("PEACH_DEV") == "1"
+
+
+def configurable(request, *, managed=None, local=None) -> bool:
+    """配置只向已配置的托盘服务的本机调用方开放；调试 serve 免掉托管那两条。"""
+    from .web_local_access import local_client, managed_configuration
+    check_local = local if local is not None else local_client
+    check_managed = managed if managed is not None else managed_configuration
+    if dev_environment():
+        return check_local(request)
+    return (check_managed() and bool(request.app.state.settings.configured)
+            and check_local(request))
+
+
+def sources_payload(request) -> dict[str, object]:
+    """来源可达性快照：由 `/api/sources`、`/api/bootstrap` 与首屏内联快照共用。"""
+    rows = request.app.state.mount_reachability.sources()
+    rows.append({"location": "online", "declared": None, "resolved": None,
+                 "mapped": True, "online": True, "state": "ok", "message": ""})
+    return {
+        "ok": True,
+        "sources": rows,
+        "offline": [row["location"] for row in rows if row["online"] is False],
+        "offline_roots": [root["root_id"] for row in rows for root in row.get("roots", [])
+                          if root.get("root_id") and root["online"] is False],
+    }
+
+
+def libraries_payload() -> dict[str, object]:
+    """媒体库清单快照：由 `/api/libraries`、`/api/bootstrap` 与首屏内联快照共用。"""
+    from . import media_libraries, settings_file
+    from .media_sources import cost_for
+    config = settings_file.active()
+    return {"libraries": [{"id": row["id"], "name": row["name"], "icon": row["icon"], "folders": len(row["roots"]),
+                           "color": row["color"], "policy": row["policy"], "stages": row["stages"],
+                           "roots": [{"root_id": root["root_id"], "location": root["location"]} for root in row["roots"]],
+                           "metered": any(cost_for(root['location'], root['root'], config) == 'metered'
+                                          for root in row['roots'])}
+                          for row in media_libraries.libraries(config)]}

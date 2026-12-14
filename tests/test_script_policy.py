@@ -49,6 +49,8 @@ APPLY_ALLOWLIST = {
     "sync_sha1_115.py",
     # 性能基准脚本仅在 `tempfile.TemporaryDirectory()` 内生成一次性合成数据，不读写任何真实账本。
     "bench_db_100x.py",
+    "bench_http_100x.py",
+    "bench_media_100x.py",
 }
 
 

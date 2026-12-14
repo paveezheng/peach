@@ -79,10 +79,16 @@ atexit.register(_close_shared_workers)
 
 def _run_in_worker(operation: str, *args, timeout: float | None = None):
     """复用常驻 `MountWorker` 池执行单条隔离读取，消除每文件 150 ms Python 启动开销。"""
+    patched = _is_io_patched()
     worker = None
-    with _WORKER_POOL_LOCK:
-        if _WORKER_POOL:
-            worker = _WORKER_POOL.pop()
+    if not patched:
+        with _WORKER_POOL_LOCK:
+            while _WORKER_POOL:
+                candidate = _WORKER_POOL.pop()
+                if candidate._process is not None and candidate._process.poll() is None:
+                    worker = candidate
+                    break
+                candidate.close()
     if worker is None:
         worker = MountWorker()
     healthy = False
@@ -91,7 +97,7 @@ def _run_in_worker(operation: str, *args, timeout: float | None = None):
         healthy = True
         return result
     finally:
-        if healthy:
+        if healthy and not patched and worker._process is not None and worker._process.poll() is None:
             with _WORKER_POOL_LOCK:
                 if len(_WORKER_POOL) < _WORKER_POOL_MAX:
                     _WORKER_POOL.append(worker)
@@ -1054,6 +1060,8 @@ class MountWorker:
         return [DirectoryEntry(item) for item in items]
 
     def _start(self):
+        if self._process is not None and self._process.poll() is not None:
+            self.close()
         if self._process is None:
             command = ([sys.executable, 'media-read'] if getattr(sys, 'frozen', False)
                        else [sys.executable, '-m', 'peach.media_io'])

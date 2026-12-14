@@ -454,6 +454,30 @@ def _css_stamp(web: Path) -> tuple[list[Path], str, str, int]:
     return parts, stamp, ver, total_size
 
 
+def _stylesheet_cached_variant(entry: list[bytes | None], encoding: str | None) -> bytes | None:
+    """从样式表缓存槽位取与请求编码匹配的预压缩或原始字节。"""
+    index = {"gzip": 1, "zstd": 2}.get(encoding, 0)
+    return entry[index]
+
+
+def _store_stylesheet_cache(key: tuple[str, str], raw: bytes, gz: bytes | None, zs: bytes | None) -> None:
+    """合并写入 `/app.css` 的原始与预压缩变体并维持 LRU 上限。"""
+    with _STYLESHEET_LOCK:
+        existing = _STYLESHEET_CACHE.get(key)
+        if existing is None:
+            _STYLESHEET_CACHE[key] = [raw, gz, zs]
+        else:
+            if existing[0] is None:
+                existing[0] = raw
+            if gz is not None:
+                existing[1] = gz
+            if zs is not None:
+                existing[2] = zs
+        _STYLESHEET_CACHE.move_to_end(key)
+        while len(_STYLESHEET_CACHE) > _STYLESHEET_LIMIT:
+            _STYLESHEET_CACHE.popitem(last=False)
+
+
 def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, encoding: str | None) -> bytes:
     """按分区版本戳缓存合并后的 `/app.css` 原始字节与预压缩 zstd/gzip 字节。"""
     key = (str(web), stamp)
@@ -462,15 +486,9 @@ def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, encoding: str
             entry = _STYLESHEET_CACHE.get(key)
             if entry is not None:
                 _STYLESHEET_CACHE.move_to_end(key)
-                raw = entry[0]
-                gz = entry[1]
-                zs = entry[2]
-                if encoding is None and raw is not None:
-                    return raw
-                if encoding == "gzip" and gz is not None:
-                    return gz
-                if encoding == "zstd" and zs is not None:
-                    return zs
+                hit = _stylesheet_cached_variant(entry, encoding)
+                if hit is not None:
+                    return hit
             waiter = _STYLESHEET_INFLIGHT.get(key)
             if waiter is None:
                 waiter = threading.Event()
@@ -489,20 +507,7 @@ def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, encoding: str
                 raw = b"".join(path.read_bytes() for path in parts)
             gz = gzip.compress(raw, compresslevel=_GZIP_LEVEL, mtime=0) if encoding == "gzip" else None
             zs = _stdlib_zstd.compress(raw, level=_ZSTD_LEVEL) if (encoding == "zstd" and _stdlib_zstd is not None) else None
-            with _STYLESHEET_LOCK:
-                existing = _STYLESHEET_CACHE.get(key)
-                if existing is None:
-                    _STYLESHEET_CACHE[key] = [raw, gz, zs]
-                else:
-                    if existing[0] is None:
-                        existing[0] = raw
-                    if gz is not None:
-                        existing[1] = gz
-                    if zs is not None:
-                        existing[2] = zs
-                _STYLESHEET_CACHE.move_to_end(key)
-                while len(_STYLESHEET_CACHE) > _STYLESHEET_LIMIT:
-                    _STYLESHEET_CACHE.popitem(last=False)
+            _store_stylesheet_cache(key, raw, gz, zs)
             if encoding == "zstd" and zs is not None:
                 return zs
             if encoding == "gzip" and gz is not None:
@@ -603,18 +608,19 @@ def _encode_inline_json(value: object) -> str:
 
 def _inline_bootstrap_payload(request: Request, contract, tutorial_progress: dict | None) -> dict | None:
     """构建内联 `#peach-bootstrap` 快照，免去首屏 `/api/bootstrap`、`/healthz` 与初始 `/api/result-updates` 往返。"""
-    from . import routes_api, routes_configuration, web_contract, web_tasks
+    from . import web_contract, web_entry, web_tasks
     try:
         settings_payload = web_contract.dispatch_api_get(contract, "/api/settings", {})
         updates = web_tasks.q_result_updates(contract, {})
+        check_configurable = getattr(request.app.state, "configurable", web_entry.configurable)
         return {
-            "sources": routes_api.sources_payload(request),
+            "sources": web_entry.sources_payload(request),
             "settings": settings_payload,
-            "libraries": routes_api.libraries_payload(),
+            "libraries": web_entry.libraries_payload(),
             "tutorial_progress": tutorial_progress if tutorial_progress is not None else web_contract.dispatch_api_get(
                 contract, "/api/tutorial-progress", {},
             ),
-            "configurable": routes_configuration.configurable(request),
+            "configurable": check_configurable(request),
             "result_versions": updates["result_versions"],
         }
     except sqlite3.Error:

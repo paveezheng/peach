@@ -39,7 +39,7 @@ from .metadata_auto_apply import (
     METADATA_FIELD_COLUMNS,
     REVIEW_APPLY_LIMIT,
     _apply_metadata_candidate,
-    _codes_matching,
+    _codes_matching as _codes_matching,
     _candidate_identifies_code,
     _entity_identity_key,
     _fold_genre_decisions,

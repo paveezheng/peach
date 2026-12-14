@@ -8,7 +8,7 @@ checks = [
     "test_reference_updates.py", "test_readme_contracts.py", "test_complexity_ratchet.py",
     "test_source_assertion_ratchet.py", "test_python_lint.py",
 ]
-follow = ["test_follow*.py", "test_http.py", "test_migrations.py", "test_wants_web.py"]
+follow = ["test_follow*.py", "test_http.py", "test_migrations.py", "test_wants_web.py", "test_perf_sqlite_queries.py"]
 catalog = [
     "test_ad_judgement.py", "test_junk_visual.py", "test_composite_name_split.py", "test_media_libraries.py",
     "test_media_folders.py", "test_content_region.py", "test_performer_delete.py", "test_entity_batch.py",
@@ -26,6 +26,7 @@ catalog = [
     "test_web_ui.py", "test_web_js.py", "test_web_perf.py", "test_web_resource_sync.py",
     "test_record_rehome.py", "test_wants.py", "test_magnet_chain.py", "test_web_orphan_records.py",
     "test_web_review.py", "test_web_settings.py", "test_system_language.py",
+    "test_perf_sqlite_queries.py", "test_perf_http_cache_io.py",
 ]
 # 任务中心的两个文件跟着 `test_jobs.py` 走：`jobs.py` 与 `task_runs.py` 是同一条
 # 接线的两端，改哪一端都要两边一起验。
@@ -40,6 +41,7 @@ media = [
     "test_providers.py", "test_segments.py", "test_streaming.py", "test_stream_lifecycle.py",
     "test_subtitles.py", "test_transcodes.py", "test_hardware_transcode.py", "test_strm.py",
     "test_guangya_sources.py", "test_media_sources.py", "test_smb*.py", "test_mkvindex.py",
+    "test_perf_http_cache_io.py",
 ]
 sync = [
     "test_sync*.py", "test_platform.py", "test_mount.py", "test_tray*.py", "test_macos_standalone.py",
@@ -98,6 +100,7 @@ tooling = [
     "test_cloudflared_packaging.py", "test_tunnel.py", "test_process_job.py", "test_ffmpeg_build.py",
     "test_ffmpeg_bundle.py", "test_untrunc_build.py", "test_macos_media.py", "test_media_tool_import.py",
     "test_seed_corrections.py", "test_face_models_bundle.py", "test_dev_text.py",
+    "test_perf_http_cache_io.py",
 ]
 # 交付设施的重型测试：工作树、集成、测试证明与名额。它们只导入 `scripts.*`，改到被它们沿导入链用到的
 # 脚本时按文件补选；协议文件本身跑全量。不放在 tooling，免得改任何脚本或文档都连带跑这十几分钟。
@@ -125,13 +128,14 @@ web = [
     "test_processing_control.py", "test_processing_traffic.py", "test_processing_inventory.py",
     "test_clouddrive_proxy.py", "test_studio_icon_variants.py", "test_web_settings.py",
     "test_web_library_shortcuts.py", "test_web_tutorial.py", "test_company_profiles.py",
+    "test_perf_http_cache_io.py",
 ]
 core = [
     "test_access.py", "test_auth.py", "test_config.py", "test_field_owners.py",
     "test_entity_classification.py", "test_migrations.py", "test_ledger_revision.py", "test_platform.py",
     "test_mount.py", "test_tray.py", "test_certs.py", "test_folder_picker.py", "test_fsutil.py",
     "test_runtime_consistency.py", "test_subprocess_encoding.py", "test_outbound_proxy_policy.py",
-    "test_windows_update.py", "test_buildinfo.py",
+    "test_windows_update.py", "test_buildinfo.py", "test_perf_sqlite_queries.py",
 ]
 packaging = [
     "test_dependency_policy.py", "test_buildinfo.py", "test_onboarding.py", "test_macos_standalone.py",

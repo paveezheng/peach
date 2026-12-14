@@ -243,6 +243,41 @@ def _hash_candidate_entries(entries: list[tuple[str, int, int]]) -> str:
     return digest.hexdigest()
 
 
+def _refresh_candidate_stamps(base: Path, file_stamps: tuple[tuple[str, int, int], ...]) -> tuple[list[tuple[str, int, int]], bool] | None:
+    """目录 mtime 未变时仅 stat 已知的 `.csv` 文件以识别原地覆写；有文件消失返回 None 触发整目录扫描。"""
+    refreshed: list[tuple[str, int, int]] = []
+    changed = False
+    for name, old_mtime, old_size in file_stamps:
+        try:
+            st = os.stat(base / name)
+        except OSError:
+            return None
+        if st.st_mtime_ns != old_mtime or st.st_size != old_size:
+            changed = True
+        refreshed.append((name, st.st_mtime_ns, st.st_size))
+    return refreshed, changed
+
+
+def _scan_candidate_entries(base: Path) -> list[tuple[str, int, int]] | None:
+    """枚举 `base` 顶层全部 `.csv` 文件的 `(name, mtime_ns, size)`；目录不可读返回 None。"""
+    entries: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(base) as listing:
+            for entry in listing:
+                if not entry.name.endswith(".csv"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.name, stat.st_mtime_ns, stat.st_size))
+    except OSError:
+        return None
+    return entries
+
+
 def candidate_root_version(root: Path | None = None) -> str:
     """候选目录里 CSV 文件的版本签名，复核缓存与结果版本拿它认「候选有没有变」。
 
@@ -288,20 +323,9 @@ def candidate_root_version(root: Path | None = None) -> str:
                         watch_gen=watch_gen, checked_at=now,
                     )
             return cached.digest
-        # 目录 mtime 未变，只 stat 已知的少数 .csv 文件以识别原地覆写，避免整目录 scandir。
-        refreshed: list[tuple[str, int, int]] = []
-        changed = False
-        missing = False
-        for name, old_mtime, old_size in cached.file_stamps:
-            try:
-                st = os.stat(base / name)
-            except OSError:
-                missing = True
-                break
-            if st.st_mtime_ns != old_mtime or st.st_size != old_size:
-                changed = True
-            refreshed.append((name, st.st_mtime_ns, st.st_size))
-        if not missing:
+        checked = _refresh_candidate_stamps(base, cached.file_stamps)
+        if checked is not None:
+            refreshed, changed = checked
             digest = _hash_candidate_entries(refreshed) if changed else cached.digest
             if changed or watch_gen >= 0:
                 entry = _CandidateVersionEntry(
@@ -311,20 +335,8 @@ def candidate_root_version(root: Path | None = None) -> str:
                     _CANDIDATE_VERSION_CACHE[cache_key] = entry
             return digest
 
-    entries: list[tuple[str, int, int]] = []
-    try:
-        with os.scandir(base) as listing:
-            for entry in listing:
-                if not entry.name.endswith(".csv"):
-                    continue
-                try:
-                    if not entry.is_file():
-                        continue
-                    stat = entry.stat()
-                except OSError:
-                    continue
-                entries.append((entry.name, stat.st_mtime_ns, stat.st_size))
-    except OSError:
+    entries = _scan_candidate_entries(base)
+    if entries is None:
         with _CANDIDATE_VERSION_LOCK:
             _CANDIDATE_VERSION_CACHE.pop(cache_key, None)
         return "0"

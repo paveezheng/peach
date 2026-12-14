@@ -422,7 +422,7 @@ def _probe_group_key(root, is_system: bool) -> tuple[object, ...]:
     if isinstance(root, Path):
         from . import media_io
         info = media_io.mount_info(root)
-        if info is not None and not media_io.is_local_non_fuse(root):
+        if info is not None and info[2] not in media_io._LOCAL_FS_TYPES:
             mountpoint, dev_id, _fstype = info
             return ("mount", dev_id, mountpoint, bool(is_system))
     return ("root", str(root), bool(is_system))

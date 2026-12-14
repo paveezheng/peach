@@ -1315,6 +1315,7 @@ def create_app(
     app.include_router(routes_feedback.router)
     app.include_router(routes_jav_browser.create_router(routes_configuration.local_only))
     app.state.local_only = routes_configuration.local_only
+    app.state.configurable = routes_configuration.configurable
     app.include_router(routes_media.router)
     app.include_router(routes_subtitles.router)
     app.include_router(routes_api.router)

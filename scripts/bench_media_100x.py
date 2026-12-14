@@ -48,8 +48,16 @@ from peach.streaming import BufferedFileResponse
 def _ffmpeg_path() -> str:
     found = shutil.which("ffmpeg")
     if not found:
-        raise RuntimeError("ffmpeg 未在 PATH 中找到")
+        raise RuntimeError("ffmpeg not found in PATH")
     return found
+
+
+def _fresh_ledger(directory: Path, name: str = "ledger.db") -> Path:
+    from peach import migrations
+
+    db = directory.resolve() / name
+    migrations.upgrade(db, Path(__file__).resolve().parents[1] / "migrations")
+    return db
 
 
 def _make_textured_image(width: int, height: int, seed: int) -> Image.Image:
@@ -488,8 +496,6 @@ def bench_b3_timeline_sheets(root: Path, ffmpeg: str) -> dict:
 def bench_b4_scan_templates_and_media_io(root: Path) -> dict:
     """B4 (F4): 1000 单影片目录扫描（批量+SQLite索引 vs 旧逐目录提交+整份JSON重写）、cover_templates、media_io。"""
     # 1) 1,000 单影片目录扫描
-    from support.ledger import fresh_ledger
-
     media_root = root / "b4_media"
     n_dirs = 1000
     for i in range(n_dirs):
@@ -500,7 +506,7 @@ def bench_b4_scan_templates_and_media_io(root: Path) -> dict:
     # 新扫描（真 scan.scan_location）
     new_db_dir = root / "b4_new_db"
     new_db_dir.mkdir()
-    db_new = fresh_ledger(new_db_dir)
+    db_new = _fresh_ledger(new_db_dir)
     t0 = time.perf_counter()
     with mock.patch("sys.stdout", new_callable=io.StringIO):
         res_new = scan.scan_location(
@@ -517,7 +523,7 @@ def bench_b4_scan_templates_and_media_io(root: Path) -> dict:
     # 旧扫描模拟（精确复现旧 scan 逐目录 commit + 逐目录整份 JSON 原子重写）
     old_db_dir = root / "b4_old_db"
     old_db_dir.mkdir()
-    db_old = fresh_ledger(old_db_dir)
+    db_old = _fresh_ledger(old_db_dir)
     old_json_path = state_for(db_old).parent / "local-file-identities.json"
     old_json_path.parent.mkdir(parents=True, exist_ok=True)
     old_rows: dict[str, dict] = {}

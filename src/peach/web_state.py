@@ -51,7 +51,7 @@ from .platform import translate_ledger_path
 # 规则必须和 `/logo` 用的是同一个函数，否则可用性判定迟早和取图对不上。
 from .previews import ENTITY_IMAGE_KINDS, LOGO_VARIANTS, entity_image_key, logo_key
 from .repository import LedgerDatabase, writing_in_background
-from .sse_events import EventBus
+from .web_sse_events import EventBus
 from .task_runs import TaskRunStore
 
 LOGGER = logging.getLogger(__name__)
@@ -893,17 +893,35 @@ class WebContract:
         self._snapshot_fast_prefixes = cached
         return cached
 
+    @staticmethod
+    def _scan_bucket_files(bucket_path: Path, bucket_key: str) -> dict[str, Path]:
+        """扫描单个嵌套桶目录中的全部常规文件。"""
+        files: dict[str, Path] = {}
+        try:
+            base = bucket_path.resolve() if os.name != "nt" else Path(bucket_key)
+        except OSError:
+            base = Path(bucket_key)
+        try:
+            with os.scandir(base) as entries:
+                for item in entries:
+                    if item.is_file():
+                        files[item.name.casefold()] = base / item.name
+        except OSError:
+            return {}
+        return files
+
+    def _remember_snapshot_bucket(self, req_snap, bucket_key: str, entry: _SnapshotBucketEntry) -> _SnapshotBucketEntry:
+        if req_snap is not None:
+            req_snap.setdefault("snapshot_buckets", {})[(id(self), bucket_key, self.cache_generation)] = entry
+        return entry
+
     def _snapshot_bucket_index(self, bucket_dir: Path | str, *, is_abs_key: bool = False) -> _SnapshotBucketEntry:
         """M5：按 `<location>/<h0h1>` 嵌套桶目录 `mtime_ns` 缓存桶内文件，跳过 `media_io.bounded`。"""
         bucket_key = bucket_dir if (is_abs_key and isinstance(bucket_dir, str)) else os.path.abspath(os.fspath(bucket_dir))
         req_snap = _REVISION_SNAPSHOT.get()
         if req_snap is not None:
-            buckets_req = req_snap.get("snapshot_buckets")
-            if buckets_req is None:
-                buckets_req = {}
-                req_snap["snapshot_buckets"] = buckets_req
-            req_key = (id(self), bucket_key, self.cache_generation)
-            hit = buckets_req.get(req_key)
+            buckets_req = req_snap.setdefault("snapshot_buckets", {})
+            hit = buckets_req.get((id(self), bucket_key, self.cache_generation))
             if hit is not None:
                 return hit
 
@@ -920,51 +938,58 @@ class WebContract:
             and cached.watch_gen == watch_gen
             and now - cached.checked_at < WATCH_RECHECK_SECONDS
         ):
-            if req_snap is not None:
-                req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = cached
-            return cached
+            return self._remember_snapshot_bucket(req_snap, bucket_key, cached)
 
         version = path_version(bucket_path)
         settling = version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
         if cached is not None and cached.mtime_ns == version:
-            if version is None:
-                if now - cached.scanned_at < SETTLE_TTL:
-                    if req_snap is not None:
-                        req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = cached
-                    return cached
-            elif cached.settling == settling and (not settling or now - cached.scanned_at < SETTLE_TTL):
+            if version is None and now - cached.scanned_at < SETTLE_TTL:
+                return self._remember_snapshot_bucket(req_snap, bucket_key, cached)
+            if version is not None and cached.settling == settling and (not settling or now - cached.scanned_at < SETTLE_TTL):
                 entry = cached
                 if watch_gen >= 0:
                     entry = cached._replace(watch_gen=watch_gen, checked_at=now)
                     with self._snapshot_buckets_lock:
                         self._snapshot_buckets[bucket_key] = entry
                         self._snapshot_buckets.move_to_end(bucket_key)
-                if req_snap is not None:
-                    req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = entry
-                return entry
+                return self._remember_snapshot_bucket(req_snap, bucket_key, entry)
 
-        files: dict[str, Path] = {}
-        if version is not None:
-            try:
-                base = bucket_path.resolve() if os.name != "nt" else Path(bucket_key)
-            except OSError:
-                base = Path(bucket_key)
-            try:
-                with os.scandir(base) as entries:
-                    for item in entries:
-                        if item.is_file():
-                            files[item.name.casefold()] = base / item.name
-            except OSError:
-                files = {}
+        files = self._scan_bucket_files(bucket_path, bucket_key) if version is not None else {}
         entry = _SnapshotBucketEntry(version, settling, now, now, watch_gen, files)
         with self._snapshot_buckets_lock:
             self._snapshot_buckets[bucket_key] = entry
             self._snapshot_buckets.move_to_end(bucket_key)
             while len(self._snapshot_buckets) > SNAPSHOT_BUCKET_LIMIT:
                 self._snapshot_buckets.popitem(last=False)
-        if req_snap is not None:
-            req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = entry
-        return entry
+        return self._remember_snapshot_bucket(req_snap, bucket_key, entry)
+
+    def _lookup_snapshot_root_file(self, fname: str) -> Path | None:
+        """在顶层 `snapshot_root` 索引中定位文件；目录处于写入稳定期时回落一次直查。"""
+        hit = self.snapshot_index().get(fname.casefold())
+        if hit is not None:
+            return hit
+        if self._dir_is_settling("snapshot-index", self.snapshot_root):
+            direct = self.snapshot_root / fname
+            if direct.is_file():
+                try:
+                    return direct.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(direct)))
+                except OSError:
+                    return direct
+        return None
+
+    def _lookup_snapshot_bucket_file(self, bucket_dir: Path | str, fname: str, fallback_path: Path, *,
+                                     is_abs_key: bool = False) -> Path | None:
+        """在嵌套桶目录索引中定位文件；桶处于写入稳定期时回落一次直查。"""
+        bucket = self._snapshot_bucket_index(bucket_dir, is_abs_key=is_abs_key)
+        hit = bucket.files.get(fname.casefold())
+        if hit is not None:
+            return hit
+        if bucket.settling and fallback_path.is_file():
+            try:
+                return fallback_path.resolve() if os.name != "nt" else fallback_path
+            except OSError:
+                return fallback_path
+        return None
 
     def snapshot_file(self, raw_path: str | None) -> Path | None:
         """账本里那条接触印相路径在本机的文件；本机生成目录（含嵌套桶）走目录索引，外部路径走有界探测。"""
@@ -979,55 +1004,15 @@ class WebContract:
             if raw_path.startswith(prefixes):
                 parent_str, _, fname = raw_path.rpartition(os.sep)
                 if parent_str in roots:
-                    hit = self.snapshot_index().get(fname.casefold())
-                    if hit is not None:
-                        return hit
-                    if self._dir_is_settling("snapshot-index", self.snapshot_root):
-                        direct = self.snapshot_root / fname
-                        if direct.is_file():
-                            try:
-                                return direct.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(direct)))
-                            except OSError:
-                                return direct
-                    return None
-                bucket = self._snapshot_bucket_index(parent_str, is_abs_key=True)
-                hit = bucket.files.get(fname.casefold())
-                if hit is not None:
-                    return hit
-                if bucket.settling:
-                    abs_path = Path(raw_path)
-                    if abs_path.is_file():
-                        try:
-                            return abs_path.resolve() if os.name != "nt" else abs_path
-                        except OSError:
-                            return abs_path
-                return None
+                    return self._lookup_snapshot_root_file(fname)
+                return self._lookup_snapshot_bucket_file(parent_str, fname, Path(raw_path), is_abs_key=True)
         translated = translate_ledger_path(raw_path)
         abs_path = Path(os.path.abspath(os.fspath(translated)))
         parents = self._snapshot_root_parents()
         if abs_path.parent in parents:
-            hit = self.snapshot_index().get(abs_path.name.casefold())
-            if hit is not None:
-                return hit
-            if self._dir_is_settling("snapshot-index", self.snapshot_root):
-                direct = self.snapshot_root / abs_path.name
-                if direct.is_file():
-                    try:
-                        return direct.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(direct)))
-                    except OSError:
-                        return direct
-            return None
+            return self._lookup_snapshot_root_file(abs_path.name)
         if any(abs_path.is_relative_to(root) for root in parents):
-            bucket = self._snapshot_bucket_index(abs_path.parent)
-            hit = bucket.files.get(abs_path.name.casefold())
-            if hit is not None:
-                return hit
-            if bucket.settling and abs_path.is_file():
-                try:
-                    return abs_path.resolve() if os.name != "nt" else abs_path
-                except OSError:
-                    return abs_path
-            return None
+            return self._lookup_snapshot_bucket_file(abs_path.parent, abs_path.name, abs_path)
         try:
             from . import media_io
             key = media_io.mount_key(abs_path)
@@ -1067,6 +1052,37 @@ class WebContract:
         return self._directory_index("cover-index", self.cover_root, self._scan_cover_root,
                                      ttl=math.inf)
 
+    def _cached_dir_snapshot(self, key: str, root: Path, watch_gen: int, now: float, ttl: float):
+        """检查实例级目录索引快照是否命中（先走零 stat 监视窗，再走单次 stat 校验）。"""
+        snap = self._dir_snapshots.get(key)
+        # 兼容测试直接清空 self.cache.clear()：若缓存槽已空则视快照失效。
+        if snap is not None and self.cache.get(key) is None:
+            snap = None
+        if (
+            snap is not None
+            and snap.root == root
+            and not snap.settling
+            and watch_gen >= 0
+            and snap.watch_gen == watch_gen
+            and now - snap.checked_at < WATCH_RECHECK_SECONDS
+            and now - snap.scanned_at < snap.ttl
+        ):
+            return True, snap.value, None
+        version = path_version(root)
+        settling = version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
+        effective_ttl = CACHE_TTL if version is None else (SETTLE_TTL if settling else ttl)
+        if (
+            snap is not None
+            and snap.root == root
+            and snap.mtime_ns == version
+            and snap.settling == settling
+            and now - snap.scanned_at < effective_ttl
+        ):
+            if watch_gen >= 0 and (snap.watch_gen != watch_gen or now - snap.checked_at >= WATCH_RECHECK_SECONDS):
+                self._dir_snapshots[key] = snap._replace(watch_gen=watch_gen, checked_at=now)
+            return True, snap.value, version
+        return False, None, version
+
     def _directory_index(self, key: str, root: Path, scan, *, ttl: float):
         """按目录修改时间缓存的一次目录扫描；目录不存在时退回 `CACHE_TTL`。
 
@@ -1084,49 +1100,18 @@ class WebContract:
         req_snap = _REVISION_SNAPSHOT.get()
         req_key = (id(self), key, root, self.cache_generation)
         if req_snap is not None:
-            dir_indexes = req_snap.get("dir_indexes")
-            if dir_indexes is None:
-                dir_indexes = {}
-                req_snap["dir_indexes"] = dir_indexes
-            elif req_key in dir_indexes:
+            dir_indexes = req_snap.setdefault("dir_indexes", {})
+            if req_key in dir_indexes:
                 return dir_indexes[req_key]
 
         now = time.monotonic()
-        snap = self._dir_snapshots.get(key)
-        # 兼容测试直接清空 self.cache.clear()：若缓存槽已空则视快照失效。
-        if snap is not None and self.cache.get(key) is None:
-            snap = None
         watcher = self._dir_watcher
         watch_gen = watcher.generation(root) if watcher is not None else -1
-
-        if (
-            snap is not None
-            and snap.root == root
-            and not snap.settling
-            and watch_gen >= 0
-            and snap.watch_gen == watch_gen
-            and now - snap.checked_at < WATCH_RECHECK_SECONDS
-            and now - snap.scanned_at < snap.ttl
-        ):
+        hit, value, version = self._cached_dir_snapshot(key, root, watch_gen, now, ttl)
+        if hit:
             if req_snap is not None:
-                req_snap["dir_indexes"][req_key] = snap.value
-            return snap.value
-
-        version = path_version(root)
-        settling = version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
-        effective_ttl = CACHE_TTL if version is None else (SETTLE_TTL if settling else ttl)
-        if (
-            snap is not None
-            and snap.root == root
-            and snap.mtime_ns == version
-            and snap.settling == settling
-            and now - snap.scanned_at < effective_ttl
-        ):
-            if watch_gen >= 0 and (snap.watch_gen != watch_gen or now - snap.checked_at >= WATCH_RECHECK_SECONDS):
-                self._dir_snapshots[key] = snap._replace(watch_gen=watch_gen, checked_at=now)
-            if req_snap is not None:
-                req_snap["dir_indexes"][req_key] = snap.value
-            return snap.value
+                req_snap["dir_indexes"][req_key] = value
+            return value
 
         with self.cache_lock:
             lock = self.aggregate_locks.setdefault(key, threading.RLock())
@@ -1135,6 +1120,7 @@ class WebContract:
         with lock:
             if version is None:
                 value = self.cached(key, scan, version=None)
+                settling = False
             else:
                 settling = time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
                 effective_ttl = SETTLE_TTL if settling else ttl
@@ -1481,6 +1467,33 @@ class WebContract:
             provenance_stamps,
         )
 
+    @staticmethod
+    def _scan_avatar_entity_digest(root: Path) -> str | None:
+        """扫描头像目录中的实体原图（`*.img`）与取景边车（`*.face.json`）并计算稳定摘要。"""
+        entries: list[tuple[str, int, int]] = []
+        try:
+            with os.scandir(root) as listing:
+                for entry in listing:
+                    lower = entry.name.casefold()
+                    if not (lower.endswith(".img") or lower.endswith(".face.json")):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    entries.append((lower, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            return None
+        if not entries:
+            return "0"
+        entries.sort()
+        hasher = hashlib.blake2b(digest_size=8)
+        for name, mtime_ns, size in entries:
+            hasher.update(f"{name}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+        return hasher.hexdigest()
+
     def avatar_entity_version(self) -> str:
         """实体图（`*.img`）与取景边车（`*.face.json`）的版本摘要。
 
@@ -1523,30 +1536,9 @@ class WebContract:
                     req_snap.setdefault("dir_indexes", {})[req_key] = cached[4]
                 return cached[4]
         settling = time.time_ns() - mtime < SETTLE_SECONDS * 1_000_000_000
-        entries: list[tuple[str, int, int]] = []
-        try:
-            with os.scandir(root) as listing:
-                for entry in listing:
-                    lower = entry.name.casefold()
-                    if not (lower.endswith(".img") or lower.endswith(".face.json")):
-                        continue
-                    try:
-                        if not entry.is_file():
-                            continue
-                        stat = entry.stat()
-                    except OSError:
-                        continue
-                    entries.append((lower, stat.st_mtime_ns, stat.st_size))
-        except OSError:
+        digest = self._scan_avatar_entity_digest(root)
+        if digest is None:
             return "0"
-        if not entries:
-            digest = "0"
-        else:
-            entries.sort()
-            hasher = hashlib.blake2b(digest_size=8)
-            for name, mtime_ns, size in entries:
-                hasher.update(f"{name}\0{mtime_ns}\0{size}\n".encode("utf-8"))
-            digest = hasher.hexdigest()
         self._avatar_entity_sig = (root, mtime, now, settling, digest, watch_gen, now)
         if req_snap is not None:
             req_snap.setdefault("dir_indexes", {})[req_key] = digest

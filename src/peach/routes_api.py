@@ -465,29 +465,7 @@ def ai_asset_approve(request: Request, asset_id: int, body: dict = Body(...), _a
     return web_ai_library.approve(request.app.state.web_contract, asset_id, body)
 
 
-def sources_payload(request: Request) -> dict[str, Any]:
-    rows = request.app.state.mount_reachability.sources()
-    rows.append({"location": "online", "declared": None, "resolved": None,
-                 "mapped": True, "online": True, "state": "ok", "message": ""})
-    return {
-        "ok": True,
-        "sources": rows,
-        "offline": [row["location"] for row in rows if row["online"] is False],
-        "offline_roots": [root["root_id"] for row in rows for root in row.get("roots", [])
-                          if root.get("root_id") and root["online"] is False],
-    }
-
-
-def libraries_payload() -> dict[str, Any]:
-    from . import media_libraries, settings_file
-    from .media_sources import cost_for
-    config = settings_file.active()
-    return {"libraries": [{"id": row["id"], "name": row["name"], "icon": row["icon"], "folders": len(row["roots"]),
-                           "color": row["color"], "policy": row["policy"], "stages": row["stages"],
-                           "roots": [{"root_id": root["root_id"], "location": root["location"]} for root in row["roots"]],
-                           "metered": any(cost_for(root['location'], root['root'], config) == 'metered'
-                                          for root in row['roots'])}
-                          for row in media_libraries.libraries(config)]}
+from .web_entry import libraries_payload, sources_payload
 
 
 @router.get("/api/sources")

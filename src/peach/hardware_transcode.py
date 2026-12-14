@@ -217,11 +217,7 @@ def frame_decode_options(ffmpeg: str, source: str) -> tuple[str, ...]:
     ffprobe = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
     try:
         from . import media_io
-        is_local = getattr(media_io, "is_local_non_fuse", None)
-        if callable(is_local) and is_local(source):
-            stat = os.stat(source)
-        else:
-            stat = media_io.file_stat(source, timeout=5)
+        stat = media_io.file_stat(source, timeout=5)
         if ffprobe.is_file():
             codec = _frame_codec(str(ffprobe), source, stat.st_size, stat.st_mtime_ns)
     except OSError:

@@ -529,9 +529,13 @@ class TestPlanningTests(unittest.TestCase):
                 self.assertTrue(ci_plan.plan('pull_request', [f'resources/locales/{language}/navigation.json'])['browser'])
         self.assertTrue(ci_plan.plan('pull_request', [*returned, 'frontend/src/i18n/index.ts'])['browser'])
         # 前端静态导入哪些语言，哪些语言的改动就要过浏览器回归。
-        index = (runner.ROOT / 'frontend/src/i18n/index.ts').read_text(encoding='utf-8')
-        imported = {line.split('resources/locales/', 1)[1].split('/', 1)[0]
-                    for line in index.splitlines() if line.startswith('import ') and 'resources/locales/' in line}
+        i18n_dir = runner.ROOT / 'frontend/src/i18n'
+        imported = {
+            line.split('resources/locales/', 1)[1].split('/', 1)[0]
+            for path in sorted(i18n_dir.glob('*.ts'))
+            for line in path.read_text(encoding='utf-8').splitlines()
+            if line.startswith('import ') and 'resources/locales/' in line
+        }
         self.assertEqual(imported, set(ci_plan.BUNDLED_LOCALES))
 
     def test_a_reused_mainline_run_needs_no_test_jobs_but_still_rejects_failures(self):

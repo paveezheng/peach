@@ -63,18 +63,6 @@ ACTIVITY_TABLES = ("asset", "asset_preference", "watch_queue")
 #: 影响搜索实体别名/检索词/事务所倒排的表（仅搜索与补全惰性加载）。
 SEARCH_ENTITY_TABLES = ("entity", "entity_alias", "entity_search_term", "entity_membership")
 
-#: `catalog_rules._edition_evidence` 实际检查的全部 8 个版次标签（小写归一）。
-EDITION_EVIDENCE_TAGS = (
-    "ai去码",
-    "无码破解",
-    "无码流出",
-    "无码",
-    "中文字幕",
-    "内嵌字幕",
-    "外挂字幕",
-    "中字",
-)
-
 _FIRST_SEEN_UTC_SQL = (
     "CASE WHEN a.first_seen GLOB '????-??-?? ??:??:??' "
     "THEN strftime('%Y-%m-%dT%H:%M:%SZ',a.first_seen,'utc') ELSE a.first_seen END"
