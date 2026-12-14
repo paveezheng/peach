@@ -325,6 +325,13 @@ body[data-wall-open] :is(body>header,[data-network-banner],#drawer,#main,#catalo
   opacity:.45; transform:scale(1.18); filter:blur(23px) saturate(.72);
   mask-image:linear-gradient(#000 10%,#0008 55%,transparent 100%);
 }
+.peach-react [data-wall-detail-wash] [data-media-pic][data-wash-blur="baked"] {
+  filter:none;
+  background:var(--wall-wash-blur) center / cover no-repeat;
+}
+.peach-react [data-wall-detail-wash] [data-media-pic][data-wash-blur="baked"] [data-media-art] {
+  visibility:hidden;
+}
 .peach-react [data-video-wall] [data-wall-detail-wash] [data-media-art] > img { object-fit:cover; }
 .peach-react [data-wall-detail-heading] { display:grid; gap:7px; }
 .peach-react [data-wall-code] {

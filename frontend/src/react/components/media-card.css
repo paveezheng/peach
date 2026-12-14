@@ -62,6 +62,13 @@
   grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--tile)), 1fr));
   gap: 24px;
 }
+/* 分块跳过视口外整段卡片：四周各留 16px 内边距再负边距收回，完整保护 8px 悬停光晕与 -7px 叠层纸边。 */
+.peach-react [data-media-chunk] {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--chunk-block-size, 1200px);
+  margin: -16px;
+  padding: 16px;
+}
 /* 同一网格行里的卡片共享完整高度。 */
 .peach-react [data-media-grid] > [data-media-card] { align-self: stretch; }
 /* 详情页接着看那一排：岛根挂在作品详情的横排 `[data-related-row]` 里，卡片在这一层横着排，卡距同那一排。 */
@@ -82,7 +89,19 @@
   background: transparent;
   cursor: pointer;
   transform-origin: center;
-  transition: transform .18s ease, filter .18s ease, background-color .15s ease, box-shadow .15s ease;
+  transition: transform .18s ease, filter .18s ease;
+}
+/* 悬停面落在独立伪元素上，悬停与移出只过渡合成线程 `opacity`，零逐帧 `box-shadow` 重绘。 */
+.peach-react [data-media-card]::before {
+  content: "";
+  position: absolute;
+  inset: -8px;
+  z-index: 0;
+  border-radius: calc(var(--radius-surface) + 8px);
+  background: var(--card-hover-fill, var(--media-hover, var(--color-background-primary-hover)));
+  opacity: var(--card-hover-active, 0);
+  pointer-events: none;
+  transition: opacity .15s ease;
 }
 /* 媒体库来源色是常驻底色，同一媒体库的卡常常整排相邻。淡色和悬停面一样往卡片盒外铺 8px，
  * 头像、标签离色块边留出 8px；网格行距、列距都是 24px，相邻两张有色卡之间仍隔 8px 页面底色，
@@ -90,17 +109,20 @@
 .peach-react [data-media-card][data-library]:not([data-pending-delete], [data-variant="resource"]) {
   --library-surface: color-mix(in oklab, var(--library-color) 9%, transparent);
   --library-hover: color-mix(in oklab, var(--library-color) 15%, transparent);
+  --library-hover-delta: color-mix(in oklab, var(--library-color) 6.6%, transparent);
   background: var(--library-surface);
   box-shadow: 0 0 0 8px var(--library-surface);
 }
 [data-theme="dark"] .peach-react [data-media-card][data-library] {
   --library-surface: color-mix(in oklab, var(--library-color) 13%, transparent);
   --library-hover: color-mix(in oklab, var(--library-color) 20%, transparent);
+  --library-hover-delta: color-mix(in oklab, var(--library-color) 8.05%, transparent);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) .peach-react [data-media-card][data-library] {
     --library-surface: color-mix(in oklab, var(--library-color) 13%, transparent);
     --library-hover: color-mix(in oklab, var(--library-color) 20%, transparent);
+    --library-hover-delta: color-mix(in oklab, var(--library-color) 8.05%, transparent);
   }
 }
 .peach-react [data-media-card][data-variant="short"] { flex: none; width: 214px; }
@@ -111,14 +133,18 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
  * 写 `--media-hover`，卡片读它；没写的地方落回全站悬停面。 */
 .peach-react [data-media-card]:is(:hover, :has(:focus-visible)) {
   --card-hover-surface: var(--media-hover, var(--color-background-primary-hover));
+  --card-hover-fill: var(--card-hover-surface);
 }
 .peach-react [data-media-card][data-library]:not([data-pending-delete], [data-variant="resource"]):is(:hover, :has(:focus-visible)) {
   --card-hover-surface: var(--library-hover);
+  --card-hover-fill: var(--library-hover-delta);
 }
 .peach-react [data-media-card]:is(:hover, :has(:focus-visible)):not(:where(:has([data-media-meta] :is(a[href], button):not([data-media-title], [data-open]):is(:hover, :focus-visible)))) {
   --card-hover-active: 1;
-  background: var(--card-hover-surface);
-  box-shadow: 0 0 0 8px var(--card-hover-surface);
+  box-shadow: 0 0 0 8px transparent;
+}
+.peach-react [data-media-card][data-library]:not([data-pending-delete], [data-variant="resource"]):is(:hover, :has(:focus-visible)):not(:where(:has([data-media-meta] :is(a[href], button):not([data-media-title], [data-open]):is(:hover, :focus-visible)))) {
+  box-shadow: 0 0 0 8px var(--library-surface);
 }
 /* 稍后看与已标记是个人状态，和来源色分开：封面左下角各一枚带色图标，两枚可以同时出现。
  * 鼠标不在卡上时也一直显示；颜色之外还有字形，不靠颜色单独分辨。 */
@@ -147,9 +173,9 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
 .peach-react [data-media-status] [data-status="later"] { color: var(--color-sky-500); }
 .peach-react [data-media-status] [data-status="flagged"] { color: var(--color-rose-500); }
 .peach-react [data-media-card]:hover:not(:has([data-media-meta] :is(a[href], button):not([data-media-title], [data-open]):hover)) [data-media-pic] { filter: saturate(.9) brightness(.94); }
-.peach-react [data-select-mode] [data-media-card] { cursor: default; user-select: none; }
-.peach-react [data-select-mode] :is([data-media-open], [data-media-preview], [data-media-later], [data-media-seek]),
-.peach-react [data-select-mode] :is([data-media-later], [data-media-seek]) button { pointer-events: none !important; }
+.peach-react :is([data-select-mode] [data-media-card], [data-media-card][data-select-mode]) { cursor: default; user-select: none; }
+.peach-react :is([data-select-mode], [data-media-card][data-select-mode]) :is([data-media-open], [data-media-preview], [data-media-later], [data-media-seek]),
+.peach-react :is([data-select-mode], [data-media-card][data-select-mode]) :is([data-media-later], [data-media-seek]) button { pointer-events: none !important; }
 @media (hover: hover) and (pointer: fine) {
   .peach-react [data-media-card][data-longhover] { z-index: 8; transform: translateY(-7px) scale(1.065); filter: brightness(1.04); }
 }
@@ -209,15 +235,18 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
 }
 
 /* ── 封面格 ──
- * 圆角只在最外面裁一次：`clip-path` 配一层满格的矩形蒙版，格子里的黑底、封面、悬停视频和模糊衬底
- * 先合成一张再按 `--pic-radius` 切。格子本身不写 `border-radius`，`overflow` 与 `content-visibility`
- * 的裁切就只是矩形：按圆角裁的话每一层各切一次，抗锯齿那一圈里底下的黑会透上来，浅色封面四角就是
- * 一圈灰黑边。光有 `clip-path` 不够，没有蒙版时 Chrome 照样逐层切。 */
+ * 空闲卡片直接由原生 `border-radius + overflow: clip` 裁圆角，零离屏 RenderPass：图就绪后容器底转透明，
+ * 封面本身无冗余 `#000` 底，浅色四角不透黑边。仅在悬停预览或微光淡出等多层混合帧按需启用单次蒙版裁切。 */
 .peach-react :is([data-media-pic], [data-mix-cover]) {
   --pic-radius: var(--radius-surface);
   /* 左上角标、右上分卷徽标与右下时长离格边 6px，圆角与格子同心。 */
   --pic-badge-inset: 6px;
   --pic-inner-radius: calc(var(--pic-radius) - var(--pic-badge-inset));
+  border-radius: var(--pic-radius);
+  overflow: clip;
+}
+.peach-react :is([data-previewing], [data-longhover]) [data-media-pic],
+.peach-react [data-media-pic][data-art-fading] {
   clip-path: inset(0 round var(--pic-radius));
   mask-image: linear-gradient(#000 0 0);
 }
@@ -226,18 +255,27 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
+  overflow: clip;
   aspect-ratio: var(--card-ratio, 16 / 9);
   background: var(--color-background-quaternary-default);
 }
-/* 传统正封的比例留白复用共享封面取景写入的同图补底；无补底图的卡片不生成 `filter: blur(26px)` 伪元素层。 */
-.peach-react [data-media-pic]:is([data-cover-blur], [style*="--cover-blur"])::before {
+.peach-react [data-media-pic][data-art-ready]:not([data-letterbox]) {
+  background: transparent;
+}
+.peach-react [data-media-pic][data-letterbox] {
+  background: #000;
+}
+/* 传统正封的比例留白复用共享封面取景写入的同图补底；已预烘焙 48×27 模糊图免去逐帧 `filter: blur(26px)`。 */
+.peach-react [data-media-pic][data-cover-blur]::before {
   content: "";
   position: absolute;
   inset: -8%;
   pointer-events: none;
   background: var(--cover-blur, none) center / cover no-repeat;
   filter: blur(26px) brightness(.5);
+}
+.peach-react [data-media-pic][data-cover-blur="baked"]::before {
+  filter: none;
 }
 .peach-react [data-media-card][data-selected] [data-media-pic]::after {
   content: "";
@@ -261,8 +299,8 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
 }
 /* 远程封面取不到时由 `data-drop` 换上的占位字，与「无封面」一样排在格子正中。 */
 .peach-react [data-media-art] > .media-nopic { position: absolute; inset: 0; display: grid; place-items: center; }
-/* 悬停预览：本地源是分段跳播的视频，远端源是接触印相格子的扫视图，都由壳插进封面格，
- * 不透明黑底盖掉下面的封面。 */
+/* 悬停预览：本地源是分段跳播的视频，远端源是接触印相格子的扫视图，仅视频与扫视图保留黑底，
+ * 静态封面图不叠冗余 `#000` 以避免原生圆角边缘透黑。 */
 .peach-react [data-media-pic] > :is(video, img) {
   position: absolute;
   inset: 0;
@@ -270,9 +308,8 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
   width: 100%;
   height: 100%;
   object-fit: contain;
-  background: #000;
 }
-.peach-react [data-media-pic] > video { opacity: 0; transition: opacity .2s; }
+.peach-react [data-media-pic] > video { background: #000; opacity: 0; transition: opacity .2s; }
 .peach-react [data-media-pic] > video[data-playing] { opacity: 1; }
 /* 竖屏格一律 9:16（`media-card.tsx` 的 `PORTRAIT_RATIO`），而九宫格切出来的视频海报是 480×850～876，
  * 比例差 0.5%～3%。contain 会沿短的那一轴留下 0.5–3px 的黑底，落点又随竖屏带插在哪一行而带小数，
@@ -398,7 +435,7 @@ html[class~=board-high-contrast] :is(.peach-react, [data-feed-selection]) :is([d
   transition: opacity .15s ease;
 }
 /* 勾选圆亮出来时占住右上角那 26px：分卷与版本徽标往左让开，「128 卷」不被圆盖住。 */
-.peach-react :is([data-select-mode] [data-media-group], [data-media-card][data-selected] [data-media-group]) { right: 44px; }
+.peach-react :is([data-select-mode] [data-media-group], [data-media-card]:is([data-select-mode], [data-selected]) [data-media-group]) { right: 44px; }
 .peach-react [data-media-scrub] {
   position: absolute;
   right: 0;
@@ -445,7 +482,7 @@ html[class~=board-high-contrast] :is(.peach-react, [data-feed-selection]) :is([d
 }
 .peach-react [data-media-overlay-action]:hover { background: rgb(0 0 0 / .65); color: white; }
 .peach-react [data-media-overlay-action]:focus-visible { outline: 2px solid var(--color-border-focus-ring); outline-offset: 2px; }
-.peach-react :is([data-select-mode] [data-media-check], [data-media-card][data-selected] [data-media-check]),
+.peach-react :is([data-select-mode] [data-media-check], [data-media-card]:is([data-select-mode], [data-selected]) [data-media-check]),
 [data-feed-selection][data-rectangle-select] [data-media-check] { display: grid; }
 :is(.peach-react :is([data-media-card], [data-photo-cell])[data-selected], [data-feed-selection] [data-feed-selected],
   [data-rectangle-hit]) [data-media-check] {
@@ -483,6 +520,7 @@ body[data-density="dense"] .peach-react :is([data-media-trash-mark], [data-media
   opacity: .68;
 }
 .peach-react [data-pending-delete] [data-media-pic]::before { filter: blur(26px) grayscale(.9) brightness(.27); opacity: .68; }
+.peach-react [data-pending-delete] [data-media-pic][data-cover-blur="baked"]::before { filter: grayscale(.9) brightness(.54); opacity: .68; }
 
 /* 角标里的字形：描边线稿，尺寸按位置给。 */
 .peach-react [data-media-card] :is([data-media-check], [data-media-trash-mark], [data-media-later], [data-media-seek], [data-media-glyph], [data-media-kind-glyph]) svg {

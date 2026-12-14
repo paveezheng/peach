@@ -12,9 +12,287 @@ import { faceSourceScale, markClamp, nativeImageFit } from './native-image';
 
 const devicePixels = () => window.devicePixelRatio || 1;
 const AVATAR_STYLE_PROPS = ['position', 'right', 'bottom', 'left', 'top', 'width', 'height', 'max-width', 'max-height'] as const;
+const ARTWORK_PIC_IMAGES = '.pic>img.poster,[data-media-art]>img,[data-media-pic]>img:not(.ui-hvframes),[data-mix-item-pic]>img';
+const CARD_ART_SKIP_ANCESTORS = '#toasts,[data-overlay-track],[data-glass-backdrop],[data-glass-refract],[data-glass-drift],.glowlayer,svg,[role="tooltip"],[data-card-selection-rectangle],#boardLibraryMenu,#boardGlowMenu';
 
 /** 触发封面派生档升级的缩放门槛：高于此倍率（设备像素 / 源像素）才往上换一档，避免轻微放大反复重下。 */
 export const COVER_UPGRADE_SCALE = 1.35;
+
+const BLUR_LRU_MAX = 256;
+const bakedBlurCache = new Map<string, string>();
+const bakedBlurInFlight = new Map<string, Promise<string | null>>();
+
+interface BlurSurface {
+  canvas: HTMLCanvasElement | OffscreenCanvas;
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+}
+
+const blurSurfacePool = new Map<string, BlurSurface | null>();
+
+/** 计算 3 遍盒式模糊近似高斯 σ 的整数盒宽（Peter Kovesi 最优分解，PSNR > 50 dB）。 */
+export function boxesForGauss(sigma: number, passes = 3): number[] {
+  if (!(sigma > 0) || passes <= 0) return Array.from({ length: Math.max(0, passes) }, () => 1);
+  const wIdeal = Math.sqrt((12 * sigma * sigma) / passes + 1);
+  let wl = Math.floor(wIdeal);
+  if (wl % 2 === 0) wl--;
+  const wu = wl + 2;
+  const mIdeal = (12 * sigma * sigma - passes * wl * wl - 4 * passes * wl - 3 * passes) / (-4 * wl - 4);
+  const m = Math.round(mIdeal);
+  const sizes: number[] = [];
+  for (let i = 0; i < passes; i++) sizes.push(Math.max(1, i < m ? wl : wu));
+  return sizes;
+}
+
+function boxBlurHorizontal(src: Float32Array, dst: Float32Array, w: number, h: number, radius: number): void {
+  const iarr = 1 / (radius + radius + 1);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let ti = row * 3;
+    let li = row * 3;
+    let ri = (row + Math.min(w - 1, radius)) * 3;
+    const fv0 = src[ti]!, fv1 = src[ti + 1]!, fv2 = src[ti + 2]!;
+    const lvIdx = (row + w - 1) * 3;
+    const lv0 = src[lvIdx]!, lv1 = src[lvIdx + 1]!, lv2 = src[lvIdx + 2]!;
+    let val0 = (radius + 1) * fv0, val1 = (radius + 1) * fv1, val2 = (radius + 1) * fv2;
+    for (let j = 0; j < radius; j++) {
+      const idx = (row + Math.min(w - 1, j)) * 3;
+      val0 += src[idx]!; val1 += src[idx + 1]!; val2 += src[idx + 2]!;
+    }
+    for (let x = 0; x <= radius && x < w; x++) {
+      val0 += src[ri]! - fv0; val1 += src[ri + 1]! - fv1; val2 += src[ri + 2]! - fv2;
+      dst[ti] = val0 * iarr; dst[ti + 1] = val1 * iarr; dst[ti + 2] = val2 * iarr;
+      ti += 3;
+      if (x + radius + 1 < w) ri += 3;
+    }
+    for (let x = radius + 1; x < w - radius; x++) {
+      val0 += src[ri]! - src[li]!; val1 += src[ri + 1]! - src[li + 1]!; val2 += src[ri + 2]! - src[li + 2]!;
+      dst[ti] = val0 * iarr; dst[ti + 1] = val1 * iarr; dst[ti + 2] = val2 * iarr;
+      li += 3; ri += 3; ti += 3;
+    }
+    for (let x = Math.max(radius + 1, w - radius); x < w; x++) {
+      const leftIdx = x - radius - 1 >= 0 ? (row + x - radius - 1) * 3 : row * 3;
+      val0 += lv0 - src[leftIdx]!; val1 += lv1 - src[leftIdx + 1]!; val2 += lv2 - src[leftIdx + 2]!;
+      dst[ti] = val0 * iarr; dst[ti + 1] = val1 * iarr; dst[ti + 2] = val2 * iarr;
+      ti += 3;
+    }
+  }
+}
+
+function boxBlurVertical(src: Float32Array, dst: Float32Array, w: number, h: number, radius: number): void {
+  const iarr = 1 / (radius + radius + 1);
+  const stride = w * 3;
+  for (let x = 0; x < w; x++) {
+    let ti = x * 3;
+    let li = ti;
+    let ri = (Math.min(h - 1, radius) * w + x) * 3;
+    const fv0 = src[ti]!, fv1 = src[ti + 1]!, fv2 = src[ti + 2]!;
+    const lvIdx = ((h - 1) * w + x) * 3;
+    const lv0 = src[lvIdx]!, lv1 = src[lvIdx + 1]!, lv2 = src[lvIdx + 2]!;
+    let val0 = (radius + 1) * fv0, val1 = (radius + 1) * fv1, val2 = (radius + 1) * fv2;
+    for (let j = 0; j < radius; j++) {
+      const idx = (Math.min(h - 1, j) * w + x) * 3;
+      val0 += src[idx]!; val1 += src[idx + 1]!; val2 += src[idx + 2]!;
+    }
+    for (let y = 0; y <= radius && y < h; y++) {
+      val0 += src[ri]! - fv0; val1 += src[ri + 1]! - fv1; val2 += src[ri + 2]! - fv2;
+      dst[ti] = val0 * iarr; dst[ti + 1] = val1 * iarr; dst[ti + 2] = val2 * iarr;
+      ti += stride;
+      if (y + radius + 1 < h) ri += stride;
+    }
+    for (let y = radius + 1; y < h - radius; y++) {
+      val0 += src[ri]! - src[li]!; val1 += src[ri + 1]! - src[li + 1]!; val2 += src[ri + 2]! - src[li + 2]!;
+      dst[ti] = val0 * iarr; dst[ti + 1] = val1 * iarr; dst[ti + 2] = val2 * iarr;
+      li += stride; ri += stride; ti += stride;
+    }
+    for (let y = Math.max(radius + 1, h - radius); y < h; y++) {
+      const topIdx = ((Math.max(0, y - radius - 1)) * w + x) * 3;
+      val0 += lv0 - src[topIdx]!; val1 += lv1 - src[topIdx + 1]!; val2 += lv2 - src[topIdx + 2]!;
+      dst[ti] = val0 * iarr; dst[ti + 1] = val1 * iarr; dst[ti + 2] = val2 * iarr;
+      ti += stride;
+    }
+  }
+}
+
+/** 确定性 3 遍可分离高斯近似模糊 + 亮度/饱和度滤镜（兼容全部浏览器与离线单测，零跨引擎差异）。 */
+export function bakeBlurRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  sigma: number,
+  options: { brightness?: number; saturate?: number } = {},
+): Uint8ClampedArray {
+  const count = width * height;
+  if (count <= 0) return rgba;
+  const bufA = new Float32Array(count * 3);
+  const bufB = new Float32Array(count * 3);
+  for (let i = 0, j = 0; i < count; i++, j += 3) {
+    const p = i * 4;
+    bufA[j] = rgba[p]!;
+    bufA[j + 1] = rgba[p + 1]!;
+    bufA[j + 2] = rgba[p + 2]!;
+  }
+  const boxes = boxesForGauss(sigma, 3);
+  for (const box of boxes) {
+    const radius = (box - 1) >> 1;
+    if (radius <= 0) continue;
+    boxBlurHorizontal(bufA, bufB, width, height, radius);
+    boxBlurVertical(bufB, bufA, width, height, radius);
+  }
+  const brightness = options.brightness ?? 1;
+  const s = options.saturate ?? 1;
+  const useSat = Math.abs(s - 1) > 1e-4;
+  // W3C Filter Effects Level 1 saturate(s) 矩阵系数。
+  const m00 = 0.213 + 0.787 * s, m01 = 0.715 - 0.715 * s, m02 = 0.072 - 0.072 * s;
+  const m10 = 0.213 - 0.213 * s, m11 = 0.715 + 0.285 * s, m12 = 0.072 - 0.072 * s;
+  const m20 = 0.213 - 0.213 * s, m21 = 0.715 - 0.715 * s, m22 = 0.072 + 0.928 * s;
+  for (let i = 0, j = 0; i < count; i++, j += 3) {
+    let r = bufA[j]!, g = bufA[j + 1]!, b = bufA[j + 2]!;
+    if (useSat) {
+      const nr = m00 * r + m01 * g + m02 * b;
+      const ng = m10 * r + m11 * g + m12 * b;
+      const nb = m20 * r + m21 * g + m22 * b;
+      r = nr; g = ng; b = nb;
+    }
+    const p = i * 4;
+    rgba[p] = Math.max(0, Math.min(255, Math.round(r * brightness)));
+    rgba[p + 1] = Math.max(0, Math.min(255, Math.round(g * brightness)));
+    rgba[p + 2] = Math.max(0, Math.min(255, Math.round(b * brightness)));
+    rgba[p + 3] = 255;
+  }
+  return rgba;
+}
+
+function getCachedBlur(key: string): string | null {
+  const hit = bakedBlurCache.get(key);
+  if (!hit) return null;
+  bakedBlurCache.delete(key);
+  bakedBlurCache.set(key, hit);
+  return hit;
+}
+
+function putCachedBlur(key: string, url: string): void {
+  const existing = bakedBlurCache.get(key);
+  if (existing && existing !== url && existing.startsWith('blob:')) URL.revokeObjectURL(existing);
+  bakedBlurCache.delete(key);
+  bakedBlurCache.set(key, url);
+  while (bakedBlurCache.size > BLUR_LRU_MAX) {
+    const oldestKey = bakedBlurCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = bakedBlurCache.get(oldestKey);
+    bakedBlurCache.delete(oldestKey);
+    if (evicted?.startsWith('blob:')) URL.revokeObjectURL(evicted);
+  }
+}
+
+/** 释放所有烘焙模糊补底缓存并回收对应 `blob:` URL。 */
+export function clearBakedBlurCache(): void {
+  for (const url of bakedBlurCache.values()) {
+    if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+  }
+  bakedBlurCache.clear();
+  bakedBlurInFlight.clear();
+  blurSurfacePool.clear();
+}
+
+/** 当前 LRU 缓存中的烘焙模糊贴图数量（用于验证缓存上限与回收）。 */
+export function getBakedBlurCacheSize(): number {
+  return bakedBlurCache.size;
+}
+
+function acquireBlurSurface(width: number, height: number): BlurSurface | null {
+  const key = `${width}x${height}`;
+  if (blurSurfacePool.has(key)) return blurSurfacePool.get(key) ?? null;
+  let surface: BlurSurface | null = null;
+  try {
+    if (typeof OffscreenCanvas === 'function' && typeof OffscreenCanvas.prototype.convertToBlob === 'function'
+      && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) surface = { canvas, ctx };
+    }
+  } catch { /* 回退到 DOM canvas */ }
+  if (!surface && typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (ctx) surface = { canvas, ctx };
+  }
+  blurSurfacePool.set(key, surface);
+  return surface;
+}
+
+function encodeSurfaceToUrl(surface: BlurSurface): Promise<string | null> {
+  const { canvas } = surface;
+  if (typeof OffscreenCanvas === 'function' && canvas instanceof OffscreenCanvas) {
+    return canvas.convertToBlob({ type: 'image/webp', quality: 0.82 })
+      .catch(() => canvas.convertToBlob({ type: 'image/png' }))
+      .then(blob => (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') ? URL.createObjectURL(blob) : null)
+      .catch(() => null);
+  }
+  const htmlCanvas = canvas as HTMLCanvasElement;
+  if (typeof htmlCanvas.toBlob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    return new Promise<string | null>(resolve => {
+      try {
+        htmlCanvas.toBlob(blob => {
+          if (blob) { resolve(URL.createObjectURL(blob)); return; }
+          try { resolve(htmlCanvas.toDataURL('image/png')); } catch { resolve(null); }
+        }, 'image/webp', 0.82);
+      } catch {
+        try { resolve(htmlCanvas.toDataURL('image/png')); } catch { resolve(null); }
+      }
+    });
+  }
+  try { return Promise.resolve(htmlCanvas.toDataURL('image/png')); } catch { return Promise.resolve(null); }
+}
+
+function requestBakedBlur(
+  img: HTMLImageElement,
+  key: string,
+  width: number,
+  height: number,
+  sigma: number,
+  options: { brightness?: number; saturate?: number },
+): Promise<string | null> {
+  const cached = getCachedBlur(key);
+  if (cached) return Promise.resolve(cached);
+  const inFlight = bakedBlurInFlight.get(key);
+  if (inFlight) return inFlight;
+  if (!img.naturalWidth || !img.naturalHeight) return Promise.resolve(null);
+  const surface = acquireBlurSurface(width, height);
+  if (!surface) return Promise.resolve(null);
+  const { ctx } = surface;
+  try {
+    const natW = img.naturalWidth, natH = img.naturalHeight;
+    const srcRatio = natW / natH, dstRatio = width / height;
+    let sx = 0, sy = 0, sw = natW, sh = natH;
+    if (srcRatio > dstRatio) {
+      sw = natH * dstRatio;
+      sx = (natW - sw) / 2;
+    } else if (srcRatio < dstRatio) {
+      sh = natW / dstRatio;
+      sy = (natH - sh) / 2;
+    }
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, width, height);
+    const frame = ctx.getImageData(0, 0, width, height);
+    bakeBlurRgba(frame.data, width, height, sigma, options);
+    ctx.putImageData(frame, 0, 0);
+  } catch {
+    // 跨源未授权画布污染时静默回退到原 CSS 滤镜。
+    return Promise.resolve(null);
+  }
+  const job = encodeSurfaceToUrl(surface).then(url => {
+    bakedBlurInFlight.delete(key);
+    if (url) putCachedBlur(key, url);
+    return url;
+  }, () => {
+    bakedBlurInFlight.delete(key);
+    return null;
+  });
+  bakedBlurInFlight.set(key, job);
+  return job;
+}
 
 const isGridCardImage = (img: HTMLImageElement): boolean =>
   Boolean(img.closest('[data-media-card],[data-mix-card],.card'));
@@ -97,6 +375,7 @@ export function coverAnchor(img: HTMLImageElement, ratio?: number): void {
   if (pic) {
     pic.style.removeProperty('--cover-blur');
     delete pic.dataset.coverBlur;
+    delete pic.dataset.coverBlurSrc;
   }
   if (!r) return;
   img.classList.remove('panel');
@@ -167,13 +446,48 @@ export function posterPanel(img: HTMLImageElement, ratio: number): void {
     && Math.abs(panelAspect / ratio - 1) > .02) coverBackdrop(img);
 }
 
-/** 传统正封的留白使用同图模糊补底，优先复用已加载的派生档。 */
+/** 传统正封的留白使用预烘焙 48×27 模糊补底（跨源或无画布时无缝回退到原 CSS 模糊滤镜）。 */
 function coverBackdrop(img: HTMLImageElement): void {
-  const src = (img.dataset.thumbSrc || img.currentSrc || img.src).replace(/"/g, '%22');
+  const rawSrc = img.dataset.thumbSrc || img.currentSrc || img.src;
+  const src = rawSrc.replace(/"/g, '%22');
   const pic = img.closest<HTMLElement>('.pic,[data-media-pic]');
   if (!pic) return;
+  const key = `cover:${rawSrc}`;
+  pic.dataset.coverBlurSrc = rawSrc;
+  const cached = getCachedBlur(key);
+  if (cached) {
+    pic.style.setProperty('--cover-blur', `url("${cached}")`);
+    pic.dataset.coverBlur = 'baked';
+    return;
+  }
   pic.style.setProperty('--cover-blur', `url("${src}")`);
   pic.dataset.coverBlur = '';
+  void requestBakedBlur(img, key, 48, 27, 2.9, { brightness: 0.5, saturate: 1 }).then(url => {
+    if (!url || !pic.isConnected || pic.dataset.coverBlurSrc !== rawSrc) return;
+    pic.style.setProperty('--cover-blur', `url("${url}")`);
+    pic.dataset.coverBlur = 'baked';
+  });
+}
+
+/** 播放墙详情顶部背景洗色：预烘焙 32×32 低分辨率模糊，消除大尺寸 CSS `filter: blur(23px)`。 */
+function bakeWallDetailWash(img: HTMLImageElement): void {
+  const washPic = img.closest<HTMLElement>('[data-wall-detail-wash] [data-media-pic]');
+  if (!washPic || !img.naturalWidth || !img.naturalHeight) return;
+  const rawSrc = img.dataset.thumbSrc || img.currentSrc || img.src;
+  const key = `wash:${rawSrc}`;
+  washPic.dataset.washBlurSrc = rawSrc;
+  const cached = getCachedBlur(key);
+  if (cached) {
+    washPic.style.setProperty('--wall-wash-blur', `url("${cached}")`);
+    washPic.dataset.washBlur = 'baked';
+    return;
+  }
+  delete washPic.dataset.washBlur;
+  void requestBakedBlur(img, key, 32, 32, 2.5, { brightness: 1, saturate: 0.72 }).then(url => {
+    if (!url || !washPic.isConnected || washPic.dataset.washBlurSrc !== rawSrc) return;
+    washPic.style.setProperty('--wall-wash-blur', `url("${url}")`);
+    washPic.dataset.washBlur = 'baked';
+  });
 }
 
 /** 这一格现在显示的是装好的竖版正封吗：地址带 `front=1`。 */
@@ -259,6 +573,8 @@ export function watchPendingImages(node: Element): void {
     if (!(img as HTMLImageElement).complete && img.parentElement) {
       img.parentElement.classList.add('imgwait'); pendingSince.set(img.parentElement, performance.now());
       gateSweep(img.parentElement);
+      const pic = img.closest<HTMLElement>('.pic,[data-media-pic],[data-mix-item-pic]');
+      if (pic) { delete pic.dataset.artReady; delete pic.dataset.letterbox; }
     }
   }
 }
@@ -270,10 +586,13 @@ export function settleImage(img: HTMLImageElement): void {
   releaseSweep(box);
   if (performance.now() - (pendingSince.get(box) ?? NaN) < SKELETON_REVEAL_DELAY) { box.classList.remove('imgwait'); return; }
   box.classList.replace('imgwait', 'ui-imgdone');
+  const pic = img.closest<HTMLElement>('.pic,[data-media-pic],[data-mix-item-pic]');
+  if (pic) pic.dataset.artFading = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
   const drop = (event?: Event) => {
     if (event && (event.target !== box || (event as TransitionEvent).pseudoElement !== '::after')) return;
     box.removeEventListener('transitionend', drop); clearTimeout(timer); box.classList.remove('ui-imgdone');
+    if (pic) delete pic.dataset.artFading;
   };
   box.addEventListener('transitionend', drop);
   // 兜底：面板藏在后台或动效归零时 `transitionend` 不会来。
@@ -296,6 +615,8 @@ function applyFitNative(img: HTMLImageElement, { box, width: boxW, height: boxH 
   box.dataset.nativeClamp = String(!!clamp);
   if (clamp) {
     box.dataset.nativeSmall = 'false';
+    delete box.dataset.markBlur;
+    delete box.dataset.markBlurSrc;
     box.style.setProperty('--markw', clamp.width + 'px');
     box.style.setProperty('--markh', clamp.height + 'px');
     box.style.setProperty('--markbg', 'none');
@@ -306,23 +627,71 @@ function applyFitNative(img: HTMLImageElement, { box, width: boxW, height: boxH 
   box.dataset.nativeSmall = String(small);
   box.style.setProperty('--markw', small ? width + 'px' : '100%');
   box.style.setProperty('--markh', small ? height + 'px' : '100%');
-  const src = (img.currentSrc || img.src).replace(/"/g, '%22');
-  box.style.setProperty('--markbg', small ? `url("${src}")` : 'none');
+  if (!small) {
+    delete box.dataset.markBlur;
+    delete box.dataset.markBlurSrc;
+    box.style.setProperty('--markbg', 'none');
+    return;
+  }
+  const rawSrc = img.currentSrc || img.src;
+  const src = rawSrc.replace(/"/g, '%22');
+  const key = `mark:${rawSrc}`;
+  box.dataset.markBlurSrc = rawSrc;
+  const cached = getCachedBlur(key);
+  if (cached) {
+    box.style.setProperty('--markbg', `url("${cached}")`);
+    box.dataset.markBlur = 'baked';
+    return;
+  }
+  delete box.dataset.markBlur;
+  box.style.setProperty('--markbg', `url("${src}")`);
+  void requestBakedBlur(img, key, 32, 32, 2.25, { brightness: 1, saturate: 1.4 }).then(url => {
+    if (!url || !box.isConnected || box.dataset.nativeSmall !== 'true' || box.dataset.markBlurSrc !== rawSrc) return;
+    box.style.setProperty('--markbg', `url("${url}")`);
+    box.dataset.markBlur = 'baked';
+  });
+}
+
+function applyPicReadyState(img: HTMLImageElement, pic: HTMLElement | null, picRatio: number): void {
+  if (!pic || !img.naturalWidth || !img.naturalHeight) return;
+  pic.dataset.artReady = '';
+  const fillsFrame = pic.hasAttribute('data-pic-portrait')
+    || img.classList.contains('cover')
+    || Boolean(img.closest('[data-follow-image],[data-wall-detail-wash]'))
+    || (pic.hasAttribute('data-mix-item-pic') && Boolean(img.closest('[data-media-kind="image"]')));
+  if (fillsFrame) {
+    delete pic.dataset.letterbox;
+    return;
+  }
+  const imgRatio = img.naturalWidth / img.naturalHeight;
+  const letterbox = picRatio > 0 && Math.abs(imgRatio / picRatio - 1) > 0.02;
+  if (letterbox) pic.dataset.letterbox = '';
+  else delete pic.dataset.letterbox;
 }
 
 /* 缓存图插进页面的第一帧就画出来了，`load` 却排在下一个任务里：不在这里先取景，那一帧
    要么藏着（`09-skeleton.css`），要么是几何居中。观察回调是微任务，赶在绘制之前。
    不限于 `PENDING_IMAGES` 那几种框：带脸框的头像散在各页，哪里的都一样要先取景。 */
 export function frameCachedImages(node: Element): void {
-  const framed = 'img.cover,img[data-facebox]';
+  const framed = `img.cover,img[data-facebox],${ARTWORK_PIC_IMAGES}`;
   const found = node.matches(framed) ? [node] : node.querySelectorAll(framed);
+  const seen = new Set<HTMLImageElement>();
   const ready: HTMLImageElement[] = [];
   for (const el of found) {
     const img = el as HTMLImageElement;
-    if (img.complete && img.naturalWidth) ready.push(img);
+    if (img.complete && img.naturalWidth && !seen.has(img)) {
+      seen.add(img);
+      ready.push(img);
+    }
   }
   if (!ready.length) return;
   processFramedBatch(ready, { settle: false, upgrade: false });
+}
+
+/** 显式为新挂载的卡片容器执行微光标记与缓存图取景（供虚拟网格与调用方直接调用）。 */
+export function frameCardArt(root: Element): void {
+  watchPendingImages(root);
+  frameCachedImages(root);
 }
 
 /* 图比框还小时不再拉伸：原尺寸居中摆，空出来的一圈拿同一张图放大模糊补底。
@@ -376,6 +745,8 @@ function processFramedBatch(images: HTMLImageElement[], options: { settle: boole
     fit: FitReading | null;
     coverRatioValue: number;
     faceRect: SizeReading | null;
+    pic: HTMLElement | null;
+    picRatio: number;
   }
   // 阶段 1（纯读）：不写任何样式/类名，集中采集全部容器尺寸与比例。
   const entries: BatchEntry[] = [];
@@ -386,9 +757,15 @@ function processFramedBatch(images: HTMLImageElement[], options: { settle: boole
     const fit = readFitNative(img);
     const coverRatioValue = isCover && img.naturalWidth && img.naturalHeight ? coverRatio(img) : 0;
     const faceRect = isFace && img.parentElement ? img.parentElement.getBoundingClientRect() : null;
-    entries.push({ img, isCover, isFace, fit, coverRatioValue, faceRect });
+    const pic = img.matches(ARTWORK_PIC_IMAGES) ? img.closest<HTMLElement>('.pic,[data-media-pic],[data-mix-item-pic]') : null;
+    const needPicRatio = Boolean(pic && !isCover && img.naturalWidth && img.naturalHeight
+      && !pic.hasAttribute('data-pic-portrait')
+      && !img.closest('[data-follow-image],[data-wall-detail-wash]')
+      && !(pic.hasAttribute('data-mix-item-pic') && img.closest('[data-media-kind="image"]')));
+    const picRatio = needPicRatio ? (pic!.hasAttribute('data-mix-item-pic') ? 16 / 9 : coverRatio(img)) : 0;
+    entries.push({ img, isCover, isFace, fit, coverRatioValue, faceRect, pic, picRatio });
   }
-  // 阶段 2（纯写）：集中落盘微光收尾、原尺寸判定、封面取景与人脸放大。
+  // 阶段 2（纯写）：集中落盘微光收尾、原尺寸判定、封面取景、就绪底色与人脸放大。
   const coverTargets: HTMLImageElement[] = [];
   for (const entry of entries) {
     if (options.settle) settleImage(entry.img);
@@ -399,6 +776,8 @@ function processFramedBatch(images: HTMLImageElement[], options: { settle: boole
     } else if (entry.isFace && entry.faceRect) {
       applyAvatarFrame(entry.img, entry.faceRect);
     }
+    bakeWallDetailWash(entry.img);
+    applyPicReadyState(entry.img, entry.pic, entry.picRatio);
   }
   if (!coverTargets.length) return;
   // 阶段 3（纯读 -> 纯写）：所有封面取景完成后集中量一次显示尺寸，再统一决定是否升级派生档。
@@ -445,13 +824,26 @@ export function installCardArt(): void {
     scheduleLoadFrame(img);
   }, true);
   new MutationObserver(records => {
-    for (const record of records) for (const node of record.addedNodes)
-      if (node.nodeType === Node.ELEMENT_NODE) { watchPendingImages(node as Element); frameCachedImages(node as Element); }
+    for (const record of records) {
+      if (record.target instanceof Element && record.target.closest(CARD_ART_SKIP_ANCESTORS)) continue;
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const el = node as Element;
+        const tag = el.tagName;
+        if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'LINK') continue;
+        if (tag !== 'IMG' && (el.childElementCount === 0 || el.getElementsByTagName('img').length === 0)) continue;
+        frameCardArt(el);
+      }
+    }
   }).observe(document.body, { childList: true, subtree: true });
   // 挂在 document 上，比 body 上那条兜底链先收到：图被摘掉之前框还找得到。兜底链里还有
   // 下一张时微光留着，换上的那张到手才收。
   document.addEventListener('error', event => {
     const img = event.target;
-    if (img instanceof HTMLImageElement && !img.dataset.fallbacks) settleImage(img);
+    if (img instanceof HTMLImageElement && !img.dataset.fallbacks) {
+      settleImage(img);
+      const pic = img.closest<HTMLElement>('.pic,[data-media-pic],[data-mix-item-pic]');
+      if (pic) { delete pic.dataset.artReady; delete pic.dataset.letterbox; }
+    }
   }, true);
 }
