@@ -134,8 +134,12 @@ describe('实体页筛选浮层', () => {
       await page.goto(new URL(PATH, page.url()).href, { waitUntil: 'load' });
       await page.locator('#index [data-skeleton="entity/performer"] .board-filter-frame').waitFor({ timeout: 15_000 });
       const material = await page.locator('#index [data-skeleton] .board-filter-frame').evaluate(node => {
-        const style = getComputedStyle(node);
-        return { image: style.backgroundImage, backdrop: style.backdropFilter, background: style.backgroundColor };
+        const backdrop = node.querySelector(':scope > [data-glass-backdrop][data-active]') ?? node;
+        const surface = node.hasAttribute('data-optic-surface')
+          ? (node.querySelector(':scope > [data-glass-refract]') ?? node)
+          : node;
+        const style = getComputedStyle(surface);
+        return { image: style.backgroundImage, backdrop: getComputedStyle(backdrop).backdropFilter, background: style.backgroundColor };
       });
       assert.notEqual(material.backdrop, 'none');
       assert.notEqual(material.background, 'rgb(0, 0, 0)');

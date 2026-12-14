@@ -39,22 +39,48 @@ export function applyGlassFaces(store: GlowStore = appSettingsStore()): void {
   paintGlassFaces(document.documentElement, store.value.homeGlow);
 }
 
-/** 首页静置后停在当前光斑位置，滚动或操作时从原位置继续。 */
+const DRIFT_LEAF_SELECTOR = '.glowlayer,[data-glass-drift]';
+const DRIFT_FALLBACK_SELECTOR = '[data-glass-pane],[data-sidebar-drawer],.board-filter-frame,.entitycollectionhead,.top .search,.top>.ib';
+const DRIFT_IDLE_ATTRIBUTE = 'data-drift-idle';
+
+/** 首页静置后停在当前光斑位置，滚动或操作时从原位置继续。只标在光斑叶节点上，避免改写 `<html>` 触发全树样式重算。 */
 export function wireHomeGlowIdle(isHome: () => boolean, signal: AbortSignal): () => void {
-  const root = document.documentElement;
-  const idleAttribute = 'data-home-glow-idle';
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let idle = false;
+  const paused = new Set<Element>();
+  const pause = () => {
+    timer = undefined;
+    if (idle) return;
+    idle = true;
+    for (const node of document.querySelectorAll(DRIFT_LEAF_SELECTOR)) {
+      node.setAttribute(DRIFT_IDLE_ATTRIBUTE, '');
+      paused.add(node);
+    }
+    for (const host of document.querySelectorAll(DRIFT_FALLBACK_SELECTOR)) {
+      if (host.querySelector(':scope > [data-glass-drift]')) continue;
+      host.setAttribute(DRIFT_IDLE_ATTRIBUTE, '');
+      paused.add(host);
+    }
+  };
+  const clearIdle = () => {
+    if (!idle) return;
+    idle = false;
+    for (const node of paused) node.removeAttribute(DRIFT_IDLE_ATTRIBUTE);
+    paused.clear();
+  };
   const resume = () => {
     clearTimeout(timer);
-    root.removeAttribute(idleAttribute);
-    if (isHome()) timer = setTimeout(() => root.setAttribute(idleAttribute, ''), 6000);
+    timer = undefined;
+    if (idle) clearIdle();
+    if (isHome()) timer = setTimeout(pause, 6000);
   };
   for (const event of ['pointerdown', 'keydown', 'wheel', 'touchmove']) {
     document.addEventListener(event, resume, { capture: true, passive: true, signal });
   }
   signal.addEventListener('abort', () => {
     clearTimeout(timer);
-    root.removeAttribute(idleAttribute);
+    timer = undefined;
+    clearIdle();
   }, { once: true });
   resume();
   return resume;

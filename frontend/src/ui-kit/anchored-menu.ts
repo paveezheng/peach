@@ -83,13 +83,15 @@ export function wireAnchoredMenu(
     const anchor=toggle.getBoundingClientRect(),width=menu.offsetWidth;
     anchorPosition={left:anchor.left,top:anchor.top};
     if(side&&innerWidth>=640){
+      const maxH=Math.max(0,innerHeight-32);
+      const height=Math.min(menu.offsetHeight,maxH);
       menu.dataset.placement='right';
-      menu.style.maxHeight=Math.max(0,innerHeight-32)+'px';
+      menu.style.maxHeight=maxH+'px';
       /* 贴着触发钮的右缘开，允许压住侧栏剩下的那一段。按侧栏右缘起算的话，展开态下
          触发钮到侧栏边还有两百来像素，菜单和它点开的那个控件之间隔着一片空白，读不出
          是谁弹出来的。 */
       menu.style.left=Math.max(16,Math.min(anchor.right+8,innerWidth-width-16))+'px';
-      menu.style.top=Math.max(16,Math.min(anchor.top,innerHeight-menu.offsetHeight-16))+'px';return;
+      menu.style.top=Math.max(16,Math.min(anchor.top,innerHeight-height-16))+'px';return;
     }
     const top=Math.max(viewportTop(),viewTop+8),bottom=Math.max(top,viewTop+viewHeight-8);
     const below=Math.min(bottom,Math.max(top,anchor.bottom+8));

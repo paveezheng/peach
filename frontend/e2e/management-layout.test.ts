@@ -241,7 +241,11 @@ describe('管理页面容器与骨架', () => {
           const read = (theme: string) => {
             root.dataset.theme = theme;
             root.classList.toggle('dark', theme === 'dark');
-            return [getComputedStyle(document.querySelector('#stats [data-catalog-frame]')!).backgroundColor,
+            const frame = document.querySelector('#stats [data-catalog-frame]')!;
+            const surface = frame.hasAttribute('data-optic-surface')
+              ? (frame.querySelector(':scope > [data-glass-refract]') ?? frame)
+              : frame;
+            return [getComputedStyle(surface).backgroundColor,
               getComputedStyle(document.body).backgroundColor];
           };
           const result = { light: read('light'), dark: read('dark') };

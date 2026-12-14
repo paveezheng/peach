@@ -610,7 +610,8 @@ describe('首页筛选条', () => {
         await page.setViewportSize({ width, height: 844 });
         const glass = await page.locator(`${FILTER} [data-filter-glass]`).evaluate(async element => {
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          const style = getComputedStyle(element);
+          const backdrop = element.querySelector(':scope > [data-glass-backdrop][data-active]') ?? element;
+          const style = getComputedStyle(backdrop);
           return { filter: style.backdropFilter, width: element.getBoundingClientRect().width,
             viewport: document.documentElement.clientWidth };
         });

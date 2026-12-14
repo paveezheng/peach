@@ -112,7 +112,11 @@ export function syncJavImages(root: ParentNode, preference: unknown): void {
        模糊背景挂在卡片上而不是图片上，`removeAttribute('style')` 够不着它。 */
     img.classList.remove('panel');
     img.removeAttribute('style');
-    (img.closest('.pic,[data-media-pic]') as HTMLElement | null)?.style.removeProperty('--cover-blur');
+    const pic = img.closest<HTMLElement>('.pic,[data-media-pic]');
+    if (pic) {
+      pic.style.removeProperty('--cover-blur');
+      delete pic.dataset.coverBlur;
+    }
     if (src && img.getAttribute('src') !== src) {
       delete img.dataset.thumbSrc;
       img.src = src;
@@ -133,7 +137,11 @@ export function relayoutJavImages(root: ParentNode, layout: JavLayout): HTMLImag
     img.classList.toggle('front', layout === 'big');
     img.classList.remove('panel');
     img.removeAttribute('style');
-    (img.closest('.pic,[data-media-pic]') as HTMLElement | null)?.style.removeProperty('--cover-blur');
+    const pic = img.closest<HTMLElement>('.pic,[data-media-pic]');
+    if (pic) {
+      pic.style.removeProperty('--cover-blur');
+      delete pic.dataset.coverBlur;
+    }
     // 装了竖版正封的换一张图：等新图 `load` 再算取景，不进立即重算的那一批。
     const src = coverSource(img, layout === 'big', img.getAttribute('src') || '');
     if (src !== img.getAttribute('src')) {

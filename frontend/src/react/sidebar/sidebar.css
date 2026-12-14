@@ -77,12 +77,14 @@ html>body{padding-left:var(--railW)}
 /* ── Board UI：玻璃与面板 ── */
 [data-sidebar-drawer][data-sidebar-drawer]{--glass-fill:var(--glass-panel-fill)}
 /* 换主题时整页先截一张快照，玻璃在快照里画成实底，免得模糊层闪一下。 */
-html[data-theme-snapshot] :is([data-sidebar-drawer],[data-sidebar-glide]){backdrop-filter:none!important;background-color:var(--ground)!important;transition:none!important}
+html[data-theme-snapshot] :is([data-sidebar-drawer],[data-sidebar-glide]){backdrop-filter:none!important;background:var(--ground)!important;transition:none!important}
 [data-sidebar-drawer][data-sidebar-drawer],[data-sidebar-drawer][data-sidebar-drawer][class~=open]{background:var(--glass-drift-a),var(--glass-drift-b),linear-gradient(125deg,var(--glass-sheen),transparent 42%,var(--glass-low)),var(--glass-fill);background-size:200% 200%,200% 200%,auto;background-repeat:no-repeat,no-repeat,repeat;background-position:50% 20%,80% 70%,0 0;animation:glassdriftx calc(41s * var(--glow-drift-scale)) linear infinite,glassdrifty calc(67s * var(--glow-drift-scale)) linear infinite;animation-play-state:var(--glow-idle-play,var(--glow-drift-play));backdrop-filter:var(--glass-optic,blur(22px)) saturate(160%) var(--glass-lume);border:0;box-shadow:inset 0 1px 0 var(--glass-rim),inset 1px 0 0 var(--glass-low),inset -1px 0 0 var(--glass-low),inset 0 -1px 0 var(--glass-low),var(--glass-shadow)}
-/* 抽屉这块玻璃上的反光归 `.glowlayer`：用户配得了色的三枚光晕按同一套 drift 在这里漂，自带那两团留着
-   就是两套光斑叠着走，亮的那一档会把配好的颜色冲淡成灰。「玻璃原色」那一档（根上挂 `data-glow-native`）
-   光晕整层算作 0，抽屉把自己那两团拿回来，否则它会是全场唯一一块不反光的玻璃。 */
+/* 抽屉挂载独立合成子层（`[data-glass-backdrop]` / `[data-glass-refract]` / `[data-glass-drift]` / `.glowlayer`）后关闭宿主模糊与逐帧重绘；
+   宿主通过 `position:fixed;z-index:97` 建立层叠上下文而不设 Backdrop Root，保证兄弟折射层正确采样。 */
+[data-sidebar-drawer][data-sidebar-drawer]:has(>[data-glass-drift]),[data-sidebar-drawer][data-sidebar-drawer][class~=open]:has(>[data-glass-drift]){background-size:0 0,0 0,auto;animation:none}
+[data-sidebar-drawer][data-sidebar-drawer][data-optic-surface="sibling"],[data-sidebar-drawer][data-sidebar-drawer][class~=open][data-optic-surface="sibling"]{background:none;backdrop-filter:none;animation:none;isolation:auto;box-shadow:var(--glass-shadow)}
 :root:not([data-glow-native]) [data-sidebar-drawer][data-sidebar-drawer]{--glass-drift-a:none;--glass-drift-b:none}
+:root[data-glow-native] [data-sidebar-drawer][data-sidebar-drawer]>[data-glass-drift]{display:block;position:absolute;inset:0;z-index:-2;overflow:hidden;border-radius:inherit;pointer-events:none}
 /* 玻璃滑块在滚动层下、抽屉背景上，跟随当前项和悬停项。 */
 [data-sidebar-drawer][data-sidebar-drawer]>[data-sidebar-glide]{position:absolute;left:0;top:0;z-index:-1;pointer-events:none;border-radius:10px;will-change:translate,scale;background:linear-gradient(180deg,var(--glass-sheen),transparent 62%),var(--glass-pick-fill);backdrop-filter:var(--glass-pick);box-shadow:inset 0 0 0 1px var(--glass-rim),var(--glass-pick-shadow)}
 [data-sidebar-drawer][data-sidebar-drawer]>[data-sidebar-glide][hidden]{display:none}
@@ -95,15 +97,18 @@ html[data-theme-snapshot] :is([data-sidebar-drawer],[data-sidebar-glide]){backdr
 [data-sidebar-drawer][data-sidebar-drawer][data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]):is([aria-pressed="true"],[aria-current="page"]),[data-sidebar-drawer][data-sidebar-drawer][data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]):is([aria-pressed="true"],[aria-current="page"]):hover,[data-sidebar-drawer][data-sidebar-drawer][data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]):is([aria-pressed="true"],[aria-current="page"]):active{background:none;backdrop-filter:none;color:var(--glass-text);filter:none;box-shadow:none}
 [data-sidebar-drawer][data-sidebar-drawer][data-sidebar-drawer] [data-sidebar-nav] :is(button[data-nav],a[data-nav]):hover{background:none;color:var(--glass-text)}
 @supports not (backdrop-filter:blur(1px)){
-  [data-sidebar-drawer][data-sidebar-drawer],[data-sidebar-drawer][data-sidebar-drawer][class~=open]{background:var(--ground);animation:none}
+  [data-sidebar-drawer][data-sidebar-drawer],[data-sidebar-drawer][data-sidebar-drawer][class~=open],[data-sidebar-drawer][data-sidebar-drawer][data-optic-surface]{background:var(--ground);animation:none}
 }
 @media (prefers-reduced-transparency:reduce),(prefers-contrast:more){
-  [data-sidebar-drawer][data-sidebar-drawer],[data-sidebar-drawer][data-sidebar-drawer][class~=open]{background:var(--ground);backdrop-filter:none;animation:none}
+  [data-sidebar-drawer][data-sidebar-drawer],[data-sidebar-drawer][data-sidebar-drawer][class~=open],[data-sidebar-drawer][data-sidebar-drawer][data-optic-surface]{background:var(--ground);backdrop-filter:none;animation:none}
+  [data-sidebar-drawer][data-sidebar-drawer]>[data-sidebar-glide]{backdrop-filter:none}
 }
 @media (prefers-reduced-motion:reduce){
   [data-sidebar-drawer][data-sidebar-drawer],[data-sidebar-drawer][data-sidebar-drawer][class~=open]{animation:none}
 }
-html[class~=board-high-contrast] [data-sidebar-drawer][data-sidebar-drawer]{background:var(--ground);backdrop-filter:none;animation:none}
+html[class~=board-high-contrast] [data-sidebar-drawer][data-sidebar-drawer],
+html[class~=board-high-contrast] [data-sidebar-drawer][data-sidebar-drawer][data-optic-surface]{background:var(--ground);backdrop-filter:none;animation:none}
+html[class~=board-high-contrast] [data-sidebar-drawer][data-sidebar-drawer]>[data-sidebar-glide]{backdrop-filter:none}
 [data-sidebar-drawer]{box-shadow:0 12px 40px var(--sidebar-drop)}
 body[class~=drawer-open]{--railW:296px}
 [data-sidebar-drawer]{left:max(var(--shell-frame-gap),env(safe-area-inset-left));top:var(--shell-frame-top);bottom:var(--shell-frame-bottom);width:272px;background:var(--ground);backdrop-filter:none;border:1px solid var(--line);transform:translateX(calc(-100% - 16px));box-shadow:0 2px 4px #00000003;transition:none}

@@ -204,6 +204,8 @@ function paintHomeGlow(el:HTMLElement|null,glow:HomeGlow):void{
   let written=glowWritten.get(el);
   if(!written){written=new Map();glowWritten.set(el,written)}
   const live=glow.on&&!isNativeGlass(glow.preset);
+  const off=!live||glow.strength===0;
+  if(el.hasAttribute('data-glow-off')!==off)el.toggleAttribute('data-glow-off',off);
   const write=(name:string,value:string)=>{
     if(written.get(name)===value)return;
     written.set(name,value);el.style.setProperty(name,value);

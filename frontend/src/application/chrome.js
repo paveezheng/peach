@@ -103,102 +103,280 @@ placeBrand();
 effects.listen(document, 'board:sidebar', placeBrand);
 effects.listen.bind(applicationEffects, window)('resize',placeBrand);
 
-let floatingScheduled=false;
+let floatingScheduled=false,scrolled=scrollY>8;
+document.body.classList.toggle('board-scrolled',scrolled);
 function updateFloating(){
   floatingScheduled=false;
-  document.body.classList.toggle('board-scrolled',scrollY>8);
+  const next=scrollY>8;
+  if(next===scrolled)return;
+  scrolled=next;
+  document.body.classList.toggle('board-scrolled',scrolled);
 }
-effects.listen.bind(applicationEffects, window)('scroll',()=>{if(!floatingScheduled){floatingScheduled=true;effects.frame(updateFloating)}},{passive:true});effects.listen.bind(applicationEffects, window)('resize',updateFloating);updateFloating();
+effects.listen.bind(applicationEffects, window)('scroll',()=>{if(!floatingScheduled){floatingScheduled=true;effects.frame(updateFloating)}},{passive:true});effects.listen.bind(applicationEffects, window)('resize',updateFloating);
 
-/* Generate an edge-normal displacement field; only the backdrop is refracted. */
+/* 替代 `html:has(.top :focus)`：仅在焦点真正进出顶栏时切换 `<html>` 上的 `data-top-focus`，
+   避免弹层、侧栏或卡片聚焦触发整树 `:has()` 样式重算。 */
+const topBar=document.querySelector('.top');
+if(topBar){
+  const setTopFocus=focused=>{
+    if(document.documentElement.hasAttribute('data-top-focus')!==focused){
+      document.documentElement.toggleAttribute('data-top-focus',focused);
+    }
+  };
+  effects.listen(topBar,'focusin',()=>setTopFocus(true));
+  effects.listen(topBar,'focusout',event=>{
+    const next=event.relatedTarget;
+    if(!(next instanceof Node&&topBar.contains(next)))setTopFocus(false);
+  });
+  effects.own(()=>document.documentElement.removeAttribute('data-top-focus'));
+}
+
+/* Generate an edge-normal displacement field using sibling glass composition:
+   - Large surfaces (`sibling`): host has `backdrop-filter: none; background: none; isolation: auto`
+     (NOT a Backdrop Root!), childless `[data-glass-backdrop]` runs downsampled pure CSS blur, and
+     sibling childless `[data-glass-refract]` applies pure `feDisplacementMap` + sheen/fill/rim once
+     (zero double-darkening, zero diamond corner artifacts, zero Blink Layerize on animated drift/glow).
+   - Small circular `.top>.ib` buttons (`single`, <=48px): single childless `[data-glass-refract]` leaf
+     runs `blur(14px) url(#...) saturate(160%) var(--glass-lume)` + sheen/fill/rim in 1 RenderPass
+     (saves 6 Metal RenderPasses per scroll frame while keeping full circular refraction & 0 Layerize).
+   - Modal scrolling navs (`inline`): retain host `--glass-optic` for exact Settings/Shortcuts parity. */
 if(/Chrome|Chromium|Edg\//.test(navigator.userAgent)){
   const ns='http://www.w3.org/2000/svg';
   const svg=document.createElementNS(ns,'svg');svg.setAttribute('width','0');svg.setAttribute('height','0');svg.setAttribute('aria-hidden','true');svg.style.position='fixed';svg.style.pointerEvents='none';
   const defs=document.createElementNS(ns,'defs');svg.append(defs);document.body.append(svg);
-  const attached=new Map();let sequence=0;
+  const panes='.board-filter-frame,.top>.ib,[data-sidebar-drawer],.reviewcontrols,.reviewgroupbar,[data-glass-pane]';
+  const inlineOptics='[data-settings-nav],[data-shortcuts-sidebar],[data-shortcuts-categories],.reviewcontrols,.reviewgroupbar';
+  const singleOptics='.top>.ib';
+  const reducedMedia=typeof matchMedia==='function'
+    ?matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more)'):null;
+  const reducedOptics=()=>document.documentElement.classList.contains('board-high-contrast')||!!reducedMedia?.matches;
+  const attached=new Map();const filterPool=new Map();let sequence=0;
+  function acquireFilter(width,height,radius,clamped){
+    const poolKey=`${width}:${height}:${radius}:${clamped?'c':'u'}`;
+    let entry=filterPool.get(poolKey);
+    if(entry){entry.refs++;return entry}
+    const id=`peach-optic-${++sequence}`;
+    const filter=document.createElementNS(ns,'filter');
+    filter.id=id;filter.setAttribute('filterUnits','userSpaceOnUse');filter.setAttribute('color-interpolation-filters','sRGB');
+    filter.setAttribute('x','0');filter.setAttribute('y','0');
+    filter.setAttribute('width',String(width));filter.setAttribute('height',String(height));
+    const map=document.createElementNS(ns,'feImage');
+    map.setAttribute('result','edge-map');map.setAttribute('preserveAspectRatio','none');
+    map.setAttribute('x','0');map.setAttribute('y','0');
+    map.setAttribute('width',String(width));map.setAttribute('height',String(height));
+    map.setAttribute('href',edgeMap(width,height,radius,clamped));
+    const displacement=document.createElementNS(ns,'feDisplacementMap');
+    displacement.setAttribute('in','SourceGraphic');displacement.setAttribute('in2','edge-map');
+    displacement.setAttribute('xChannelSelector','R');displacement.setAttribute('yChannelSelector','G');
+    displacement.setAttribute('scale','22');
+    filter.append(map,displacement);defs.append(filter);
+    entry={key:poolKey,id,filter,refs:1};filterPool.set(poolKey,entry);
+    return entry;
+  }
+  function releaseFilter(entry){
+    if(!entry)return;
+    entry.refs--;
+    if(entry.refs<=0){entry.filter.remove();filterPool.delete(entry.key)}
+  }
   effects.own(()=>{
-    for(const [node,{optic,priority,flag}] of attached){
-      if(optic)node.style.setProperty('--glass-optic',optic,priority);else node.style.removeProperty('--glass-optic');
-      if(flag===undefined)delete node.dataset.opticGlass;else node.dataset.opticGlass=flag;
+    for(const entry of attached.values()){
+      entry.restore();
     }
-    attached.clear();svg.remove();
+    attached.clear();filterPool.clear();svg.remove();
     if(preferencesState.syncGlassOptics===sync)preferencesState.syncGlassOptics=previousOptics;
   });
-  /* 侧栏开合那 300ms 里（`body` 的 `padding-left` 与抽屉的 `width` 在过渡），抽屉和主区里的
-     玻璃宽度逐帧在变，贴图不跟着画：一张是几毫秒 JS 加一次 PNG 编码，写回 `--glass-optic`
-     又让排在后面的观察器每次读尺寸都强制重排一遍，关注页实测一次开合要画十到十六张，
-     观察器回调合计 95–126ms。过渡期间尺寸变了的那几块先退成同一档的纯模糊，全部停下来
-     再按终态尺寸补画一次。 */
-  let sizing=0;const stale=new Set();
+  /* 侧栏开合过渡期间宽度逐帧变化，不重画贴图：先撤掉折射滤镜（保持背景模糊与填充，亮度零跳变），
+     过渡停下再按终态尺寸补上。 */
+  let sizing=0;const stale=new Set();const pendingFallback=new Set();let fallbackQueued=false;
   const isSizing=()=>sizing||document.documentElement.hasAttribute('data-sidebar-resizing');
   const sizingEvent=event=>(event.target===document.body&&event.propertyName==='padding-left')
     ||(attached.has(event.target)&&(event.propertyName==='width'||event.propertyName==='height'));
-  effects.listen(document, 'transitionrun', event=>{if(sizingEvent(event))sizing++}, true);
+  const flushFallback=()=>{
+    fallbackQueued=false;
+    if(!effects.isActive||!isSizing()){pendingFallback.clear();return}
+    const nodes=[...pendingFallback];pendingFallback.clear();
+    for(const node of nodes)attached.get(node)?.fallback();
+  };
+  const queueFallback=node=>{
+    if(stale.has(node))return;
+    pendingFallback.add(node);
+    if(!fallbackQueued){fallbackQueued=true;effects.frame(flushFallback)}
+  };
+  effects.listen(document, 'transitionrun', event=>{
+    if(!sizingEvent(event))return;
+    sizing++;
+    if(event.target===document.body){
+      for(const [node,entry] of attached){
+        if(node.matches('.board-filter-frame,[data-filter-glass],[data-sidebar-drawer]'))entry.fallback();
+      }
+    }else attached.get(event.target)?.fallback();
+  }, true);
   const settleSizing=event=>{
     if(!sizingEvent(event)||!sizing||--sizing)return;
+    pendingFallback.clear();
     // 过渡刚停，补画不等空闲：终态那一帧就该是终态尺寸的贴图。
     stale.forEach(node=>pendingOptics.add(node));stale.clear();flushOptics(null);
   };
   effects.listen(document, 'transitionend', settleSizing, true);effects.listen(document, 'transitioncancel', settleSizing, true);
   function attach(node){
     if(attached.has(node))return;
-    const id=`peach-optic-${++sequence}`;const filter=document.createElementNS(ns,'filter');filter.id=id;filter.setAttribute('filterUnits','userSpaceOnUse');filter.setAttribute('color-interpolation-filters','sRGB');
-    const map=document.createElementNS(ns,'feImage');map.setAttribute('result','edge-map');map.setAttribute('preserveAspectRatio','none');
-    const displacement=document.createElementNS(ns,'feDisplacementMap');displacement.setAttribute('in','SourceGraphic');displacement.setAttribute('in2','edge-map');displacement.setAttribute('xChannelSelector','R');displacement.setAttribute('yChannelSelector','G');displacement.setAttribute('scale','24');filter.append(map,displacement);defs.append(filter);
-    let previous='';
+    const mode=node.matches(inlineOptics)?'inline':node.matches(singleOptics)?'single':'sibling';
+    const optic=node.style.getPropertyValue('--glass-optic');
+    const priority=node.style.getPropertyPriority('--glass-optic');
+    const flag=node.dataset.opticGlass;
+    const surfaceFlag=node.dataset.opticSurface;
+    let backdrop=mode==='sibling'?node.querySelector(':scope > [data-glass-backdrop]'):null;
+    let ownedBackdrop=false;
+    let refract=mode==='inline'?null:node.querySelector(':scope > [data-glass-refract]');
+    let ownedRefract=false;
+    const ensureLayers=()=>{
+      if(mode==='inline')return {backdrop:null,refract:null};
+      if(mode==='sibling'&&(!backdrop||!backdrop.isConnected||backdrop.parentElement!==node)){
+        backdrop=node.querySelector(':scope > [data-glass-backdrop]');
+        if(!backdrop){
+          backdrop=document.createElement('span');
+          backdrop.dataset.glassBackdrop='';
+          backdrop.setAttribute('aria-hidden','true');
+          node.prepend(backdrop);
+          ownedBackdrop=true;
+        }
+      }
+      if(!refract||!refract.isConnected||refract.parentElement!==node){
+        refract=node.querySelector(':scope > [data-glass-refract]');
+        if(!refract){
+          refract=document.createElement('span');
+          refract.dataset.glassRefract='';
+          refract.setAttribute('aria-hidden','true');
+          if(backdrop&&backdrop.parentElement===node)backdrop.after(refract);
+          else node.append(refract);
+          ownedRefract=true;
+        }
+      }
+      return {backdrop,refract};
+    };
+    let previous='';let activeFilter=null;
+    const clearRefractFilter=()=>{
+      if(refract){
+        delete refract.dataset.active;
+        if(mode==='single')refract.style.setProperty('--glass-refract','blur(14px) saturate(160%) var(--glass-lume)');
+        else refract.style.removeProperty('--glass-refract');
+      }
+      releaseFilter(activeFilter);activeFilter=null;
+    };
     const fallback=()=>{
-      if(node.dataset.opticGlass&&node.style.getPropertyValue('--glass-optic')!=='blur(14px)')node.style.setProperty('--glass-optic','blur(14px)');
+      if(mode==='inline'){
+        if(node.dataset.opticGlass&&node.style.getPropertyValue('--glass-optic')!=='blur(14px)')node.style.setProperty('--glass-optic','blur(14px)');
+      }else{
+        if(node.dataset.opticGlass&&node.style.getPropertyValue('--glass-optic')!=='blur(14px)')node.style.setProperty('--glass-optic','blur(14px)');
+        clearRefractFilter();
+      }
       previous='';stale.add(node);
     };
-    const draw=()=>{if(isSizing())fallback();else{pendingOptics.add(node);scheduleOptics()}};
+    const suspend=()=>{
+      if(mode==='inline'){
+        if(node.dataset.opticGlass&&node.style.getPropertyValue('--glass-optic')!=='blur(14px)')node.style.setProperty('--glass-optic','blur(14px)');
+      }else{
+        if(refract){
+          delete refract.dataset.active;
+          refract.style.removeProperty('--glass-refract');
+        }
+        if(backdrop)delete backdrop.dataset.active;
+        if(surfaceFlag===undefined)delete node.dataset.opticSurface;else node.dataset.opticSurface=surfaceFlag;
+      }
+      releaseFilter(activeFilter);activeFilter=null;
+      previous='';
+      if(flag===undefined)delete node.dataset.opticGlass;else node.dataset.opticGlass=flag;
+    };
+    const draw=()=>{
+      if(reducedOptics()){suspend();return}
+      if(isSizing()){queueFallback(node);return}
+      pendingOptics.add(node);scheduleOptics();
+    };
     const paint=(width,height,radius)=>{
-      const key=`${width}:${height}:${radius}`;if(previous===key)return;
-      previous=key;
-      map.setAttribute('href',edgeMap(width,height,radius));map.setAttribute('width',width);map.setAttribute('height',height);filter.setAttribute('x','0');filter.setAttribute('y','0');filter.setAttribute('width',width);filter.setAttribute('height',height);
-      /* 模糊排在位移前面：backdrop-filter 是一条流水线，先糊的是身后那片内容，
-         再由边缘法线场把已经糊掉的像素往外挤，边上那圈拉伸就带着颜色一起走。
-         反过来先位移再糊，折射出来的亮边会被第二步抹平，只剩一块均匀磨砂。 */
-      node.style.setProperty('--glass-optic',`blur(14px) url("#${id}")`);node.dataset.opticGlass='true';
+      if(reducedOptics()){suspend();return}
+      const key=`${width}:${height}:${radius}`;
+      const layers=ensureLayers();
+      if(previous===key&&activeFilter&&(mode==='inline'||layers.refract?.dataset.active==='true'))return;
+      const nextFilter=acquireFilter(width,height,radius,mode==='sibling');
+      releaseFilter(activeFilter);
+      activeFilter=nextFilter;previous=key;
+      if(mode==='inline'){
+        node.style.setProperty('--glass-optic',`blur(14px) url("#${nextFilter.id}")`);
+      }else{
+        if(node.style.getPropertyValue('--glass-optic')!=='blur(14px)')node.style.setProperty('--glass-optic','blur(14px)');
+        if(node.dataset.opticSurface!==mode)node.dataset.opticSurface=mode;
+        if(layers.backdrop)layers.backdrop.dataset.active='true';
+        if(layers.refract){
+          layers.refract.style.setProperty(
+            '--glass-refract',
+            mode==='single'
+              ?`blur(14px) url("#${nextFilter.id}") saturate(160%) var(--glass-lume)`
+              :`url("#${nextFilter.id}")`,
+          );
+          layers.refract.dataset.active='true';
+        }
+      }
+      node.dataset.opticGlass='true';
     };
     const observer=effects.resize(draw);observer.observe(node);
-    attached.set(node,{observer,filter,draw,paint,fallback,optic:node.style.getPropertyValue('--glass-optic'),priority:node.style.getPropertyPriority('--glass-optic'),flag:node.dataset.opticGlass});draw();
+    const cleanup=()=>{
+      observer.disconnect();
+      if(refract){delete refract.dataset.active;refract.style.removeProperty('--glass-refract')}
+      if(backdrop)delete backdrop.dataset.active;
+      releaseFilter(activeFilter);activeFilter=null;
+      pendingOptics.delete(node);stale.delete(node);pendingFallback.delete(node);
+    };
+    const restore=()=>{
+      cleanup();
+      if(ownedBackdrop&&backdrop)backdrop.remove();
+      if(ownedRefract&&refract)refract.remove();
+      if(optic)node.style.setProperty('--glass-optic',optic,priority);else node.style.removeProperty('--glass-optic');
+      if(flag===undefined)delete node.dataset.opticGlass;else node.dataset.opticGlass=flag;
+      if(surfaceFlag===undefined)delete node.dataset.opticSurface;else node.dataset.opticSurface=surfaceFlag;
+    };
+    attached.set(node,{observer,draw,paint,fallback,suspend,cleanup,restore});
+    draw();
   }
-  /* 位移贴图只由宽、高、圆角决定：顶栏那几枚圆钮同一个尺寸，侧栏开合来回也只在两档之间换，
-     画过的按这三个数留着直接复用。 */
+  /* 位移贴图只由宽、高、圆角与夹紧模式决定：顶栏圆钮共用一枚非夹紧滤镜，大玻璃面按终态尺寸复用
+     夹紧贴图。夹紧边距取 `max(2, 1/ratio + 0.5)`，双线性插值在圆角处也永不采出 `[data-glass-backdrop]` 边界。 */
   const edgeMaps=new Map();
-  function edgeMap(width,height,radius){
-    const key=`${width}:${height}:${radius}`;const cached=edgeMaps.get(key);
+  function edgeMap(width,height,radius,clamped){
+    const key=`${width}:${height}:${radius}:${clamped?'c':'u'}`;const cached=edgeMaps.get(key);
     if(cached){edgeMaps.delete(key);edgeMaps.set(key,cached);return cached}
-    const ratio=Math.min(1,600/width,600/height);const w=Math.max(2,Math.round(width*ratio)),h=Math.max(2,Math.round(height*ratio));
-    /* 画布只拿来写一次像素、读一次 PNG，走 CPU 那一种：默认的 GPU 画布在 toDataURL 时要把
-       像素读回来，第一次还得先建 GPU 上下文，冷启动实测单这一下就是一百毫秒上下，之后的
-       重画也时不时要和合成抢 GPU 等几十毫秒。 */
+    const ratio=Math.min(1,384/width,384/height);const w=Math.max(2,Math.round(width*ratio)),h=Math.max(2,Math.round(height*ratio));
     const canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;const ctx=canvas.getContext('2d',{willReadFrequently:true});const pixels=ctx.createImageData(w,h);
     const distance=(x,y)=>{const qx=Math.abs(x-width/2)-(width/2-radius),qy=Math.abs(y-height/2)-(height/2-radius);return Math.hypot(Math.max(qx,0),Math.max(qy,0))+Math.min(Math.max(qx,qy),0)-radius};
-    const depth=Math.min(24,Math.min(width,height)/3);
+    const depth=Math.min(24,Math.min(width,height)/3),maxDisp=11,margin=Math.max(2,1/ratio+0.5);
     for(let y=0;y<h;y++)for(let x=0;x<w;x++){
       const px=(x+.5)/ratio,py=(y+.5)/ratio,inside=-distance(px,py);let dx=0,dy=0;
-      if(inside>0&&inside<depth){const gx=distance(px+.5,py)-distance(px-.5,py),gy=distance(px,py+.5)-distance(px,py-.5),length=Math.hypot(gx,gy)||1;const bend=Math.sin(Math.PI*inside/depth);dx=gx/length*bend;dy=gy/length*bend}
-      const i=(y*w+x)*4;pixels.data[i]=128+dx*116;pixels.data[i+1]=128+dy*116;pixels.data[i+2]=128;pixels.data[i+3]=255;
+      if(inside>0&&inside<depth){
+        const gx=distance(px+.5,py)-distance(px-.5,py),gy=distance(px,py+.5)-distance(px,py-.5),length=Math.hypot(gx,gy)||1;
+        const raw=Math.sin(Math.PI*inside/depth);
+        const bend=clamped?Math.min(raw,Math.max(0,inside-margin)/maxDisp):raw;
+        dx=gx/length*bend;dy=gy/length*bend;
+      }
+      const i=(y*w+x)*4;pixels.data[i]=Math.round(128+dx*127);pixels.data[i+1]=Math.round(128+dy*127);pixels.data[i+2]=128;pixels.data[i+3]=255;
     }
     ctx.putImageData(pixels,0,0);const href=canvas.toDataURL();
     edgeMaps.set(key,href);if(edgeMaps.size>24)edgeMaps.delete(edgeMaps.keys().next().value);
     return href;
   }
-  /* 贴图放到空闲时画，先把排队的几块玻璃的尺寸一起量完再统一写：边量边写的话，前一块写进
-     `--glass-optic` 弄脏的样式会让后一块读圆角时当场整树重算。空闲时间用完就把剩下的
-     留到下一段空闲；最多等 300ms，在那之前玻璃用样式表里的纯模糊。 */
   const pendingOptics=new Set();let opticsHandle=0;
   const idle=typeof requestIdleCallback==='function';
   function scheduleOptics(){
-    if(!opticsHandle)opticsHandle=idle?requestIdleCallback(flushOptics,{timeout:300}):setTimeout(flushOptics,50);
+    if(opticsHandle)return;
+    let ran=false;
+    const run=deadline=>{ran=true;opticsHandle=0;flushOptics(deadline)};
+    const handle=idle?requestIdleCallback(run,{timeout:300}):setTimeout(()=>run(null),50);
+    opticsHandle=ran?0:handle;
   }
-  effects.own(()=>{if(opticsHandle){if(idle)cancelIdleCallback(opticsHandle);else clearTimeout(opticsHandle)}opticsHandle=0;pendingOptics.clear()});
+  effects.own(()=>{if(opticsHandle){if(idle)cancelIdleCallback(opticsHandle);else clearTimeout(opticsHandle)}opticsHandle=0;pendingOptics.clear();pendingFallback.clear();stale.clear()});
   function flushOptics(deadline){
     if(deadline!==null)opticsHandle=0;
     if(!effects.isActive)return;
     const nodes=[...pendingOptics].filter(node=>node.isConnected&&attached.has(node));pendingOptics.clear();
-    if(isSizing()){nodes.forEach(node=>attached.get(node).fallback());return}
+    if(reducedOptics()){nodes.forEach(node=>attached.get(node)?.suspend());return}
+    if(isSizing()){nodes.forEach(node=>attached.get(node)?.fallback());return}
     const sizes=nodes.map(node=>{
       const width=Math.round(node.clientWidth),height=Math.round(node.clientHeight);
       return {node,width,height,radius:width&&height?Math.min(parseFloat(getComputedStyle(node).borderRadius)||22,width/2,height/2):0};
@@ -207,31 +385,57 @@ if(/Chrome|Chromium|Edg\//.test(navigator.userAgent)){
       if(index&&deadline&&!deadline.didTimeout&&deadline.timeRemaining()<=0){
         sizes.slice(index).forEach(rest=>pendingOptics.add(rest.node));scheduleOptics();return;
       }
-      if(width&&height)attached.get(node).paint(width,height,radius);
+      if(width&&height)attached.get(node)?.paint(width,height,radius);
     }
   }
+  const onOpticsPreference=()=>{
+    if(!effects.isActive)return;
+    if(reducedOptics()){
+      attached.forEach(entry=>entry.suspend());
+      return;
+    }
+    attached.forEach((_,node)=>pendingOptics.add(node));
+    scheduleOptics();
+  };
+  reducedMedia?.addEventListener?.('change',onOpticsPreference);
+  effects.own(()=>reducedMedia?.removeEventListener?.('change',onOpticsPreference));
   const sync=()=>{
     if(!effects.isActive)return;
-    for(const [node,{observer,filter}] of attached){
-      if(!node.isConnected){observer.disconnect();filter.remove();attached.delete(node)}
+    for(const [node,entry] of attached){
+      if(!node.isConnected||!node.matches(panes)){entry.restore();attached.delete(node)}
     }
-    /* 设置面板左栏那块 `[data-glass-pane]` 挂在 `<body>` 上、不在 `#main` 里，下面那个
-       观察器看不到它；岛第一次画出面板时经 `syncGlassOptics` 叫这里再扫一遍。面板收着时
-       宽高是零，`draw` 直接返回，等 `ResizeObserver` 在它露出来那一帧再画一次贴图。 */
-    document.querySelectorAll('.board-filter-frame,.top>.ib,[data-sidebar-drawer],.reviewcontrols,.reviewgroupbar,[data-glass-pane]').forEach(attach);
+    document.querySelectorAll(panes).forEach(attach);
   };
   preferencesState.syncGlassOptics=sync;
-  /* 指针拖宽期间的尺寸连续变化，沿用开合过渡的完整模糊面，松手再补最终尺寸的折射贴图。 */
+  let wasHighContrast=document.documentElement.classList.contains('board-high-contrast');
+  let wasResizing=document.documentElement.hasAttribute('data-sidebar-resizing');
   effects.mutation(()=>{
-    if(document.documentElement.hasAttribute('data-sidebar-resizing')){
-      attached.forEach(({fallback})=>fallback());return;
+    const nowHighContrast=document.documentElement.classList.contains('board-high-contrast');
+    if(nowHighContrast!==wasHighContrast){
+      wasHighContrast=nowHighContrast;
+      onOpticsPreference();
     }
-    stale.forEach(node=>pendingOptics.add(node));stale.clear();scheduleOptics();
-  }).observe(document.documentElement,{attributes:true,attributeFilter:['data-sidebar-resizing']});
-  const panes='.board-filter-frame,.top>.ib,[data-sidebar-drawer],.reviewcontrols,.reviewgroupbar,[data-glass-pane]';
+    const nowResizing=document.documentElement.hasAttribute('data-sidebar-resizing');
+    if(nowResizing!==wasResizing){
+      wasResizing=nowResizing;
+      if(nowResizing){
+        attached.forEach(({fallback})=>fallback());return;
+      }
+      pendingFallback.clear();
+      stale.forEach(node=>pendingOptics.add(node));stale.clear();scheduleOptics();
+    }
+  }).observe(document.documentElement,{attributes:true,attributeFilter:['data-sidebar-resizing','class']});
+  let syncQueued=false;
+  const scheduleSync=()=>{
+    if(syncQueued)return;
+    syncQueued=true;
+    queueMicrotask(()=>{syncQueued=false;sync()});
+  };
+  const skipMutationTarget=target=>target instanceof Element&&!!target.closest('#toasts,[data-media-grid],[data-shorts-row],.feednewrow');
   effects.mutation(records=>{
-    if(records.some(record=>[...record.addedNodes,...record.removedNodes].some(node=>
-      node instanceof Element&&(node.matches(panes)||node.querySelector(panes)))))sync();
+    if(records.some(record=>!skipMutationTarget(record.target)
+      &&[...record.addedNodes,...record.removedNodes].some(node=>
+        node instanceof Element&&(node.matches(panes)||node.querySelector(panes)))))scheduleSync();
   }).observe(document.body,{childList:true,subtree:true});sync();
 }
 

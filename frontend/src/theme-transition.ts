@@ -1,5 +1,6 @@
 /* 明暗主题切换的过渡：侧栏底栏那对明暗键按下时走这一份。 */
 let themeChanging=false;
+let revealTimer:ReturnType<typeof setTimeout>|undefined;
 /** Board 的主题切换从触发器中心扩散，减少动态效果时直接应用。 */
 export async function transitionTheme(button:HTMLElement,apply:()=>void):Promise<void>{
   if(themeChanging)return;
@@ -13,9 +14,15 @@ export async function transitionTheme(button:HTMLElement,apply:()=>void):Promise
   const style=document.createElement('style');style.textContent=`::view-transition-old(root){animation:none}::view-transition-new(root){mix-blend-mode:normal;mask-image:${mask};mask-repeat:no-repeat;will-change:mask-position,mask-size;animation:peach-theme-reveal 560ms cubic-bezier(.16,1,.3,1) both}@keyframes peach-theme-reveal{from{mask-position:${x}px ${y}px;mask-size:0px 0px}to{mask-position:${x-size/2}px ${y-size/2}px;mask-size:${size}px ${size}px}}`;
   themeChanging=true;document.head.append(style);
   const root=document.documentElement;
+  clearTimeout(revealTimer);revealTimer=undefined;delete root.dataset.themeRevealing;
   root.dataset.themeSnapshot='true';
   let applied=false;
   const applyOnce=()=>{if(!applied){applied=true;apply()}};
   try{await document.startViewTransition(applyOnce).finished}catch{applyOnce()}
-  finally{delete root.dataset.themeSnapshot;style.remove();themeChanging=false}
+  finally{
+    delete root.dataset.themeSnapshot;
+    root.dataset.themeRevealing='true';
+    revealTimer=setTimeout(()=>{delete root.dataset.themeRevealing;revealTimer=undefined},300);
+    style.remove();themeChanging=false;
+  }
 }

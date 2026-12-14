@@ -17,7 +17,9 @@ interface Toggle {
   mapWidth: number;
   drawerClientWidth: number;
   opticDuring: string;
+  refractActiveDuring: boolean;
   opticAfter: string;
+  refractAfter: string;
   open: boolean;
   drawerWidth: number;
   drawerRight: number;
@@ -43,6 +45,7 @@ async function toggle(page: Page): Promise<Toggle> {
     const pending = new Set(['padding-left', 'width']);
     let mapsDuring = -1;
     let opticDuring = '';
+    let refractActiveDuring = false;
     const timer = setTimeout(() => reject(new Error(`过渡没有结束，还差 ${[...pending].join('、')}`)), 5_000);
     /* 主线程占用按长动画帧（LoAF，单帧超过 50ms 才记）量：一帧从它第一个任务算到样式、布局做完，
        不含合成与光栅。按墙钟数出了几帧会把无头 Chrome 软件光栅的停顿也算进来：本机空闲时
@@ -62,6 +65,7 @@ async function toggle(page: Page): Promise<Toggle> {
       if (mapsDuring < 0) {
         mapsDuring = counter.__maps - start;
         opticDuring = drawer.style.getPropertyValue('--glass-optic');
+        refractActiveDuring = drawer.querySelector<HTMLElement>(':scope > [data-glass-refract]')?.dataset.active === 'true';
       }
       if (pending.size) return;
       clearTimeout(timer);
@@ -74,13 +78,17 @@ async function toggle(page: Page): Promise<Toggle> {
           .map((frame) => frame.startTime + frame.duration - clicked));
         const drawerBox = drawer.getBoundingClientRect();
         const mainBox = document.querySelector('#main')!.getBoundingClientRect();
+        const refract = drawer.querySelector<HTMLElement>(':scope > [data-glass-refract]');
+        const refractAfter = refract?.style.getPropertyValue('--glass-refract') || '';
         resolve({
           mapsDuring,
-          mapWidth: Number(document.getElementById(/#(peach-optic-\d+)/.exec(drawer.style.getPropertyValue('--glass-optic'))?.[1] || '')
+          mapWidth: Number(document.getElementById(/#(peach-optic-\d+)/.exec(refractAfter)?.[1] || '')
             ?.querySelector('feImage')?.getAttribute('width')),
           drawerClientWidth: Math.round(drawer.clientWidth),
           opticDuring,
+          refractActiveDuring,
           opticAfter: drawer.style.getPropertyValue('--glass-optic'),
+          refractAfter,
           open: drawer.classList.contains('open'),
           drawerWidth: Math.round(drawerBox.width),
           drawerRight: drawerBox.right,
@@ -133,9 +141,11 @@ describe('侧栏开合', () => {
       const expanded = await toggle(page);
       for (const [name, state] of [['收起', collapsed], ['展开', expanded]] as const) {
         assert.equal(state.mapsDuring, 0, `${name}过渡中重画了 ${state.mapsDuring} 张玻璃贴图`);
-        assert.equal(state.opticDuring, 'blur(14px)', `${name}过渡中抽屉仍挂着旧尺寸的位移贴图`);
+        assert.equal(state.opticDuring, 'blur(14px)', `${name}过渡中抽屉宿主模糊值异常`);
+        assert.equal(state.refractActiveDuring, false, `${name}过渡中抽屉仍挂着旧尺寸的位移贴图`);
+        assert.equal(state.opticAfter, 'blur(14px)', `${name}停下后抽屉宿主应保留纯模糊`);
         assert.equal(state.mapWidth, state.drawerClientWidth, `${name}停下后贴图宽 ${state.mapWidth}，没有按终态尺寸 ${state.drawerClientWidth} 补上`);
-        assert.match(state.opticAfter, /url\("#peach-optic-\d+"\)/, `${name}停下后抽屉没有恢复位移滤镜`);
+        assert.match(state.refractAfter, /url\("#peach-optic-\d+"\)/, `${name}停下后抽屉折射子层没有恢复位移滤镜`);
         assert.ok(Math.abs(state.mainLeft - state.railW) <= .5, `${name}后主区左缘 ${state.mainLeft}，应落在 --railW ${state.railW}`);
         assert.ok(Math.abs(state.mainRight - state.viewport) <= 1, `${name}后主区右缘 ${state.mainRight} 没有贴到视口右缘 ${state.viewport}`);
         assert.ok(state.drawerRight <= state.mainLeft, `${name}后抽屉右缘 ${state.drawerRight} 压进了主区`);
