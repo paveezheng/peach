@@ -20,6 +20,30 @@ from .user_messages import UserFacingError, message_fields
 
 DEFAULT_METERED_LOCATIONS = frozenset(location for location, cost in SOURCE_COSTS.items()
                                     if cost == 'metered') | {'online'}
+_IMMUTABLE_SCALARS = (int, float, str, bool, bytes, type(None))
+
+
+def _fast_copy(value, _depth: int = 0):
+    """JSON 形态状态字典的快速深拷贝，消除 `copy.deepcopy` 的 memo 字典与分派开销。"""
+    t = type(value)
+    if t in _IMMUTABLE_SCALARS:
+        return value
+    if _depth > 32:
+        return copy.deepcopy(value)
+    next_depth = _depth + 1
+    if t is dict:
+        return {k: (_fast_copy(v, next_depth) if type(v) not in _IMMUTABLE_SCALARS else v)
+                for k, v in value.items()}
+    if t is list:
+        return [_fast_copy(v, next_depth) if type(v) not in _IMMUTABLE_SCALARS else v
+                for v in value]
+    if t is tuple:
+        return tuple(_fast_copy(v, next_depth) if type(v) not in _IMMUTABLE_SCALARS else v
+                     for v in value)
+    if t is set:
+        return {_fast_copy(v, next_depth) if type(v) not in _IMMUTABLE_SCALARS else v
+                for v in value}
+    return copy.deepcopy(value)
 
 
 class JobPolicyError(RuntimeError):
@@ -394,12 +418,12 @@ class BackgroundJob:
             if previous.get('status') in ('complete', 'failed', 'cancelled') and saved.get(self.id_key):
                 # 进度快照可能停在 `running`：在恢复入口或无线程时取消只改了记录外层。
                 # 终态以外层为准，否则这份没有线程的 `running` 会挡住之后的每一次启动。
-                self.state = {**copy.deepcopy(saved), 'status': previous['status']}
+                self.state = {**_fast_copy(saved), 'status': previous['status']}
 
     def snapshot(self) -> dict | None:
-        """当前状态的深拷贝；一次都没跑过返回 None。"""
+        """当前状态的隔离拷贝；一次都没跑过返回 None。"""
         with self.lock:
-            return copy.deepcopy(self.state) if self.state is not None else None
+            return _fast_copy(self.state) if self.state is not None else None
 
     def _database_path(self) -> Path | None:
         value = getattr(getattr(self.runs, 'database', None), 'db_path', None)
@@ -537,7 +561,7 @@ class BackgroundJob:
         db = self._database_path()
         with _mutex(state_for(db)), self.lock:
             if self.state is not None and self.state.get('status') == 'running':
-                return copy.deepcopy(self.state)
+                return _fast_copy(self.state)
             existing = read(db, self.task_key)
             job_id = existing.get('job_id') if existing.get('status') == 'active' else uuid.uuid4().hex
             if existing.get('status') != 'active':
@@ -546,7 +570,7 @@ class BackgroundJob:
                           **_with_stage_code(initial or {}), 'waiting_for_update': True,
                           **stage_fields('job.waitingForUpdate'), 'error': '',
                           **message_fields('taskRun.progress.resumesAfterUpdate')}
-            return copy.deepcopy(self.state)
+            return _fast_copy(self.state)
 
     def _start(self, fn: Callable[[str], None], *, initial: dict | None = None,
                restart: bool = False, trigger: str = "manual", recovery: dict | None = None) -> dict:
@@ -577,7 +601,7 @@ class BackgroundJob:
                 thread = threading.Thread(target=in_background(self._run), args=(fn, job_id),
                                           daemon=True, name=self.name)
                 self.thread = thread
-            snapshot = copy.deepcopy(state)
+            snapshot = _fast_copy(state)
         if thread is None:
             # 没开新一轮。对定时触发来说这就是一次跳过，要留下记录——「刚才那轮为什么
             # 没跑」只有这一条答案。手动触发拿回的是在跑的那一轮本身，不是跳过。

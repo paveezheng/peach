@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 import sqlite3
+import threading
 from time import time_ns
 from uuid import uuid4
 
@@ -15,6 +17,17 @@ from .fsutil import atomic_write_text
 from .background_work import IDLE_FLAGS, window_open
 from .media import MediaNotFound, MediaUnavailable
 from .update_tasks import state_for
+
+try:
+    import msgspec as _msgspec
+    _JSON_DECODER = _msgspec.json.Decoder()
+    _JSON_ENCODER = _msgspec.json.Encoder()
+except ImportError:  # pragma: no cover
+    _msgspec = None
+    _JSON_DECODER = None
+    _JSON_ENCODER = None
+
+_ORIG_JSON_LOADS = json.loads
 
 
 LOGGER = logging.getLogger(__name__)
@@ -27,24 +40,64 @@ class LoudnessQueue:
     def __init__(self, db_path):
         self.path = state_for(Path(db_path)).parent / "loudness-background.json"
         self.lock = FileLock(str(self.path) + ".lock")
+        self._cache_lock = threading.Lock()
+        self._cached_sig: tuple[int, int, int] | None = None
+        self._cached_state: dict | None = None
+
+    @staticmethod
+    def _decode(raw: bytes) -> dict:
+        if _JSON_DECODER is not None and json.loads is _ORIG_JSON_LOADS:
+            return _JSON_DECODER.decode(raw)
+        return json.loads(raw.decode("utf-8"))
 
     def _read(self) -> dict:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            raw = self.path.read_bytes()
+            return self._decode(raw)
         except FileNotFoundError:
             return {"enabled": False, "pending": {}}
 
+    def _read_cached(self) -> dict:
+        """按 `(mtime_ns, size, ino)` 缓存只读视图，消除每 5 秒空闲轮询的 FileLock 与 JSON 解析。"""
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._cached_sig = None
+                self._cached_state = None
+            return {"enabled": False, "pending": {}}
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._cache_lock:
+            if self._cached_sig == sig and self._cached_state is not None:
+                return self._cached_state
+        try:
+            raw = self.path.read_bytes()
+            state = self._decode(raw)
+        except FileNotFoundError:
+            return {"enabled": False, "pending": {}}
+        with self._cache_lock:
+            self._cached_sig = sig
+            self._cached_state = state
+        return state
+
     def _write(self, state: dict) -> None:
-        atomic_write_text(self.path, json.dumps(state))
+        encoded = (_JSON_ENCODER.encode(state).decode("utf-8")
+                   if _JSON_ENCODER is not None else json.dumps(state))
+        atomic_write_text(self.path, encoded)
+        try:
+            st = os.stat(self.path)
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            sig = None
+        with self._cache_lock:
+            self._cached_sig = sig
+            self._cached_state = self._decode(encoded.encode("utf-8")) if sig is not None else None
 
     def enabled(self) -> bool:
         return self.preferences()["loudness_idle"]
 
     def preferences(self) -> dict:
-        state = {}
-        if self.path.is_file():
-            with self.lock:
-                state = self._read()
+        state = self._read_cached()
         saved = state.get("preferences", {})
         return {**{key: saved.get(key, False) for key in IDLE_FLAGS},
                 "loudness_idle": state.get("enabled", False), "window": saved.get("window")}
@@ -65,13 +118,12 @@ class LoudnessQueue:
             self._write(state)
 
     def image_sources(self, versions, collect) -> None:
-        with self.lock:
-            state = self._read()
-            preferences = state.get("preferences", {})
-            observed = state.get("image_sources", {})
-            since = preferences.get("images_since")
-            if not since or not preferences.get("images_idle") or versions == observed.get("versions"):
-                return
+        state = self._read_cached()
+        preferences = state.get("preferences", {})
+        observed = state.get("image_sources", {})
+        since = preferences.get("images_since")
+        if not since or not preferences.get("images_idle") or versions == observed.get("versions"):
+            return
         started = time_ns()
         # 枚举期间新落盘的文件，下一次从本轮开始的时间继续查。
         baseline = max(since, observed.get("started", since))
@@ -127,10 +179,9 @@ class LoudnessQueue:
             LOGGER.exception("Could not queue new assets for idle processing")
 
     def first(self, *, kinds: set[str] | None = None) -> tuple[str, str] | None:
-        with self.lock:
-            state = self._read()
-            return next(((key, version) for key, version in state["pending"].items()
-                         if self._selected(key, state, kinds)), None)
+        state = self._read_cached()
+        return next(((key, version) for key, version in state["pending"].items()
+                     if self._selected(key, state, kinds)), None)
 
     @staticmethod
     def _selected(key, state, kinds):

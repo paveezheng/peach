@@ -339,6 +339,16 @@ class TaskRunStore:
         #: 进度正写不进去的那几轮。一段连续失败只记一条 warning，写进去一次就清掉。
         self._progress_failing: set[int] = set()
         self.finish_retry_delays = FINISH_RETRY_DELAYS
+        #: 进程内状态变更回调（供 SSE 事件总线即时推送，不阻塞写事务）。
+        self.on_change = None
+
+    def _notify_change(self) -> None:
+        callback = self.on_change
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                LOGGER.debug("task_run on_change callback failed", exc_info=True)
 
     def available(self) -> bool:
         """这本账本上有没有 `task_run` 表。
@@ -379,11 +389,13 @@ class TaskRunStore:
             waiting = run_progress("waitingForUpdate")
             label, code, params = waiting["label"], waiting["code"], waiting["params"]
         with self.database.write_transaction(notify=False) as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE task_run SET status='pending',pid=0,progress_label=?,progress_code=?,"
                 "progress_params=?,result_summary=? WHERE id=? AND status='running'",
                 (_text(label, code), *_coded(code, params),
                  json.dumps({'paused_for_update': True} if paused_for_update else {}), run_id))
+        if cursor.rowcount:
+            self._notify_change()
 
     def _resume(self, run_id, task_key):
         if run_id is None or not self.enabled:
@@ -394,7 +406,10 @@ class TaskRunStore:
                 "WHERE id=? AND task_key=? AND status='pending' "
                 "AND json_extract(result_summary,'$.paused_for_update')=1",
                 (os.getpid(), self.host, stamp(), run_id, task_key))
-        return self.get(run_id) if cursor.rowcount else None
+        if cursor.rowcount:
+            self._notify_change()
+            return self.get(run_id)
+        return None
 
     def _start(self, task_key: str, *, trigger: str, mutex_key: str | None = None,
                conflict: str = "skip", total: int | None = None,
@@ -441,6 +456,7 @@ class TaskRunStore:
             return None
         # 这里刻意不给节流打时间戳：开工那一刻还不知道要做多少件，第一次进度报上来的
         # 才是真正能看的那一行。把它一起节流掉，活动页开头两秒只有一句「进行中」。
+        self._notify_change()
         return self.get(run_id)
 
     def _record_skip(self, task_key: str, trigger: str, mutex_key: str,
@@ -457,6 +473,7 @@ class TaskRunStore:
                 "VALUES(?,?,'cancelled',?,?,?,?,?,?,?,?)",
                 (task_key, trigger, mutex_key, os.getpid(), self.host, stamp(), summary,
                  None, *_coded(reason["error_code"], reason["error_params"])))
+        self._notify_change()
 
     def progress(self, run_id: int | None, *, current: int | None = None,
                  total: int | None = None, label: str | None = None,
@@ -509,6 +526,8 @@ class TaskRunStore:
             return False
         with self._lock:
             self._progress_failing.discard(run_id)
+        if done and len(assignments) > 1:
+            self._notify_change()
         return done
 
     def finish(self, run_id: int | None, status: str, *, summary: dict | None = None,
@@ -547,6 +566,10 @@ class TaskRunStore:
         with self._lock:
             self._last_write.pop(run_id, None)
             self._progress_failing.discard(run_id)
+        if done:
+            from .task_control import cleanup_runtime_files
+            cleanup_runtime_files(self.database.db_path, run_id)
+            self._notify_change()
         return done
 
     # -- 后继（ADR-0040）--------------------------------------------------
@@ -615,6 +638,8 @@ class TaskRunStore:
                     on_queued(connection, run_id)
                 initialize_speed(self, run_id, parent)
                 result["queued"].append(run_id)
+        if result["queued"]:
+            self._notify_change()
         return result
 
     def continue_followup(self, run: TaskRun) -> int | None:
@@ -644,6 +669,7 @@ class TaskRunStore:
                 return None
             run_id = int(cursor.lastrowid)
             initialize_speed(self, run_id, run)
+        self._notify_change()
         return run_id
 
     def claim_followup(self, task_keys, first=()) -> TaskRun | None:
@@ -677,6 +703,7 @@ class TaskRunStore:
                 f"ORDER BY task_key IN ({','.join('?' * len(ahead))}) DESC, id",
                 (*keys, *ahead)).fetchall()
             row = None
+            cancelled_any = False
             for candidate in rows:
                 action = requested(self.database.db_path, candidate['id'],
                                    (candidate['parent_run_id'], candidate['root_run_id']))
@@ -684,16 +711,21 @@ class TaskRunStore:
                     connection.execute("UPDATE task_run SET status='cancelled',finished_at=?,heartbeat_at=? "
                                        "WHERE id=? AND status='pending'", (moment, moment, candidate['id']))
                     _settle_cancelled_followup(connection, candidate['id'])
+                    cancelled_any = True
                 elif action != 'pause':
                     row = candidate
                     break
             if row is None:
+                if cancelled_any:
+                    self._notify_change()
                 return None
             run_id = int(row["id"])
             cursor = connection.execute(
                 "UPDATE task_run SET status='running',pid=?,host=?,started_at=COALESCE(started_at,?),"
                 "heartbeat_at=? WHERE id=? AND status='pending'",
                 (os.getpid(), self.host, moment, moment, run_id))
+        if cursor.rowcount or cancelled_any:
+            self._notify_change()
         return self.get(run_id) if cursor.rowcount else None
 
     def requeue_followups(self) -> list[int]:
@@ -715,7 +747,10 @@ class TaskRunStore:
                 "UPDATE task_run SET status='pending',heartbeat_at=? "
                 "WHERE followup_key IS NOT NULL AND status='running'",
                 (stamp(),))
-        return [int(row["id"]) for row in rows]
+        ids = [int(row["id"]) for row in rows]
+        if ids:
+            self._notify_change()
+        return ids
 
     def children(self, parent_run_id: int, *, limit: int | None = None) -> list[TaskRun]:
         """这一轮派出的后继，按入队顺序。
@@ -803,11 +838,13 @@ class TaskRunStore:
         return recovered
 
     def prune(self, task_key: str, keep: int = DEFAULT_KEEP, *, keep_errors: bool = False,
-              failed_days: float | None = FAILED_FOLLOWUP_DAYS) -> int:
+              failed_days: float | None = FAILED_FOLLOWUP_DAYS,
+              prune_all_controls: bool = True) -> int:
         """每个 task_key 只留最近 `keep` 条终态记录，返回删掉多少条。
 
         活跃任务保留，指向已清退历史的父任务和根任务关联由删除触发器置空。
-        随后清退整个数据根里已结束运行的控制文件（`task_control.prune_controls`），不限本 task_key。
+        随后清退整个数据根里已结束运行的控制文件（`task_control.prune_controls`），不限本 task_key；
+        高扇出后继通道可传 `prune_all_controls=False` 改走 60 秒节流全扫，单轮即时文件已在 `finish` 中 O(1) 直删。
         后继使用 `keep_errors`：成功与取消的按 `keep` 条清退；失败与中断的不占条数，按结束时间
         保留 `failed_days` 天，过了就清退。重试不读这一行——下载按自己的后处理状态重派，
         升级补修按 `ledger_upgrade_item`——它只供任务中心里看最近出过什么错。`failed_days`
@@ -831,8 +868,11 @@ class TaskRunStore:
                 removed += _delete_runs(
                     connection, "task_key=? AND status IN ('failed','interrupted') "
                     "AND followup_key IS NOT NULL AND finished_at<?", (task_key, cutoff))
-        from .task_control import prune_controls
-        prune_controls(self)
+        from .task_control import prune_controls, prune_controls_throttled
+        if prune_all_controls:
+            prune_controls(self)
+        else:
+            prune_controls_throttled(self)
         return removed
 
     def delete_finished(self, run_ids) -> int:

@@ -296,12 +296,16 @@ class FollowupRunner:
                 if deferred is not None:
                     # 让路的那条已回到队列，同步排空时没人会把路让回来，留给后台通道。
                     break
+        if done > 0:
+            from .task_control import prune_controls
+            prune_controls(self.store)
         return done
 
     # -- 执行 --------------------------------------------------------------
 
     def _work(self, keys: tuple[str, ...]) -> None:
         from .update_tasks import GateBusy
+        ran_any = False
         while not self._stopping:
             try:
                 run = self.store.claim_followup(keys, first=_ahead(keys))
@@ -312,11 +316,16 @@ class FollowupRunner:
                 time.sleep(DEFER_POLL_SECONDS)
                 continue
             if run is None:
+                if ran_any:
+                    from .task_control import prune_controls
+                    prune_controls(self.store)
+                    ran_any = False
                 from .update_tasks import is_pausing
                 db = getattr(getattr(self.store, 'database', None), 'db_path', None)
                 if isinstance(db, Path) and is_pausing(db):
                     self._paused_for_update = True
                 return
+            ran_any = True
             thread = threading.current_thread()
             with self._lock:
                 self._active[thread] = run.task_key
@@ -338,9 +347,9 @@ class FollowupRunner:
         finally:
             followup_type = REGISTRY.get(run.task_key)
             if followup_type is not None and followup_type.prunes_failures:
-                self.store.prune(run.task_key, keep_errors=True, failed_days=None)
+                self.store.prune(run.task_key, keep_errors=True, failed_days=None, prune_all_controls=False)
             else:
-                self.store.prune(run.task_key, keep_errors=True)
+                self.store.prune(run.task_key, keep_errors=True, prune_all_controls=False)
             with self._lock:
                 listeners = list(self._listeners)
             for listener in listeners:
