@@ -90,6 +90,15 @@ export function syncSelectionSnapshot(next: {
   }
 }
 
+/** 仅同步当前选中集合与多选模式（页面初始挂载使用 `SELECTION_STORE_SET` 前保证 store 与壳状态一致）。 */
+export function syncSelectionSets(next: {
+  selected: ReadonlySet<number>;
+  followSelected: ReadonlySet<number>;
+  selectMode: boolean;
+}): void {
+  syncSelectionSnapshot({ ...next, dockCount: snapshot.dockCount });
+}
+
 /** 登记当前视图的逻辑条目顺序（用于虚拟化后跨未挂载行的 Shift 连选）。 */
 export function setLogicalCardOrder(kind: SelectionKind, ids: readonly number[]): void {
   logicalOrder[kind] = ids;

@@ -55,7 +55,9 @@ function useTouchContext(): Pick<DOMAttributes<HTMLElement>, 'onPointerDownCaptu
       pending.current = { id, x, y, timer: setTimeout(() => {
         pending.current = null;
         if (!anchor.isConnected) return;
-        const allowed = anchor.dispatchEvent(new MouseEvent('contextmenu', {
+        const card = origin.isConnected ? origin.closest('[data-media-card]') : null;
+        const target = card && anchor.contains(card) ? card : anchor;
+        const allowed = target.dispatchEvent(new MouseEvent('contextmenu', {
           bubbles: true, cancelable: true, clientX: x, clientY: y, button: 2,
         }));
         if (!allowed) takePress(anchor, origin, id);

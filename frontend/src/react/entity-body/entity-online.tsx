@@ -24,6 +24,7 @@ import { useFollowWrite } from '../follow-feed/use-follow-write';
 import type { PhotoLayout, PhotoSize } from './entity-body';
 import { t } from '../../i18n';
 import { useRectangleSelection } from '../components/rectangle-selection';
+import { SELECTION_STORE_SET } from '../../application/selection-store';
 
 export interface EntityOnlineProps {
   view: FollowView;
@@ -82,13 +83,14 @@ function Cards({ view, media, data, visible, context, photoSize, photoLayout, im
   }, [data.sources]);
   const images = media === 'images';
   const wall = images ? { 'data-size': photoSize, 'data-layout': photoLayout, 'data-images-only': String(imagesOnly) } : {};
+  const useStoreSelection = selected === SELECTION_STORE_SET;
   const body = visible.length ? visible.map((group) => {
     const id = itemForMedia(group, media).id;
     const authorKey = sources.byId.get(group.primary?.source_id as number)?.author_key;
     return (
       <FollowCard key={`${group.primary.id}:${media}`} group={group}
         authorSources={(authorKey && sources.byAuthor.get(authorKey)) || []} media={media} context={context}
-        selected={Boolean(selected?.has(id))} selectMode={selectMode} busy={write.busy.get(id) || ''} failure={write.failures.get(id) || ''}
+        selectionId={id} selected={useStoreSelection ? undefined : Boolean(selected?.has(id))} selectMode={selectMode} busy={write.busy.get(id) || ''} failure={write.failures.get(id) || ''}
         actions={actions} onStatus={write.status} onSave={write.save} />
     );
   }) : <Empty searched={!!(data.groups || []).length || !!(view.status || view.provider || view.tags.length || view.durMin || view.durMax)}

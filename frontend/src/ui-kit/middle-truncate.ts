@@ -226,7 +226,7 @@ const schedule=(element:Element)=>{
 };
 
 let textObserver:MutationObserver|null=null;
-const SKIP_TRUNCATE_SUBTREE='[data-media-card]:not([data-variant="resource"]),[data-follow-item],[data-photo-cell],[data-index-cell],.ovtrack,.ui-ov-edges,[data-glass-backdrop],[data-glass-refract],[data-glass-drift]';
+const SKIP_TRUNCATE_SUBTREE='[data-media-card]:not([data-variant="resource"]):not([data-junk-card]),[data-follow-item],[data-photo-cell],[data-index-cell],.ovtrack,.ui-ov-edges,[data-glass-backdrop],[data-glass-refract],[data-glass-drift]';
 
 const syncElementText=(target:HTMLElement)=>{
   const state=states.get(target);

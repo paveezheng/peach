@@ -12,6 +12,7 @@ import {
   type ComponentProps, type PointerEvent, type ReactNode, type RefObject,
 } from 'react';
 import { useInfiniteQuery, useQuery, type InfiniteData, type QueryKey } from '@tanstack/react-query';
+import { mergeProps } from 'react-aria';
 import { mixFace as mixArtwork, mixLabel, relayoutCovers, wireHoverContainer, type Artwork } from '@peach/card-art';
 import { isOverlayPath, peachHistory } from '@peach/history';
 import { requestErrorMessage } from '@peach/legacy/core';
@@ -201,9 +202,10 @@ function ItemsGrid(props: CatalogGridProps) {
   const { actions } = props;
   const onOpen = useCallback((item: MediaItem, anchor: HTMLElement) => actions.open(item, anchor), [actions]);
   const variant: MediaCardVariant = props.variant === 'next' ? 'next' : 'grid';
+  const useStoreSelection = props.selected === SELECTION_STORE_SET;
   const cards = (props.items || []).map((item) => (
     <MediaCard key={item.id} item={item} variant={variant} layout={props.layout}
-      selected={props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
+      selected={useStoreSelection ? undefined : props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
       helpers={props.helpers} actions={actions} onOpen={onOpen} />
   ));
   if (variant === 'next') return <div data-media-next-row="">{cards}</div>;
@@ -375,26 +377,25 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
   useEffect(() => {
     const map = new Map<number, MediaItem>();
     for (const item of shownItems) map.set(item.id, item);
+    for (const cut of cuts) {
+      for (const item of cut.items) map.set(item.id, item);
+    }
     itemByIdRef.current = map;
-  }, [shownItems]);
+  }, [shownItems, cuts]);
 
-  const sectionsHostRef = useRef<HTMLDivElement | null>(null);
+  const [sectionsHost, setSectionsHost] = useState<HTMLDivElement | null>(null);
   const [artRegistry, setArtRegistry] = useState<ArtErrorRegistry | null>(null);
-  const attachSectionsHost = useCallback((node: HTMLDivElement | null) => {
-    sectionsHostRef.current = node;
-  }, []);
   useEffect(() => {
-    const node = sectionsHostRef.current;
-    if (!node) { setArtRegistry(null); return }
-    const created = createArtErrorRegistry(node);
-    const stopHover = wireHoverContainer(node, el => {
+    if (!sectionsHost) { setArtRegistry(null); return }
+    const created = createArtErrorRegistry(sectionsHost);
+    const stopHover = wireHoverContainer(sectionsHost, el => {
       const id = Number(el.dataset.id);
       const item = itemByIdRef.current.get(id);
       return item && (!item.medium || item.medium === 'video') ? item : null;
     });
     setArtRegistry(created.registry);
     return () => { stopHover(); created.dispose(); setArtRegistry(null) };
-  }, [result.isPending, !!result.data, tiles.length > 0, props.wall]);
+  }, [sectionsHost]);
 
   const [sharedMetrics, setSharedMetrics] = useState<VirtualGridMetrics | null>(null);
   const sectionResolvers = useRef(new Map<number, SectionHitResolver>());
@@ -545,14 +546,18 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
       const empty = props.empty?.({ trash, libraryEmpty: !!result.data.pages[0]?.libraryEmpty });
       return <div data-media-empty="">{empty ? <EmptyStateView content={empty} /> : null}</div>;
     }
+    const sectionsEvents = mergeProps(
+      { onPointerDownCapture },
+      props.selectMode ? undefined : gridMenu.touchProps,
+      rectangle,
+    );
     return (
       <>
         {gridMenu.menu}
         <MediaGridDelegationContext.Provider value={gridDelegation}>
           <ArtErrorDelegationContext.Provider value={artRegistry}>
-            <div ref={attachSectionsHost} data-media-sections="" data-select-mode={props.selectMode ? '' : undefined}
-              onPointerDownCapture={onPointerDownCapture}
-              {...(props.selectMode ? undefined : gridMenu.touchProps)} {...rectangle}>
+            <div ref={setSectionsHost} data-media-sections="" data-select-mode={props.selectMode ? '' : undefined}
+              {...sectionsEvents}>
               {sections.map((section) => (
                 <Fragment key={section.start}>
                   <VirtualizedMediaGrid
@@ -724,6 +729,7 @@ function ShortsStrip({ cut, props, onOpen }: {
 }) {
   const row = useRef<HTMLDivElement | null>(null);
   const { wireDrag } = props;
+  const useStoreSelection = props.selected === SELECTION_STORE_SET;
   useEffect(() => { if (row.current) wireDrag(row.current) }, [wireDrag]);
   return (
     <section data-shorts-strip="">
@@ -736,7 +742,7 @@ function ShortsStrip({ cut, props, onOpen }: {
       <div ref={row} data-shorts-row="">
         {cut.items.map((item) => (
           <MediaCard key={item.id} item={item} variant="short" layout={props.layout} grouped={props.groupCollapse !== false}
-            selected={props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
+            selected={useStoreSelection ? undefined : props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
             helpers={props.helpers} actions={props.actions} onOpen={onOpen} />
         ))}
       </div>

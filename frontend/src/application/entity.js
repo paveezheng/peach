@@ -8,7 +8,8 @@ import { waitEntityShapes } from './loading.js';
 /* entity 域控制器：本域状态与动作，启动由 Application 的生命周期统一安装。 */
 import { catalogGridLayout, catalogSkeletonHtml, catalogState, comboItems, commitContextFilter, toggleTag } from './catalog.js';
 import { nextSortState, sortDirWord } from './../sort-preferences';
-import { barsContext, notifyShell, selectMode, selected, state, writeShell } from './../shell/index';
+import { barsContext, followSelected, notifyShell, selectMode, selected, state, writeShell } from './../shell/index';
+import { SELECTION_STORE_SET, syncSelectionSets } from './selection-store';
 import { $, ENTITY_ROUTES, api, esc, icon, isCatalogPath } from '../core';
 import { managedEntry, releaseManagedRoute, updateManagedRoute } from './../history/managed';
 import { javActive, scheduleStickySurfaces, setJavLayout, sortOptions, syncHeaderActions } from './layout.js';
@@ -238,14 +239,17 @@ export function connectPhotoController(){
       restoreHomeContext:()=>writeShell({barsContext:{type:'home',filters:state}}),
       releaseBodyPreviews:()=>releaseHoverPreviews($('#index [data-entity-body]')),push:pushEntityPage,
       state:()=>({seed:String(state.seed||''),jav:state.jav==='1'}),
-      preferences:()=>({revision:entityState.entityPageRevision,feedRevision:feedState.feedRevision,
+      preferences:()=>{
+        syncSelectionSets({selected,followSelected,selectMode});
+        return {revision:entityState.entityPageRevision,feedRevision:feedState.feedRevision,
         photoSize:photoSize(),photoLayout:photoLayout(),photoLayouts:PHOTO_LAYOUTS,
         followImagesOnly:!!preferencesState.appSettings.followImagesOnly,
         javLayout:javLayout(),javLayouts:JAV_LAYOUTS,states:catalogState.VIEW_PILLS,peopleLayout:indexState.peopleIndexLayout(),
-        layout:catalogGridLayout(),selectMode,selected:new Set(selected),seekSeconds:preferencesState.appSettings.seekSeconds,
+        layout:catalogGridLayout(),selectMode,selected:SELECTION_STORE_SET,followSelected:SELECTION_STORE_SET,seekSeconds:preferencesState.appSettings.seekSeconds,
         groupCollapse:preferencesState.appSettings.groupCollapse,wireDrag,skeletonHtml:entityState.entityBodySkeleton,
         canLoadMore:entityState.entityBodyCanLoadMore,
-        follow:{helpers:followState.followFeedHelpers,actions:entityState.entityFollowActions}}),
+        follow:{helpers:followState.followFeedHelpers,actions:entityState.entityFollowActions}};
+      },
       changeFilter:commitContextFilter,rollSeed:()=>receiptsState.rollSeed(),
       writeSeed:seed=>{state.seed=seed;notifyShell()},
       setJavLayout,javLayout,setPhotoLayout:storePhotoLayout,syncPhotoWalls,openEntity,photoViewActive,

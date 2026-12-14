@@ -3,12 +3,15 @@
  * 封面派生档与 3x3 接触印相悬停、惰性语言命名空间及 React 19.3 <Activity> 热面保活。 */
 import { Activity, act, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   getLogicalCardOrder,
   resetSelectionStoreForTests,
+  SELECTION_STORE_SET,
   setLogicalCardOrder,
+  syncSelectionSets,
   syncSelectionSnapshot,
   useCardSelected,
 } from '../../src/application/selection-store';
@@ -33,10 +36,17 @@ import {
   TUTORIAL_PROGRESS_KEY,
 } from '../../src/query/bootstrap';
 import { MEDIA_SOURCES_KEY } from '../../src/query/media-sources';
+import { CatalogGridPage } from '../../src/react/catalog-grid/catalog-grid-page';
+import type { CatalogGridProps, MediaItem } from '../../src/react/catalog-grid/types';
+import { EntityOnline } from '../../src/react/entity-body/entity-online';
+import { FollowFeedPage } from '../../src/react/follow-feed/follow-feed-page';
+import type { FollowFeedProps, FollowGroup, FollowPage } from '../../src/react/follow-feed/follow-feed';
+import { JunkQueuePage } from '../../src/react/junk-queue/junk-queue-page';
 import { queryClient } from '../../src/react/query';
 import { useVirtualGrid, type VirtualGridResult } from '../../src/react/components/use-virtual-grid';
 import { createResultRefresher, registerVisiblePages } from '../../src/react/result-updates';
 import { PROFILE_SETTINGS_KEY } from '../../src/table-column-order';
+import { initMiddleTruncate } from '../../src/ui-kit/middle-truncate';
 import { observeScrollRegions } from '../../src/ui-kit/scroll';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -388,5 +398,245 @@ describe('React 19.3 <Activity> 热浏览面保活', () => {
     await act(async () => { setMode?.('visible') });
     expect(effectActive).toBe(true);
     expect(activityHost.querySelector('[data-browse-count]')?.textContent).toBe('1');
+  });
+});
+
+describe('Verifier 审计回归防护（SELECTION_STORE_SET / ShortsStrip / 触摸长按 / JunkCard 截断 / 单列瀑布流）', () => {
+  const sampleMediaHelpers = {
+    titleHtml: (_item: MediaItem, raw: string) => raw,
+    displayName: (_item: MediaItem, raw: string) => raw,
+    badgeHtml: () => '',
+    tagLabel: (tag: string) => tag,
+    avatar: () => ({ html: '', face: '' }),
+  };
+  const sampleMediaActions = {
+    open: vi.fn(), openResource: vi.fn(), openShort: vi.fn(), openShorts: vi.fn(),
+    openMix: vi.fn(), mixRelated: vi.fn(async () => []), openEntity: vi.fn(),
+    toggleSelection: vi.fn(), selectCardRectangle: vi.fn(),
+    openEditions: vi.fn(), openParts: vi.fn(), openTok: vi.fn(),
+    openUnowned: vi.fn(), toggleTag: vi.fn(), resourceOperation: vi.fn(async () => {}),
+    restore: vi.fn(async () => {}), purge: vi.fn(async () => {}),
+    reveal: vi.fn(async () => ''), watchLater: vi.fn(async () => {}),
+    rate: vi.fn(async () => {}), canFlip: () => false,
+  };
+
+  it('SELECTION_STORE_SET 在 JunkQueuePage、EntityOnline、ItemsGrid 中均响应细粒度 store 更新', async () => {
+    // 1. JunkQueuePage + pickAll
+    const countRow = document.createElement('div');
+    document.body.append(countRow);
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, status: 200,
+      json: async () => ({
+        items: [{ id: 101, name: 'promo-101.mp4', junk_kind: 'video', why: 'ad', size: 1024, location: 'local' }],
+        total: 1, all_total: 1, dismissed_total: 0, counts: { video: 1 },
+      }),
+    })));
+    syncSelectionSets({ selected: new Set([101]), followSelected: new Set([77]), selectMode: true });
+    const junkHost = await mount(
+      <QueryClientProvider client={queryClient}>
+        <JunkQueuePage
+          kind="" view="pending" helpers={{ badgeHtml: () => '' }}
+          actions={{
+            navigate: vi.fn(), toggleSelection: vi.fn(), selectAll: vi.fn(), open: vi.fn(),
+            reveal: vi.fn(async () => ''), operate: vi.fn(async () => {}), disposeAll: vi.fn(),
+          }}
+          batchSize={60} revision={1} selectMode={true} selected={SELECTION_STORE_SET}
+          countRow={countRow} skeletonHtml={() => ''} settled={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    for (let i = 0; i < 20 && !junkHost.querySelector('[data-junk-card]'); i += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) });
+    }
+    expect(junkHost.querySelector('[data-junk-card][data-id="101"]')?.hasAttribute('data-selected')).toBe(true);
+    expect(countRow.querySelector<HTMLButtonElement>('[aria-pressed]')?.getAttribute('aria-pressed')).toBe('true');
+
+    // 2. EntityOnline (<FollowCard> 读取 follow store)
+    const followGroup: FollowGroup = {
+      primary: {
+        id: 77, title: 'Online Post 77', status: 'new', provider: 'kemono', provider_label: 'Kemono',
+        source_id: 1, published_at: '2026-09-10T08:00:00Z', media_kind: 'video', playable: true,
+        thumb_url: '/thumb/77', tags: [],
+      },
+      variants: [], duplicates: [], stack: null,
+    };
+    const followPage: FollowPage = {
+      groups: [followGroup], counts: { new: 1, saved: 0, ignored: 0 }, sources: [],
+      author_aliases: [], offset: 0, has_more: false,
+      facets: { authors: [], providers: [], tags: [], works: [] },
+    };
+    const onlineHost = await mount(
+      <QueryClientProvider client={queryClient}>
+        <EntityOnline
+          view={{ status: '', media: 'videos', author: '', provider: '', work: '', tags: [], durMin: 0, durMax: 0, q: '', sort: 'new', dir: 'desc', seed: 1 }}
+          media="videos"
+          result={{ isPending: false, isPlaceholderData: false, isError: false, error: null, data: { pages: [followPage], pageParams: [0] }, refetch: vi.fn(), fetchNextPage: vi.fn() } as never}
+          data={followPage} visible={[followGroup]}
+          context={{ sources: [], aliases: [], credentials: new Set() }}
+          photoSize="small" photoLayout="masonry" imagesOnly={false}
+          helpers={{ workMark: () => '', tagLabel: s => s, wireDrag: () => {}, wireScroller: () => {}, listSkeletonHtml: () => '', jobProgress: () => {} }}
+          actions={{ route: () => {}, shuffle: () => {}, loaded: () => {}, openDetail: () => {}, openAuthor: () => {}, toggleSelection: () => {}, setImagesOnly: () => {}, setPhotoLayout: () => {}, canFlip: () => false, toast: () => {}, failure: () => {}, checkReport: () => {} }}
+          clearFilters={() => {}} selectMode={true} selected={SELECTION_STORE_SET}
+        />
+      </QueryClientProvider>,
+    );
+    expect(onlineHost.querySelector('[data-follow-item="77"]')?.hasAttribute('data-selected')).toBe(true);
+    await act(async () => {
+      syncSelectionSets({ selected: new Set([101]), followSelected: new Set(), selectMode: true });
+    });
+    expect(onlineHost.querySelector('[data-follow-item="77"]')?.hasAttribute('data-selected')).toBe(false);
+
+    // 3. ItemsGrid (CatalogGridPage mode="items")
+    const itemsHost = await mount(
+      <QueryClientProvider client={queryClient}>
+        <CatalogGridPage
+          mode="items"
+          items={[{ id: 101, name: 'Work 101', has_thumb: true }]}
+          helpers={sampleMediaHelpers} actions={sampleMediaActions}
+          layout={{ active: false, size: 'small', portrait: false, javImage: 'cover' }}
+          selectMode={true} selected={SELECTION_STORE_SET} seekSeconds={10}
+          revision={1} wireDrag={() => {}} skeletonHtml={() => ''}
+        />
+      </QueryClientProvider>,
+    );
+    expect(itemsHost.querySelector('[data-media-card][data-id="101"]')?.hasAttribute('data-selected')).toBe(true);
+  });
+
+  it('CatalogGridPage 容器事件不互相覆盖：pointerdown 预取（含 ShortsStrip）与触摸长按右键菜单均生效', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('orient=portrait')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            items: [{ id: 909, name: 'Short 909', has_thumb: true, location: 'local', medium: 'video' }],
+            total: 1, has_more: false,
+          }),
+        };
+      }
+      if (url.startsWith('/api/items')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            items: Array.from({ length: 12 }, (_, idx) => ({
+              id: idx + 1, name: `Video ${idx + 1}`, has_thumb: true, location: 'local', medium: 'video',
+            })),
+            total: 12, has_more: false,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ id: 1, total: 12 }) };
+    }));
+
+    syncSelectionSets({ selected: new Set([909]), followSelected: new Set(), selectMode: false });
+    const gridProps: CatalogGridProps = {
+      mode: 'catalog',
+      helpers: sampleMediaHelpers, actions: sampleMediaActions,
+      layout: { active: false, size: 'small', portrait: false, javImage: 'cover' },
+      selectMode: false, selected: SELECTION_STORE_SET, seekSeconds: 10,
+      revision: 1, wireDrag: () => {}, skeletonHtml: () => '',
+      filters: { sort: 'new' }, batchSize: 60, shorts: true, shortsLimit: 6,
+      excludeVertical: true, mix: false,
+    };
+    const host = await mount(
+      <QueryClientProvider client={queryClient}>
+        <CatalogGridPage {...gridProps} />
+      </QueryClientProvider>,
+    );
+    for (let i = 0; i < 40 && !host.querySelector('[data-shorts-strip] [data-media-card][data-id="909"]'); i += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) });
+    }
+
+    // ShortsStrip 使用 SELECTION_STORE_SET 高亮
+    const shortCard = host.querySelector<HTMLElement>('[data-shorts-strip] [data-media-card][data-id="909"]');
+    expect(shortCard).not.toBeNull();
+    expect(shortCard!.hasAttribute('data-selected')).toBe(true);
+
+    // 1. pointerdown on main card triggers prefetch (not overwritten by gridMenu.touchProps!)
+    const mainCard = host.querySelector<HTMLElement>('[data-media-grid] [data-media-card][data-id="1"]')!;
+    requestedUrls.length = 0;
+    await act(async () => {
+      mainCard.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', isPrimary: true }));
+    });
+    expect(requestedUrls.some(url => url.startsWith('/api/item?id=1'))).toBe(true);
+
+    // 2. pointerdown on ShortsStrip card also triggers prefetch (cuts indexed in itemByIdRef!)
+    requestedUrls.length = 0;
+    await act(async () => {
+      shortCard!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', isPrimary: true }));
+    });
+    expect(requestedUrls.some(url => url.startsWith('/api/item?id=909'))).toBe(true);
+
+    // 3. Touch long-press on a card descendant dispatches contextmenu on <article data-media-card> and opens delegated menu
+    vi.useFakeTimers();
+    cleanups.push(() => vi.useRealTimers());
+    const openBtn = mainCard.querySelector<HTMLElement>('[data-media-open]')!;
+    await act(async () => {
+      openBtn.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true, pointerType: 'touch', isPrimary: true, pointerId: 7, clientX: 40, clientY: 40,
+      }));
+    });
+    await act(async () => { vi.advanceTimersByTime(520) });
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  });
+
+  it('middle-truncate 不跳过 JunkCard 标题（[data-media-card][data-junk-card]）', async () => {
+    const dispose = initMiddleTruncate(document);
+    cleanups.push(dispose);
+
+    const card = document.createElement('article');
+    card.setAttribute('data-media-card', '');
+    card.setAttribute('data-junk-card', '');
+    const title = document.createElement('span');
+    title.setAttribute('data-middle-truncate', '');
+    title.textContent = 'long-junk-filename-001.mp4';
+    card.append(title);
+    document.body.append(card);
+
+    await new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+    await new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+    expect(title.getAttribute('aria-label')).toBe('long-junk-filename-001.mp4');
+  });
+
+  it('1 列瀑布流照片墙保留 [data-masonry-col] 容器，避免命中 row-gap: 0 导致竖向无间距', async () => {
+    const imgGroup = (id: number): FollowGroup => ({
+      primary: {
+        id, title: `Photo ${id}`, status: 'new', provider: 'kemono', provider_label: 'Kemono',
+        source_id: 1, published_at: '2026-09-10T08:00:00Z', media_kind: 'image', playable: false,
+        thumb_url: `/thumb/${id}`, width: 800, height: 1000, tags: [],
+      },
+      variants: [], duplicates: [], stack: null,
+    });
+    const page: FollowPage = {
+      groups: [imgGroup(1), imgGroup(2)],
+      counts: { new: 2, saved: 0, ignored: 0 }, sources: [], author_aliases: [],
+      offset: 0, has_more: false, facets: { authors: [], providers: [], tags: [], works: [] },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => ({
+      ok: true, status: 200,
+      json: async () => (String(input).includes('credentials') ? { providers: [] } : page),
+    })));
+    const followProps: FollowFeedProps = {
+      view: { status: '', media: 'images', author: '', provider: '', work: '', tags: [], durMin: 0, durMax: 0, q: '', sort: 'new', dir: 'desc', seed: 7 },
+      seed: 7, revision: 1, selectMode: false, selected: SELECTION_STORE_SET,
+      photoSize: 'big', photoLayout: 'masonry', imagesOnly: false,
+      helpers: { workMark: () => '', tagLabel: s => s, wireDrag: () => {}, wireScroller: () => {}, listSkeletonHtml: () => '', jobProgress: () => {} },
+      actions: { route: () => {}, shuffle: () => {}, loaded: () => {}, openDetail: () => {}, openAuthor: () => {}, toggleSelection: () => {}, setImagesOnly: () => {}, setPhotoLayout: () => {}, canFlip: () => false, toast: () => {}, failure: () => {}, checkReport: () => {} },
+    };
+    const host = await mount(
+      <QueryClientProvider client={queryClient}>
+        <FollowFeedPage {...followProps} />
+      </QueryClientProvider>,
+    );
+    for (let i = 0; i < 30 && !host.querySelector('[data-follow-wall]'); i += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) });
+    }
+    const wall = host.querySelector<HTMLElement>('[data-follow-wall][data-layout="masonry"]')!;
+    expect(wall).not.toBeNull();
+    // 即使在单列（默认 1 列）下，也必须由 [data-masonry-col] 包裹，不能出现直接子卡片
+    expect(wall.querySelectorAll(':scope > [data-masonry-col]').length).toBeGreaterThanOrEqual(1);
+    expect(wall.querySelectorAll(':scope > [data-media-card]').length).toBe(0);
   });
 });

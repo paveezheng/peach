@@ -614,9 +614,10 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
   };
   let body: ReactNode;
   if (facets.visible.length) {
-    if (masonry && masonryColumns > 1) {
-      const buckets: FollowGroup[][] = Array.from({ length: masonryColumns }, () => []);
-      facets.visible.forEach((group, index) => buckets[index % masonryColumns]!.push(group));
+    if (masonry) {
+      const cols = Math.max(1, masonryColumns);
+      const buckets: FollowGroup[][] = Array.from({ length: cols }, () => []);
+      facets.visible.forEach((group, index) => buckets[index % cols]!.push(group));
       body = buckets.map((bucket, col) => (
         <div key={col} data-masonry-col="" style={{ display: 'flex', flexDirection: 'column', gap: masonryGap, minWidth: 0 }}>
           {bucket.map(renderCard)}
