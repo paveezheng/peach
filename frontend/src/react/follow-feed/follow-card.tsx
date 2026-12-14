@@ -34,6 +34,7 @@ import { OpenDetailsIcon, SelectItemsIcon } from '../components/action-icons';
 import { useWorkContextMenu, type WorkContextOperation } from '../components/work-context-menu';
 import { ActionSpinner } from '../components/action-spinner';
 import { Note } from '../components/note';
+import { useCardSelected } from '../../application/selection-store';
 
 /** 时长只在是真时长时写：来源没给、给了 0 或给了一个明显是占位的数，都不出这一格。 */
 const realDuration = (value: unknown) => Number(value) > 0;
@@ -57,7 +58,8 @@ export interface FollowCardProps {
   authorSources: readonly FollowSource[];
   media: FollowMedia;
   context: FollowContext;
-  selected: boolean;
+  selected?: boolean;
+  selectionId?: number;
   selectMode: boolean;
   /** 这张卡正在写的那一下（状态或保存），和写失败时留在卡上的那一句。 */
   busy: string;
@@ -74,6 +76,12 @@ const NoThumb = ({ provider }: { provider: string }) => (
   <span data-follow-nothumb="" dangerouslySetInnerHTML={{ __html: sourceMark(provider) }} />
 );
 
+function sizedFollowUrl(url: string): string {
+  if (!url.startsWith('/follow-image?') || url.includes('thumb=')) return url;
+  const tier = (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1) <= 2 ? 2 : 1;
+  return `${url}&thumb=${tier}`;
+}
+
 /** 卡面图片失败时尝试原图代理；数据刷新时允许失败图片重新取图。 */
 function Thumb({ src, fallback, width, height, provider, onLearn, retryKey }: {
   src: string; fallback?: string; width?: number; height?: number; provider: string;
@@ -86,7 +94,7 @@ function Thumb({ src, fallback, width, height, provider, onLearn, retryKey }: {
   useEffect(() => { setBroken(false) }, [retryKey]);
   if (broken) return <NoThumb provider={provider} />;
   return (
-    <img src={proxied ? fallback : src} alt="" loading="lazy" referrerPolicy="no-referrer"
+    <img src={proxied ? fallback : sizedFollowUrl(src)} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer"
       width={width || natural?.width} height={height || natural?.height}
       onError={() => {
         if (fallback && fallback !== src && !proxied) setProxied(true);
@@ -104,8 +112,9 @@ function Thumb({ src, fallback, width, height, provider, onLearn, retryKey }: {
 
 function FollowCardView(props: FollowCardProps) {
   const menu = useWorkContextMenu();
-  const { group, authorSources, media, context, selected, selectMode, busy, failure, actions } = props;
+  const { group, authorSources, media, context, selected: controlledSelected, selectionId, selectMode, busy, failure, actions } = props;
   const item = itemForMedia(group, media);
+  const selected = useCardSelected(selectionId ?? item.id, controlledSelected, 'follow');
   const imageView = media === 'images';
   const selectedMedia = imageView ? (item.media_items || []).find((entry) => entry.media_kind === 'image') : undefined;
   const thumbUrl = selectedMedia?.thumb_url || item.thumb_url || '';
@@ -202,7 +211,7 @@ function FollowCardView(props: FollowCardProps) {
             <div data-mix-faces="" hidden={!flip.faces.length}>
               {flip.faces.map((src, index) => (
                 <div key={src} data-mix-face={index === flip.current ? 'on' : index === flip.leaving ? 'off' : ''}>
-                  <img src={src} alt="" loading="eager" referrerPolicy="no-referrer" />
+                  <img src={sizedFollowUrl(src)} alt="" loading="eager" decoding="async" referrerPolicy="no-referrer" />
                 </div>
               ))}
             </div>

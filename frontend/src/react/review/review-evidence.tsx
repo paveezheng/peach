@@ -65,7 +65,7 @@ export function OriginAsset(
       <button type="button" onClick={() => openItem(asset.id)}
         className="flex aspect-card-cover w-20 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-2lg bg-media-placeholder outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring">
         {asset.preview_url
-          ? <img src={asset.preview_url} alt="" loading="lazy" className="size-full object-cover" />
+          ? <img src={asset.preview_url} alt="" loading="lazy" decoding="async" className="size-full object-cover" />
           : <span className="text-caption-1-regular text-text-secondary">{t('manage:shared.noCover')}</span>}
         <VisuallyHidden>{t('manage:reviewEvidence.openOriginalNamed', { name })}</VisuallyHidden>
       </button>
@@ -199,7 +199,7 @@ export function AssetPicker(
             <button key={asset.id} type="button" aria-pressed={on} title={asset.name}
               onClick={(event) => toggle(index, event.shiftKey)}
               className={cx('relative aspect-card-cover cursor-pointer overflow-hidden rounded-surface bg-media-placeholder outline-none transition-opacity focus-visible:ring-2 focus-visible:ring-border-focus-ring', on ? 'opacity-100 ring-2 ring-border-button-active ring-inset' : 'opacity-50')}>
-              <img src={`/poster?id=${asset.id}&c=4`} alt="" loading="lazy"
+              <img src={`/poster?id=${asset.id}&c=4`} alt="" loading="lazy" decoding="async"
                 className="size-full object-cover" />
               {/* 勾选的样子归注册表里那一枚：这里不另画一个，免得同一页出现两种「已选」。 */}
               <span className="absolute top-1 right-1">

@@ -33,6 +33,7 @@ import { EntityFilterPage } from '../entity-filter/entity-filter-page';
 import type { EntityHeroActions, EntityHeroHelpers } from '../entity-hero/entity-hero';
 import { EntityHeroPage } from '../entity-hero/entity-hero-page';
 import { feedNewKey, feedNewOptions, postFeedAction } from '../feed-new/feed-new';
+import { invalidateEntityProfileQueries } from '../result-updates';
 import { queryClient } from '../query';
 import { pageNavigationReady, rememberPageState } from '../../history/page-navigation';
 import {
@@ -277,7 +278,7 @@ function EntityLoaded(props: EntityPageProps & { entity: EntityPageData }) {
       const action = deleteProfilesAction(async result => {
         actions.avatarChanged();
         if (result.entity_ids.includes(entityId)) actions.openIndex();
-        await queryClient.invalidateQueries();
+        await invalidateEntityProfileQueries();
       });
       void runBulkAction(action, [{ entity_id: entityId, k: entity.canonical_name, n: entity.asset_count || 0 }],
         { receipt: helpers.receipt }).catch(error => helpers.failure(action.label, error));

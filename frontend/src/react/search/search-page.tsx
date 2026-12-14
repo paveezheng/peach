@@ -609,6 +609,7 @@ function Row({ entry, active, helpers, onPick, onPeek, onRemove, onOpenCredit, o
   onPick(entry: SearchOption): void; onPeek(card: SuggestCard): void; onRemove(value: string): Promise<void>;
   onOpenCredit(kind: string, name: string): void; onOpenPath(path: string): void;
 }) {
+  'use no memo';
   useEntityNames();
   const shared = {
     'data-search-value': entry.value, 'data-active': active ? '' : undefined,

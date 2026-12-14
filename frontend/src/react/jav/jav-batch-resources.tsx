@@ -24,6 +24,7 @@ export interface BatchResourceWork {
 }
 
 function ResourceWorkIdentity({ item }: { item: BatchResourceWork }) {
+  'use no memo';
   useEntityNames();
   const performers = item.performerRefs?.length
     ? joinList(item.performerRefs.map(person => entityDisplayName('performer', person.name, person.id)))

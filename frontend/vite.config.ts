@@ -5,7 +5,9 @@
  * 模块别名直接指向唯一源码，浏览器仅在启用开发取证时请求独立的 agentation 模块。 */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import babel from '@rolldown/plugin-babel';
 import tailwindcss from '@tailwindcss/vite';
+import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { browserArtifacts, browserSymbols } from './scripts/sentry-build.ts';
 
@@ -15,8 +17,18 @@ const rootManifest = JSON.parse(readFileSync(new URL('../package.json', import.m
 };
 const videojsVendor = fileURLToPath(new URL(`../web/vendor/videojs/${rootManifest.devDependencies['@videojs/cdn']}`, import.meta.url));
 
+const compilerPreset = reactCompilerPreset();
+// 路由桥接层（`src/react/router/pages/`）仅同步模块级可变历史状态并 return null，无 UI 渲染，跳过编译期记忆化。
+compilerPreset.rolldown = {
+  filter: {
+    id: {
+      exclude: [/\/node_modules\//, /\/src\/react\/router\/pages\//],
+    },
+  },
+};
+
 export default defineConfig({
-  plugins: [tailwindcss(), ...browserSymbols('peach-app')],
+  plugins: [react(), babel({ presets: [compilerPreset] }), tailwindcss(), ...browserSymbols('peach-app')],
   resolve: { alias: {
     'next/link': source('react/components/board-navigation-link.tsx'),
     '@peach/legacy/core': source('core/index.ts'), '@peach/legacy/ui': source('ui-kit/index.ts'),
@@ -54,7 +66,14 @@ export default defineConfig({
       output: {
         // chunk 与入口同前缀、平铺在 `web/dist/`：服务端只认这一种形态，名字里没有路径分隔符。
         chunkFileNames: 'peach-app.[name]-[hash].js',
-        codeSplitting: { groups: [{ name: 'main', tags: ['$initial'] }] },
+        // 排除入口文件本身，保留 `peach-app.js.map` 与 Debug ID，同时把全部首屏共享模块合并为单一不可变 `main` chunk（零启动瀑布）。
+        codeSplitting: {
+          groups: [{
+            name: 'main',
+            tags: ['$initial'],
+            test: (id: string) => !id.endsWith('/react/bootstrap.tsx') && !id.endsWith('\\react\\bootstrap.tsx'),
+          }],
+        },
         // Vite 8 的 ES 库模式默认关掉空白压缩并保留注解注释，导致产物含数万行空行；显式开启全量压缩。
         minify: true,
         comments: false,

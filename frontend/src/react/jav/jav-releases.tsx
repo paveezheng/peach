@@ -66,6 +66,7 @@ export function Releases({ readOnly, receipt, resource, query, navigate, clearTe
   readOnly: boolean; receipt(message: string): void; resource(work: DownloadPrefill): void; query: string;
   navigate(path: string): void; clearText(): void;
 }) {
+  'use no memo';
   const [filters, setFilters] = useState<ReleaseFilters>(() => releaseFilters(location.search));
   const preferredSize = useSyncExternalStore(appSettingsStore().subscribe, () => rememberedPageSize('jav-releases', 24));
   useEffect(() => {

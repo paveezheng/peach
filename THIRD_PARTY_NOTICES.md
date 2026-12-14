@@ -185,6 +185,10 @@ These tools build, check or deploy Peach. They are not part of the running appli
 | setup-uv | MIT | Installing uv in CI | [astral-sh/setup-uv](https://github.com/astral-sh/setup-uv) |
 | grpcio-tools | unverified | Generating the committed CloudDrive2 message code | [grpc/grpc](https://github.com/grpc/grpc) |
 | vite | MIT | Frontend build | [vitejs/vite](https://github.com/vitejs/vite) |
+| @vitejs/plugin-react | MIT | Vite React plugin and compiler preset | [vitejs/vite-plugin-react](https://github.com/vitejs/vite-plugin-react) |
+| @rolldown/plugin-babel | MIT | Babel transform bridge for Vite 8 / Rolldown | [rolldown/rolldown](https://github.com/rolldown/rolldown) |
+| @babel/core | MIT | Compile-time transform runtime for React Compiler | [babel/babel](https://github.com/babel/babel) |
+| babel-plugin-react-compiler | MIT | React 19 compile-time automatic memoization | [facebook/react](https://github.com/facebook/react) |
 | tailwindcss | MIT | Utility CSS generation | [tailwindlabs/tailwindcss](https://github.com/tailwindlabs/tailwindcss) |
 | @tailwindcss/vite | MIT | Tailwind CSS Vite plugin | [tailwindlabs/tailwindcss](https://github.com/tailwindlabs/tailwindcss) |
 | typescript | Apache-2.0 | Type checking | [microsoft/TypeScript](https://github.com/microsoft/TypeScript) |

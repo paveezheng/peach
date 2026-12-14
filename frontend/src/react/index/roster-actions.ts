@@ -3,7 +3,7 @@
  * 都走 `/api/entity-batch`（`src/peach/web_entity_batch.py`）。服务端回执只列这一批里真正变了的
  * 那几项，撤销按它原样反向做：原本就订着、就隐藏着、就在回收站里的，撤销时不会被一起改掉。 */
 import { apiGet, apiSend } from '../../api';
-import { queryClient } from '../query';
+import { invalidateEntityProfileQueries } from '../result-updates';
 import type { BulkAction } from '../components/bulk-action';
 import type { IndexKind, IndexPerson } from './index-data';
 import { t } from '../../i18n';
@@ -17,7 +17,7 @@ interface BatchResult { entity_ids?: number[]; asset_ids?: number[]; skipped: { 
 const send = (body: Record<string, unknown>) => apiSend<BatchResult>('/api/entity-batch', body, 'POST');
 const personId = (item: IndexPerson) => item.entity_id ?? item.id ?? 0;
 const ids = (items: readonly IndexPerson[]) => items.map(personId).filter(Boolean);
-const refresh = () => queryClient.invalidateQueries();
+const refresh = () => invalidateEntityProfileQueries();
 
 export interface ProfileDeleteResult {
   entity_ids: number[]; asset_ids: number[]; retained_entity_ids: number[];

@@ -3,12 +3,8 @@
  * 共享缓存、减弱动效与弹出层容器见 `providers.tsx`。 */
 import './styles.css';
 
-export { configureBatchDock } from './batch-dock/batch-dock-island';
 export { configureGlowPicker } from './glow-picker/glow-picker-island';
-export { configureImmerse } from './immerse/immerse-island';
 export { configureManageHeader } from './manage-header/manage-header-island';
 export { prefetchManagedRoute } from './router/managed-routes';
-export { configureSettingsPanel } from './settings-panel/settings-panel';
 export { configureSidebar } from './sidebar/sidebar-island';
-export { configureStage } from './stage/stage';
 export { mountToaster, showToast } from './toaster';

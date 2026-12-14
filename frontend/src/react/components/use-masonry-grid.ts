@@ -1,58 +1,35 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
-/** Grid 按列表顺序固定列归属，卡片高度只影响所在列的后续卡片。
- *  不用 CSS 多列：列平衡会在图片取得尺寸或续页后把已排好的卡片挪到别的列。 */
-export function useMasonryGrid(enabled: boolean, revision: string) {
+/** 按 `--photo-columns` 读取列数与行距，由容器侧单次 ResizeObserver 维护固定分列瀑布流。
+ *  卡片归属按 `index % columns` 稳定落列，图片解码后高度变化交给浏览器原生流式排版，
+ *  零逐卡 ResizeObserver、零 `getBoundingClientRect()`、零 2N 轨道重排。 */
+export function useMasonryGrid(enabled: boolean) {
   const host = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<{ columns: number; gap: string }>({ columns: 1, gap: '14px' });
   useLayoutEffect(() => {
     const wall = host.current;
-    if (!wall) return;
-    const cards = Array.from(wall.children).filter((node): node is HTMLElement =>
-      node instanceof HTMLElement && node.hasAttribute('data-media-card'));
-    if (!enabled) return;
-    let stopped = false;
+    if (!wall || !enabled) {
+      setLayout(current => (current.columns === 1 && current.gap === '14px' ? current : { columns: 1, gap: '14px' }));
+      return;
+    }
     let frame = 0;
-    const arrange = () => {
-      if (stopped) return;
-      const columns = Math.max(1, Number(getComputedStyle(wall).getPropertyValue('--photo-columns')) || 1);
-      cards.forEach((card, index) => {
-        card.style.gridColumn = String(index % columns + 1);
-      });
-      // 列宽确定后批量读取卡片盒高；轨道只取卡片边界，不按每个像素创建一条轨道。
-      const heights = cards.map((card) => Math.ceil(card.getBoundingClientRect().height));
-      const ends = Array<number>(columns).fill(0);
-      const boxes = heights.map((height, index) => {
-        const column = index % columns;
-        const top = ends[column]!;
-        const bottom = top + height + 14;
-        ends[column] = bottom;
-        return { top, bottom };
-      });
-      const lines = [...new Set([0, ...boxes.flatMap(({ top, bottom }) => [top, bottom])])].sort((a, b) => a - b);
-      const rows = new Map(lines.map((line, index) => [line, index + 1]));
-      wall.style.gridTemplateRows = lines.slice(1).map((line, index) => `${line - lines[index]!}px`).join(' ');
-      cards.forEach((card, index) => {
-        const box = boxes[index]!;
-        card.style.gridRow = `${rows.get(box.top)} / ${rows.get(box.bottom)}`;
-      });
+    const read = () => {
+      frame = 0;
+      const style = getComputedStyle(wall);
+      const columns = Math.max(1, Number(style.getPropertyValue('--photo-columns')) || 1);
+      const rowGap = style.rowGap && style.rowGap !== 'normal' && style.rowGap !== '0px' ? style.rowGap : '14px';
+      setLayout(current => (current.columns === columns && current.gap === rowGap ? current : { columns, gap: rowGap }));
     };
-    const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(arrange);
-    });
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(read);
+    };
+    const observer = new ResizeObserver(schedule);
     observer.observe(wall);
-    cards.forEach((card) => observer.observe(card));
-    arrange();
+    read();
     return () => {
-      stopped = true;
       cancelAnimationFrame(frame);
       observer.disconnect();
-      wall.style.removeProperty('grid-template-rows');
-      cards.forEach((card) => {
-        card.style.removeProperty('grid-column');
-        card.style.removeProperty('grid-row');
-      });
     };
-  }, [enabled, revision]);
-  return host;
+  }, [enabled]);
+  return { ref: host, columns: enabled ? layout.columns : 1, gap: layout.gap };
 }

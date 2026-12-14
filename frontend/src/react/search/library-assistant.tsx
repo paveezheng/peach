@@ -124,6 +124,7 @@ function searchSteps(turn: Turn | null, filters: Filters | null, results: Result
 }
 
 export function LibraryAssistant() {
+  'use no memo';
   const [query, setQuery] = useState(() => new URLSearchParams(location.search).get('ask')?.slice(0, 500) || '');
   const [scope, setScope] = useState<Scope>('library');
   const [exampleCategory, setExampleCategory] = useState('library');

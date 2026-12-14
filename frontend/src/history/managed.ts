@@ -35,6 +35,8 @@ export interface ManagedEntry {
   host: HTMLElement;
   /** 常驻组件：宿主是壳的节点，收起与抛错时只卸组件、不撤宿主。 */
   resident: boolean;
+  /** 经 `<Activity mode="hidden">` 保活的热浏览视图：已从容器摘下，切回时零重建恢复。 */
+  hidden?: boolean;
 }
 
 /** 路由树交给这里的首屏取数：按登记键取，中止后抛 `AbortError`。 */
@@ -52,7 +54,7 @@ export interface ManagedOpenOptions {
   /** 壳自己排好的框架：取齐首屏的那一刻由它把框架换进容器，返回页面画进去的宿主。不给就清空容器、
    *  放进一个新的 `.peach-react`。资料页要这个：浮层吸顶要它的父盒就是 `#index`，新作那一行是遗留层
    *  卡片、不进 `.peach-react`，所以框架的四块由壳排，页面只占其中一块，再经 portal 画进另外三块。 */
-  place?: (container: Element) => HTMLElement;
+  place?: (container: Element, reusedHost?: HTMLElement) => HTMLElement;
   /** 常驻组件（`openResidentSurface` 打开的那几座）：宿主归壳，收起与抛错时只卸组件、不撤宿主。 */
   resident?: boolean;
 }
@@ -75,6 +77,9 @@ export function preloadManagedRoutes(load: () => void): void {
   preload = load;
 }
 const entries = new Map<Element, ManagedEntry>();
+/** 保活的热浏览面（React 19.3 `<Activity mode="hidden">`），按 LRU 上限控制内存占用。 */
+const MAX_PARKED_SURFACES = 2;
+const parked = new Map<Element, ManagedEntry>();
 const pending = new Map<Element, Pending>();
 let revision = 0;
 const listeners = new Set<ManagedListener>();
@@ -112,17 +117,23 @@ export function managedEntry(container: Element): ManagedEntry | null {
 export function managedTaken(container: Element | null): boolean {
   return !!container && (entries.has(container) || pending.has(container));
 }
-/** 此刻画着的全部页面，路由树按它画 portal。 */
+/** 此刻画着的全部页面（不含后台保活项）。 */
 export const managedEntries = (): readonly ManagedEntry[] => [...entries.values()];
 
-/** 路由树订阅：每次换页、收起或就地更新都同步通知。 */
+/** 路由树渲染用的全部页面：含当前可见面及 `<Activity mode="hidden">` 保活面。 */
+export const managedRenderEntries = (): readonly ManagedEntry[] => [
+  ...entries.values(),
+  ...parked.values(),
+];
+
+/** 路由树订阅：每次换页、收起、保活或就地更新都同步通知。 */
 export function listenManagedEntry(listener: ManagedListener): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener) };
 }
 
 function notify(sync: boolean): void {
-  const shown = managedEntries();
+  const shown = managedRenderEntries();
   for (const listener of [...listeners]) listener(shown, sync);
 }
 
@@ -162,9 +173,21 @@ export async function openManagedRoute(path: string, props: object, options: Man
   settleLoading();
   if (!options.isCurrent()) return false;
   options.beforePlace?.();
+  // 若该容器有同路径的 `<Activity mode="hidden">` 保活面，直接放回原宿主并切回 visible，零重建恢复。
+  const kept = parked.get(container);
+  if (kept && kept.path === path && !options.resident) {
+    parked.delete(container);
+    releaseManagedRoute(container);
+    const host = options.place ? options.place(container, kept.host) : reuseHost(container, kept.host);
+    entries.set(container, { ...kept, props, host, hidden: false });
+    notify(true);
+    if (path.startsWith('/')) rememberPageState(`managed:${path}`, true);
+    return true;
+  }
+  if (kept) parked.delete(container);
   releaseManagedRoute(container);
   const host = options.place ? options.place(container) : defaultHost(container);
-  entries.set(container, { path, props, revision: mine.revision, container, host, resident: !!options.resident });
+  entries.set(container, { path, props, revision: mine.revision, container, host, resident: !!options.resident, hidden: false });
   notify(true);
   if (path.startsWith('/')) rememberPageState(`managed:${path}`, true);
   return true;
@@ -194,6 +217,34 @@ function defaultHost(container: Element): HTMLElement {
   return host;
 }
 
+function reuseHost(container: Element, host: HTMLElement): HTMLElement {
+  container.replaceChildren(host);
+  return host;
+}
+
+/** 将容器里的热浏览页挂起进 `<Activity mode="hidden">` 保活槽：立即卸载副作用并清空容器，切回同路径时零重建恢复。 */
+export function parkManagedRoute(container: Element): boolean {
+  const inflight = pending.get(container);
+  if (inflight) {
+    inflight.controller.abort();
+    pending.delete(container);
+    settleLoading();
+  }
+  const shown = entries.get(container);
+  if (!shown || shown.resident) return false;
+  entries.delete(container);
+  shown.host.remove();
+  parked.delete(container);
+  while (parked.size >= MAX_PARKED_SURFACES) {
+    const oldest = parked.keys().next().value;
+    if (!oldest) break;
+    parked.delete(oldest);
+  }
+  parked.set(container, { ...shown, hidden: true });
+  notify(true);
+  return true;
+}
+
 /** 把壳的开关合进此刻画着的那一页：代次不变，页面就地重渲染，不重挂、不重取。那个容器里还没画上
  *  （还在取首屏或已经收起）时是空操作，打开时交进去的那一份照旧。 */
 export function updateManagedRoute(container: Element | null, patch: object): void {
@@ -209,6 +260,7 @@ export function updateManagedRoute(container: Element | null, patch: object): vo
  *  这里只卸组件、不撤宿主。 */
 export function releaseManagedRoute(container: Element, ...more: Element[]): void {
   const removed: ManagedEntry[] = [];
+  let evictedParked = false;
   for (const target of new Set([container, ...more])) {
     const inflight = pending.get(target);
     if (inflight) {
@@ -221,15 +273,16 @@ export function releaseManagedRoute(container: Element, ...more: Element[]): voi
       entries.delete(target);
       removed.push(shown);
     }
+    if (parked.delete(target)) evictedParked = true;
   }
-  if (!removed.length) return;
+  if (!removed.length && !evictedParked) return;
   notify(true);
   for (const shown of removed) if (!shown.resident) shown.host.remove();
 }
 
-/** 应用卸载收起全部登记，并中止尚未成为页面的首屏请求。 */
+/** 应用卸载收起全部登记与保活面，并中止尚未成为页面的首屏请求。 */
 export function releaseAllManagedRoutes(): void {
-  const [first, ...rest] = new Set([...entries.keys(), ...pending.keys()]);
+  const [first, ...rest] = new Set([...entries.keys(), ...parked.keys(), ...pending.keys()]);
   if (first) releaseManagedRoute(first, ...rest);
 }
 

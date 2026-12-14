@@ -19,6 +19,7 @@ import type { FollowFeedActions, FollowFeedHelpers } from '../follow-feed/follow
 import type { EntityHeroData, HeroCostar } from '../entity-hero/entity-hero';
 import { feedNewOptions, type FeedRowHtml } from '../feed-new/feed-new';
 import type { IndexPerson, PeopleLayout } from '../index/index-data';
+import { DEFAULT_STALE_TIME } from '@peach/query';
 import { queryClient } from '../query';
 import { pendingRefetch } from '../components/pending-work';
 
@@ -298,6 +299,18 @@ export const photosOptions = (kind: string, name: string, set: number, seed: str
 
 export const codeSetsOf = (page: PhotoPage | null | undefined): EntityCodeSet[] =>
   page && !page.error ? (page.sets || []).filter((set) => set.kind === 'code') : [];
+
+/** 指针按下时的资料页意图预取：提前请求 `/api/entity` 并写入路由键与资料页键，点击打开时零等待。 */
+export function prefetchEntityIntent(kind: string, name: string): void {
+  if (!kind || !name) return;
+  const params = new URLSearchParams({ kind });
+  params.set(/^[0-9]+$/.test(name) ? 'id' : 'name', name);
+  void queryClient.prefetchQuery({
+    queryKey: ['entity-route', kind, name],
+    queryFn: ({ signal }) => api(`/api/entity?${params}`, { signal }) as Promise<EntityPageData>,
+    staleTime: DEFAULT_STALE_TIME,
+  });
+}
 
 /** 身份资料就绪后显示页头，作品、照片与新作独立预取；新鲜期内往返直接复用缓存，写操作与版本推送按需失效。 */
 export async function prefetchEntityPage(props: EntityPageProps): Promise<void> {

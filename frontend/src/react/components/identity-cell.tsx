@@ -13,6 +13,7 @@ export function IdentityCell({ kind, person, onOpen, face }: {
   kind: string; person: DetailEntityRef; onOpen(kind: string, name: string): void;
   face?: ReactNode;
 }) {
+  'use no memo';
   useEntityNames();
   const displayName = entityDisplayName(kind, person.name, person.id);
   const image = kind === 'performer' || kind === 'creator'

@@ -61,6 +61,7 @@ const columns = column.columns([
 export function SearchResults({ label, items, onPick }: {
   label: string; items: SearchResult[]; onPick?(id: string, value: boolean): void;
 }) {
+  'use no memo';
   const [search, setSearch] = useState('');
   const term = search.trim().normalize('NFKC').toLocaleLowerCase();
   const shown = term ? items.filter(item => [item.name, item.selectionName, item.providerLabel, item.url]

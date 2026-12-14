@@ -50,6 +50,7 @@ import { useCatalogListPosition } from '../catalog-grid/catalog-list-position';
 import { CatalogColumnFilter, CatalogColumnRangeFilter } from '../catalog-grid/catalog-column-filter';
 import { CountBadge } from '../components/status-label';
 import { LibraryMenu, SidebarFoot } from './sidebar-chrome';
+import { preloadRouteByKey } from '../router/managed-routes';
 
 /* 首页那一项的键是空串；空串写进 dataTransfer 等于没写，给它一个占位。 */
 const HOME = '__home__';
@@ -110,6 +111,7 @@ function Sidebar({ host: at, props: view, epoch }: { host: SidebarHost; props: S
 /* ── 导航 ── */
 
 function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: number; version: number }) {
+  'use no memo';
   const commit = useCommitNavigationOrder(at.store);
   const order = at.store.value.sidebarOrder;
   const byKey = new Map(at.navCatalog.map((item) => [item[0], item]));
@@ -156,7 +158,9 @@ function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: nu
             onClick={event => {
               if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button) return;
               event.preventDefault(); at.navTo(key);
-            }} onDoubleClick={() => at.navToTop()} onPointerEnter={glide.hover}
+            }} onDoubleClick={() => at.navToTop()}
+            onPointerEnter={event => { glide.hover(event); if (key) preloadRouteByKey(key) }}
+            onFocus={() => { if (key) preloadRouteByKey(key) }}
             {...reorder.bindings(key)}>
             {key === '' ? <img data-sidebar-home-logo="" src="/peach-logo-64.png"
               srcSet="/peach-logo-64.png 64w, /peach-logo-128.png 128w" sizes="24px" width={24} height={24} alt=""

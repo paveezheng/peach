@@ -7,7 +7,25 @@ import { attachOverlayScrollbar, detachOverlayScrollbar, pruneOverlayScrollbars,
 import { t } from '../i18n';
 
 const horizontalControls=new Map<Element,any>();
-let horizontalCleanup:MutationObserver|null|undefined;
+let horizontalRemovalObserver:MutationObserver|null=null;
+function syncHorizontalRemovalObserver():void{
+  if(!horizontalControls.size){
+    horizontalRemovalObserver?.disconnect();
+    horizontalRemovalObserver=null;
+    return;
+  }
+  if(horizontalRemovalObserver||typeof document==='undefined'||!document.body)return;
+  // 仅响应节点移除并按 O(已绑定横排数) 检查 `isConnected`，零全树扫描、零新增节点开销。
+  horizontalRemovalObserver=new MutationObserver(records=>{
+    if(records.some(record=>record.removedNodes.length>0))pruneHorizontalScrollers();
+  });
+  horizontalRemovalObserver.observe(document.body,{childList:true,subtree:true});
+}
+/** 清理已脱离文档的横向滚动控制器，复用滚动观察周期并监听节点移除自动回收。 */
+export function pruneHorizontalScrollers():void{
+  for(const [node,item] of horizontalControls)if(!node.isConnected)item.destroy();
+  syncHorizontalRemovalObserver();
+}
 /* 两次滚轮事件隔多久算下一次手势。触控板的惯性尾巴一格一格地来，间隔在几十毫秒；
    人停下来再滚一次，中间隔的比这长得多。 */
 const WHEEL_GESTURE_GAP=240;
@@ -185,9 +203,10 @@ export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,e
   const contents=new MutationObserver(()=>{syncObserved();scheduleUpdate(true)});
   contents.observe(el,{childList:true});
   // 外面手动叫的重算（换了版式、改了内容）连 `overflow-x` 与宽度缓存一起重读。
-  const control={options,update(){update(true)},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;dirty=false;resize.disconnect();observed.clear();contents.disconnect();horizontalControls.delete(el);delete el.dataset.scrollGesture;delete el.dataset.rectanglePan;if(start)delete document.documentElement.dataset.dragScrolling;if(!horizontalControls.size){horizontalCleanup?.disconnect();horizontalCleanup=null}}};
+  const control={options,update(){update(true)},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;dirty=false;resize.disconnect();observed.clear();contents.disconnect();horizontalControls.delete(el);syncHorizontalRemovalObserver();delete el.dataset.scrollGesture;delete el.dataset.rectanglePan;if(start)delete document.documentElement.dataset.dragScrolling}};
+  pruneHorizontalScrollers();
   horizontalControls.set(el,control);
-  if(!horizontalCleanup){horizontalCleanup=new MutationObserver(records=>{if(!records.some(record=>record.removedNodes.length))return;for(const [node,item] of horizontalControls)if(!node.isConnected)item.destroy()});horizontalCleanup.observe(document.body,{childList:true,subtree:true})}
+  syncHorizontalRemovalObserver();
   return control;
 }
 
@@ -402,44 +421,132 @@ export function wireScrollers(root:ParentNode=document):void{
 const BOARD_EDGE_SCROLLERS='.reviewtabs,.ftablewrap,.ui-board-local-nav,[data-manage-menu],'
   +'.follow-workspace-switch,.fmanagenav';
 
-/** 按实际 overflow 接管滚动容器；横向手势导航保留现有渐隐反馈。 */
-export function wireOverlayScrollbars(root:ParentNode=document,subtree=true):void{
-  const nodes=[...(root instanceof HTMLElement?[root]:[]),...(subtree?root.querySelectorAll<HTMLElement>('*'):[])];
-  nodes.filter(el=>el instanceof HTMLElement&&el.matches(BOARD_EDGE_SCROLLERS)).forEach(el=>wireHorizontalScroller(el));
+const DECORATIVE_SCROLL_ANCESTORS='.ovtrack,.ui-ov-edges,[data-glass-drift],[data-glass-backdrop],[data-glass-refract],[data-view-glide],[data-sidebar-glide]';
+/* 卡片与图片网格子树不含覆盖式垂直滚动容器；TreeWalker 直接整枝跳过，避免扫描数万节点。 */
+const SKIP_SCROLL_SUBTREE='[data-media-card],[data-media-grid],[data-follow-item],[data-photo-wall],[data-index-grid],[data-index-cell],[data-shorts-strip]';
+/* 响应式窗口缩放时只检查已登记或具备滚动语义的候选容器，不再整树 querySelectorAll('*')。 */
+const RESPONSIVE_SCROLL_CANDIDATES='[data-overlay-scroll],[data-overlay-scrollbar],[data-horizontal-scroll],'
+  +'[data-section-toc],[data-settings-scroll],[data-sidebar-scroll],[data-ai-search-scroll],[data-ai-search-rail],'
+  +'[data-media-directory-body],[data-directory-feedback],[data-tag-body],[data-mix-list],[data-wall-details-content],'
+  +'[data-ordered-preference-scroll],.folder-tree-scroller,.overflow-x-auto,.overflow-y-auto,.overflow-auto,'
+  +'.board-library-menu,.board-glow-menu,'+BOARD_EDGE_SCROLLERS;
+const NON_SCROLL_TAGS=new Set([
+  'SVG','USE','PATH','CIRCLE','RECT','LINE','POLYLINE','POLYGON','G','DEFS','FILTER',
+  'IMG','VIDEO','AUDIO','SOURCE','CANVAS','PICTURE','BR','HR','STYLE','SCRIPT','LINK','META','TITLE','TEMPLATE',
+  'SPAN','B','I','EM','STRONG','SMALL','TIME','CODE','KBD','MARK','SUP','SUB','LABEL','A','BUTTON','INPUT',
+  'H1','H2','H3','H4','H5','H6','P','DT','DD','OPTION','OPTGROUP','FIGCAPTION',
+]);
+const registeredScrollRegions=new Set<HTMLElement>();
+
+function hasInlineOverflow(el:HTMLElement):boolean{
+  const s=el.style;
+  return !!(s.overflow||s.overflowX||s.overflowY);
+}
+
+function isScrollCandidateElement(el:HTMLElement):boolean{
+  if(el===document.body||el===document.documentElement)return false;
+  if(el.hasAttribute('data-overlay-scroll')||el.hasAttribute('data-overlay-scrollbar')
+    ||el.hasAttribute('data-horizontal-scroll')||hasInlineOverflow(el)||el.matches(BOARD_EDGE_SCROLLERS))return true;
+  return !NON_SCROLL_TAGS.has(el.tagName);
+}
+
+function collectScrollCandidates(root:ParentNode,subtree:boolean):HTMLElement[]{
+  const result:HTMLElement[]=[];
+  if(root instanceof HTMLElement){
+    if(root.closest(DECORATIVE_SCROLL_ANCESTORS)||root.closest('[inert]')||root.closest(SKIP_SCROLL_SUBTREE))return result;
+    if(root.closest('[data-skeleton],[data-skeleton-tier]')){releaseOverlayScrollbars(root);return result}
+    if(isScrollCandidateElement(root))result.push(root);
+    if(!subtree)return result;
+  }
+  const walkerRoot=root instanceof Document?root.body||root.documentElement:root;
+  if(!walkerRoot||typeof document.createTreeWalker!=='function')return result;
+  const walker=document.createTreeWalker(walkerRoot,NodeFilter.SHOW_ELEMENT,{
+    acceptNode(node){
+      if(!(node instanceof HTMLElement))return NodeFilter.FILTER_REJECT;
+      if(node.matches(DECORATIVE_SCROLL_ANCESTORS)||node.hasAttribute('inert')||node.matches(SKIP_SCROLL_SUBTREE)){
+        return NodeFilter.FILTER_REJECT;
+      }
+      if(node.hasAttribute('data-skeleton')||node.hasAttribute('data-skeleton-tier')){
+        releaseOverlayScrollbars(node);
+        return NodeFilter.FILTER_REJECT;
+      }
+      return isScrollCandidateElement(node)?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_SKIP;
+    },
+  });
+  for(let cur=walker.nextNode();cur;cur=walker.nextNode())result.push(cur as HTMLElement);
+  return result;
+}
+
+function wireCandidateList(nodes:readonly HTMLElement[]):void{
+  if(!nodes.length)return;
+  for(const el of nodes)if(el.matches(BOARD_EDGE_SCROLLERS))wireHorizontalScroller(el);
   const gesture=(el:HTMLElement)=>el.hasAttribute('data-horizontal-scroll')
     ||(horizontalControls.has(el)&&horizontalControls.get(el).options.fade!==false);
   // 样式读取与轨道挂载分两段，避免每插入一条轨道就重新计算后面所有节点的样式。
-  const candidates=nodes.flatMap<{el:HTMLElement;axes:readonly ('x'|'y')[];position?:string}>(el=>{
-    if(!(el instanceof HTMLElement)||el===document.body||el===document.documentElement
-      ||el.closest('.ovtrack,.ui-ov-edges,[data-glass-drift],[data-glass-backdrop],[data-glass-refract],[data-view-glide],[data-sidebar-glide]'))return [];
-    if(el.closest('[data-skeleton],[data-skeleton-tier]')){detachOverlayScrollbar(el);return []}
-    if(el.closest('[inert]'))return [];
+  const candidates:{el:HTMLElement;axes:readonly ('x'|'y')[];position?:string}[]=[];
+  for(const el of nodes){
+    if(!el.isConnected||el===document.body||el===document.documentElement)continue;
+    if(el.closest(DECORATIVE_SCROLL_ANCESTORS)||el.closest('[inert]'))continue;
+    if(el.closest('[data-skeleton],[data-skeleton-tier]')){detachOverlayScrollbar(el);continue}
     const horizontalGesture=gesture(el),axes=horizontalGesture?['y'] as const:['y','x'] as const;
-    if(el.dataset.overlayScrollbar&&el.dataset.overlayAxes===axes.join(''))return [];
+    if(el.dataset.overlayScrollbar&&el.dataset.overlayAxes===axes.join(''))continue;
     const style=getComputedStyle(el);
     const vertical=/^(auto|scroll)$/.test(style.overflowY);
-    if(vertical||(!horizontalGesture&&/^(auto|scroll)$/.test(style.overflowX)))return [{el,axes,position:style.position}];
-    return horizontalGesture&&el.dataset.overlayScrollbar?[{el,axes:[] as const}]:[];
-  });
+    if(vertical||(!horizontalGesture&&/^(auto|scroll)$/.test(style.overflowX))){
+      candidates.push({el,axes,position:style.position});
+    }else if(horizontalGesture&&el.dataset.overlayScrollbar){
+      candidates.push({el,axes:[] as const});
+    }
+  }
   candidates.forEach(({el,axes,position})=>axes.length?attachOverlayScrollbar(el,{axes,position}):detachOverlayScrollbar(el));
 }
 
-/** 按新增子树及样式变化增量接管滚动区；响应式布局改变时刷新整棵树。 */
+/** 显式登记可滚动容器，避免依赖全树扫描。 */
+export function registerOverlayScrollRegion(el:HTMLElement|null):()=>void{
+  if(!el)return ()=>{};
+  registeredScrollRegions.add(el);
+  el.setAttribute('data-overlay-scroll','');
+  wireCandidateList([el]);
+  return ()=>{registeredScrollRegions.delete(el);detachOverlayScrollbar(el)};
+}
+
+/** 按实际 overflow 接管滚动容器；横向手势导航保留现有渐隐反馈。 */
+export function wireOverlayScrollbars(root:ParentNode=document,subtree=true):void{
+  wireCandidateList(collectScrollCandidates(root,subtree));
+}
+
+/** 按新增子树及样式变化增量接管滚动区；响应式布局改变时仅刷新已登记与已知滚动候选，不整树扫描。 */
 export function observeScrollRegions(root:HTMLElement=document.body):()=>void{
-  let frame=0;
+  let frame=0,resizeFrame=0;
   const pending=new Map<HTMLElement,boolean>();
-  const decorative=(node:Element)=>!!node.closest('.ovtrack,.ui-ov-edges,[data-glass-drift],[data-glass-backdrop],[data-glass-refract],[data-view-glide],[data-sidebar-glide]');
+  const decorative=(node:Element)=>!!node.closest(DECORATIVE_SCROLL_ANCESTORS);
+  const skippedSubtree=(node:Element)=>!!node.closest(SKIP_SCROLL_SUBTREE);
   const flush=()=>{
     frame=0;
     const trees=[...pending].filter(([node])=>node.isConnected);
     pending.clear();
-    for(const [node,subtree] of trees)if(!trees.some(([parent,deep])=>deep&&parent!==node&&parent.contains(node)))wireOverlayScrollbars(node,subtree);
+    for(const [node,subtree] of trees){
+      if(!trees.some(([parent,deep])=>deep&&parent!==node&&parent.contains(node))){
+        wireOverlayScrollbars(node,subtree);
+      }
+    }
     pruneOverlayScrollbars();
+    pruneHorizontalScrollers();
   };
   const queue=(node:HTMLElement,subtree=true)=>{
-    if(decorative(node))return;
+    if(decorative(node)||skippedSubtree(node))return;
     pending.set(node,(pending.get(node)??false)||subtree);
     if(!frame)frame=requestAnimationFrame(flush);
+  };
+  const flushResize=()=>{
+    resizeFrame=0;
+    if(!root.isConnected)return;
+    refreshOverlayScrollbars(root);
+    const targeted=new Set<HTMLElement>(registeredScrollRegions);
+    root.querySelectorAll<HTMLElement>(RESPONSIVE_SCROLL_CANDIDATES).forEach(el=>targeted.add(el));
+    wireCandidateList([...targeted]);
+    pruneOverlayScrollbars();
+    pruneHorizontalScrollers();
   };
   const observer=new MutationObserver(records=>{
     for(const record of records){
@@ -447,7 +554,7 @@ export function observeScrollRegions(root:HTMLElement=document.body):()=>void{
         if(record.target instanceof HTMLElement){
           if(record.attributeName==='data-theater')refreshOverlayScrollbars(record.target);
           /* `document.body` 的类名切换（例如滚动越过 8px 挂 `board-scrolled`、抽屉开合）不改变子孙 overflow，
-             跳过整树 `querySelectorAll('*') + getComputedStyle` 重扫。已接管的锚定菜单开合只需刷新自身轨道。 */
+             跳过整树 `getComputedStyle` 重扫。已接管的锚定菜单开合只需刷新自身轨道。 */
           if(record.target===document.body&&record.attributeName==='class')continue;
           if(record.attributeName==='hidden'&&record.target.hidden)continue;
           if(record.attributeName==='class'&&record.target.classList.contains('leaving'))continue;
@@ -455,17 +562,24 @@ export function observeScrollRegions(root:HTMLElement=document.body):()=>void{
             if(record.attributeName==='hidden')refreshOverlayScrollbars(record.target);
             continue;
           }
+          if((record.attributeName==='data-skeleton'||record.attributeName==='data-skeleton-tier')
+            &&record.target.hasAttribute(record.attributeName)){
+            releaseOverlayScrollbars(record.target);
+            continue;
+          }
           queue(record.target,record.attributeName!=='style');
         }
       }else{
-        for(const node of record.addedNodes)if(node instanceof HTMLElement)queue(node);
+        for(const node of record.addedNodes){
+          if(node instanceof HTMLElement&&!decorative(node)&&!skippedSubtree(node))queue(node);
+        }
         if(record.removedNodes.length&&!frame)frame=requestAnimationFrame(flush);
       }
     }
   });
-  observer.observe(root,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden','open','inert','data-skeleton','data-skeleton-tier','data-horizontal-scroll','data-theater']});
-  const resize=()=>queue(root);
+  observer.observe(root,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden','open','inert','data-skeleton','data-skeleton-tier','data-horizontal-scroll','data-theater','data-overlay-scroll']});
+  const resize=()=>{if(!resizeFrame)resizeFrame=requestAnimationFrame(flushResize)};
   window.addEventListener('resize',resize,{passive:true});
   queue(root);
-  return ()=>{observer.disconnect();window.removeEventListener('resize',resize);cancelAnimationFrame(frame);pending.clear();releaseOverlayScrollbars(root);pruneOverlayScrollbars()};
+  return ()=>{observer.disconnect();window.removeEventListener('resize',resize);cancelAnimationFrame(frame);cancelAnimationFrame(resizeFrame);pending.clear();releaseOverlayScrollbars(root);pruneOverlayScrollbars();pruneHorizontalScrollers()};
 }

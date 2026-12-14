@@ -146,6 +146,7 @@ function Glass(props: CatalogFilterProps) {
 
 /** 两排头像。空的一排仍占 28px，画出来就是一条什么都没有的空带，所以没人就不画那一排。 */
 function Tiers(props: CatalogFilterProps) {
+  'use no memo';
   useEntityNames();
   const { actions, helpers } = props;
   const tiers = props.tiers ?? { key: '', performers: [], studios: [] };

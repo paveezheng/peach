@@ -5,7 +5,7 @@ import { LOC } from '@peach/legacy/core';
 import { t } from '../../i18n';
 import { type DataColumn } from '../components/data-table';
 import { StatsWorkTable } from './stats-work-table';
-import { ListLibrary } from '../catalog-grid/catalog-list-page';
+import { ListLibrary } from '../catalog-grid/catalog-list-cells';
 import { Page } from '../components/page';
 import { rememberPageSize } from '../components/page-size-preferences';
 import { QueryErrorNote } from '../components/query-error-note';

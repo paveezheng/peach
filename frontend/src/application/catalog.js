@@ -7,7 +7,8 @@ import { nextRating, ratingStars } from '../react/components/rating-values';
 /* catalog 域控制器：本域状态与动作，启动由 Application 的生命周期统一安装。 */
 import { censorOn, preferencesState, refreshAll, replaceCatalogAddress, sidebarFacets, wireDrag } from './preferences.js';
 import { $, STATE_ROUTES, api, isCatalogPath, leadingGraphemes } from '../core';
-import { barsContext, detailReturnBarsContext, notifyShell, pageOpens, selectMode, selected, state, writeShell } from './../shell/index';
+import { barsContext, detailReturnBarsContext, followSelected, notifyShell, pageOpens, selectMode, selected, state, writeShell } from './../shell/index';
+import { SELECTION_STORE_SET, syncSelectionSets } from './selection-store';
 import { receiptsState } from './receipts.js';
 import { fetchBars, fetchFacets, fetchTopsPage } from './../catalog-bars';
 import { confirmModal, dissolveValue, fitSkeleton, wireHorizontalScroller } from '../ui-kit';
@@ -22,7 +23,7 @@ import { PORTRAIT } from '../core/stored-values';
 import { loadStage, stageApi } from '../react/application-residents';
 import { currentBarsContext, entityPageEntry, entityState, openEntity, pushEntityPage, routeEntityPage, sortKeys } from './entity.js';
 import { applicationEffects } from './effects';
-import { managedEntry, managedTaken, openManagedRoute, releaseManagedRoute, updateManagedRoute } from './../history/managed';
+import { managedEntry, managedTaken, openManagedRoute, parkManagedRoute, releaseManagedRoute, updateManagedRoute } from './../history/managed';
 import { catalogFilterSkeletonHtml } from './../catalog-filter-skeleton';
 import { catalogContentSkeletonHtml } from '../catalog-content-skeleton';
 import { discoveryGridSkeletonHtml, junkContentSkeletonHtml } from '../queue-skeleton';
@@ -495,6 +496,16 @@ export function clearCatalogGrid() {
     catalogState.controller.clear();grid.innerHTML='';
   }
 
+export function parkCatalogGrid() {
+    const grid=$('#grid');releaseHoverPreviews(grid);
+    if(catalogState.controller.page==='/'&&gridPainted()&&parkManagedRoute(grid)){
+      catalogState.controller.clear();grid.innerHTML='';
+      return;
+    }
+    releaseManagedRoute(grid);
+    catalogState.controller.clear();grid.innerHTML='';
+  }
+
 export function paintCatalogGrid(surface){return paintGridPage('/',catalogGridProps,surface,{place:revealRoutedPage})}
 
 export function paintJunkQueue(surface){return paintGridPage('/junk-files',junkQueueProps,surface)}
@@ -552,11 +563,12 @@ export function repaintCatalogGrid(){
 
 export function catalogGridProps(){
   const path=decodeURIComponent(location.pathname),home=isCatalogPath(path),trash=state.state==='trash';
+  syncSelectionSets({selected,followSelected,selectMode});
   return {
     mode:'catalog',helpers:catalogState.gridHelpers,actions:catalogState.gridActions,layout:catalogGridLayout(),
     wall:path==='/wall',
     restoreNavigation:restoringPage(),
-    selectMode,selected:new Set(selected),seekSeconds:preferencesState.appSettings.seekSeconds,revision:catalogState.controller.revision,
+    selectMode,selected:SELECTION_STORE_SET,seekSeconds:preferencesState.appSettings.seekSeconds,revision:catalogState.controller.revision,
     wireDrag,settled:settleCatalog,
     skeletonHtml:()=>catalogSkeletonHtml(),
     filters:{...state},batchSize:preferencesState.appSettings.batchSize,groupCollapse:preferencesState.appSettings.groupCollapse,
@@ -627,9 +639,10 @@ export async function runJunkOperation(it,operation){
 }
 
 export function junkQueueProps(){
+  syncSelectionSets({selected,followSelected,selectMode});
   return {
     ...junkRoute(location.search),helpers:catalogState.junkQueueHelpers,actions:catalogState.junkQueueActions,
-    batchSize:preferencesState.appSettings.batchSize,revision:catalogState.controller.revision,selectMode,selected:new Set(selected),
+    batchSize:preferencesState.appSettings.batchSize,revision:catalogState.controller.revision,selectMode,selected:SELECTION_STORE_SET,
     countRow:$('#count'),settled:settleCatalog,
     skeletonHtml:()=>junkContentSkeletonHtml(tr('shell:skeleton.loadingJunkFiles')),
     canLoadMore:()=>$('#stats').hidden&&$('#index').hidden,

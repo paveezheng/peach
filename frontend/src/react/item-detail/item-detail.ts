@@ -14,6 +14,7 @@ import type { AfterPlayback } from '@peach/appearance';
 import { apiGet, errorMessage } from '../../api';
 import { appSettingsStore } from '../../appearance/settings';
 import type { MediaCardActions, MediaCardHelpers, MediaCardLayout, MediaItem } from '../catalog-grid/types';
+import { DEFAULT_STALE_TIME } from '@peach/query';
 import { queryClient } from '../query';
 import type { PendingWorkItem } from '../components/pending-work';
 import { t } from '../../i18n';
@@ -223,13 +224,38 @@ export function queueNext(queue: DetailQueue | null, id: number, mode: AfterPlay
   return next ?? (mode === 'repeat-all' ? items[0] ?? null : null);
 }
 
-/** 首屏：先定队列（这一下要不要重取由壳说），再定停在哪一条，最后取那一条。要转走的几种情形
- *  （在线作品转关注详情、队列取不到退回普通详情、播放列表空了回列表页、条目已不在）交给壳，
- *  壳一换舞台，这一次挂载就作废，不会画出来。 */
+/** 指针按下时的意图预取（比 click 提前 ~80-120ms），命中缓存时舞台零骨架即开。 */
+export function prefetchItemIntent(id: number): void {
+  if (!Number.isFinite(id) || id <= 0) return;
+  if (queryClient.getQueryData(itemKey(id))) return;
+  void queryClient.prefetchQuery({
+    queryKey: itemKey(id),
+    queryFn: ({ signal }) => fetchItem(id, signal),
+    staleTime: DEFAULT_STALE_TIME,
+  });
+  void queryClient.prefetchQuery({
+    queryKey: relatedKey(id, 12),
+    queryFn: ({ signal }) => apiGet(RELATED_URL(id, 12), signal),
+    staleTime: DEFAULT_STALE_TIME,
+  });
+}
+
+/** 首屏：已知条目 id 时与队列、相关推荐并行取数（消除 3 跳串行瀑布），再按队列规则定帧与跳转。 */
 export async function prefetchItemDetail(props: ItemDetailProps, signal: AbortSignal): Promise<void> {
   const { queue: ref, actions } = props;
   let queue: DetailQueue | null = null;
   let seeded = false;
+
+  // 已知目标 id 且不是 Mix（Mix 会由队列端点写入种子）时，将 /api/item 与队列请求并行发出，消除串行等待。
+  const parallelItemId = props.id != null && ref?.kind !== 'mix' ? props.id : null;
+  const parallelItemPromise = parallelItemId != null
+    ? queryClient.fetchQuery({
+      queryKey: itemKey(parallelItemId),
+      queryFn: () => fetchItem(parallelItemId, signal),
+      staleTime: 0,
+    }).catch(error => ({ __failed: error as unknown }))
+    : null;
+
   if (ref) {
     const key = queueKey(ref);
     try {
@@ -254,11 +280,18 @@ export async function prefetchItemDetail(props: ItemDetailProps, signal: AbortSi
   }
   let item: DetailItem;
   /* 重开同一条也重取：缓存里那份是上一次打开时的，这期间封面、评分、标签都可能在别处改过，
-     而挂载不重取（`query.ts`）。只有 Mix 的种子不重取，取队列那一步刚把它写进缓存。 */
+     而挂载不重取（`query.ts`）。只有 Mix 的种子或本次已并行的同一条直接复用。 */
   const cachedItem = seeded && id === queue?.seedId ? queryClient.getQueryData<DetailItem>(itemKey(id)) : undefined;
   try {
-    item = cachedItem
-      || await queryClient.fetchQuery({ queryKey: itemKey(id), queryFn: () => fetchItem(id, signal), staleTime: 0 });
+    if (cachedItem) {
+      item = cachedItem;
+    } else if (parallelItemPromise && id === parallelItemId) {
+      const settled = await parallelItemPromise;
+      if (settled && typeof settled === 'object' && '__failed' in settled) throw settled.__failed;
+      item = settled as DetailItem;
+    } else {
+      item = await queryClient.fetchQuery({ queryKey: itemKey(id), queryFn: () => fetchItem(id, signal), staleTime: 0 });
+    }
   } catch (error) {
     if (signal.aborted) throw error;
     if (error instanceof ItemGone) { actions.redirect({ kind: 'gone' }); return }

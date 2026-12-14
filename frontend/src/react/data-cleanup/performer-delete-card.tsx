@@ -53,6 +53,7 @@ function performerDeleteBody(names: string[], examples: string[], plan: { total:
 }
 
 export function PerformerDeleteCard({ toast }: { toast(message: string): void }) {
+  'use no memo';
   useEntityNames();
   const query = useQuery({ queryKey: PERFORMER_DELETE_KEY, queryFn: ({ signal }) => fetchDeletePerformers(signal) });
   const [selected, setSelected] = useState<string[]>([]);

@@ -38,6 +38,7 @@ export function OnlineCatalogTable({ items, waiting, javImage, maker, genres, so
   onSort(key: OnlineSortKey, dir: 'asc' | 'desc'): void; onFilter(person: DiscoveryPerson): void;
   onStudio(id: string): void; onTag(id: string): void;
 }) {
+  'use no memo';
   const selection = useJavSelection();
   const selecting = Boolean(selection?.mode);
   const selectable = !waiting && items.some(item => item.code);

@@ -1,25 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   createColumnHelper, flexRender, rowPaginationFeature, rowSelectionFeature, rowSortingFeature,
   columnOrderingFeature, columnVisibilityFeature, tableFeatures, useTable, type RowSelectionState,
 } from '@tanstack/react-table';
-import { cardArtwork, relayoutCovers } from '@peach/card-art';
 import { fmtDur, fmtSize, requestErrorMessage } from '@peach/legacy/core';
 import { Checkbox } from '@/components/base/checkbox/checkbox';
 import { Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from '@/components/base/table/table';
 import { ChevronSortDown } from '@/components/foundations/icons/chevrons';
 import { EmptyStateView } from '../components/empty-state';
 import { apiGet } from '../../api';
-import { ArtSlot } from '../components/art-slot';
 import { useLibraryTints } from '../components/library-tint';
 import { catalogListSkeletonCellHtml } from '../../catalog-content-skeleton';
-import { editionNames, identityParts } from '../components/media-card';
-import { ListCredits } from '../components/list-credits';
-import { useEntityNames } from '../use-entity-names';
-import { SourceMark } from '../settings/section';
 import { DataTableFrame } from '../components/data-table-frame';
 import { DataTableFooter, DataTableSort } from '../components/table-controls';
 import { RetryNote } from '../components/grid-reveal';
@@ -33,14 +27,15 @@ import { useCatalogTablePreferences } from './catalog-column-widths';
 import { catalogColumns } from './catalog-table-columns';
 import { CatalogRating, catalogTableDate } from './catalog-table-controls';
 import { CatalogColumnFilter, CatalogColumnRangeFilter } from './catalog-column-filter';
+import { ListIdentity, ListLibrary, ListPeople, useCatalogArtworkWindow } from './catalog-list-cells';
 import { isColumnRangeKey } from '../../column-filters';
 import { TableColumnControls, TableColumnResizer } from '../components/table-column-controls';
 import { IndexSearch } from '../index/index-search';
 import { TableToolbar } from '../components/table-toolbar';
 import { TableSelectionHeader } from '../components/table-selection-header';
-import { joinList, t } from '../../i18n';
-import { codedText } from '../../core/server-text';
+import { t } from '../../i18n';
 import { MediaRowActions, useMediaContextMenu } from '../components/media-actions';
+import { useSelectionSet } from '../../application/selection-store';
 import './catalog-list.css';
 
 const features = tableFeatures({ rowSortingFeature, rowSelectionFeature, rowPaginationFeature, columnVisibilityFeature, columnOrderingFeature });
@@ -56,9 +51,12 @@ export function CatalogListPage(props: CatalogGridProps & {
   position: CatalogListPosition;
   setPosition: Dispatch<SetStateAction<CatalogListPosition>>;
 }) {
+  'use no memo';
+  const selected = useSelectionSet(props.selected, 'catalog');
+  const openItem = props.filters?.state === 'trash' ? props.actions.openResource : props.actions.open;
   const context = useMediaContextMenu();
-  const contextProps = (item: MediaItem) => ({ item, actions: props.actions, selected: props.selected.has(item.id),
-    onOpen: props.filters?.state === 'trash' ? props.actions.openResource : props.actions.open });
+  const contextProps = (item: MediaItem) => ({ item, actions: props.actions, selected: selected.has(item.id),
+    onOpen: openItem });
   const preferences = useCatalogTablePreferences();
   const tableTop = useRef<HTMLDivElement>(null);
   const filterHost = props.mode === 'entity' ? '#index' : props.filters?.state === 'trash' ? '#trashFilter' : '#catalogFilter';
@@ -97,8 +95,12 @@ export function CatalogListPage(props: CatalogGridProps & {
   const watchArtwork = useCatalogArtworkWindow();
   const artworkWindow = items.length >= 50 && typeof IntersectionObserver !== 'undefined' ? watchArtwork : undefined;
   const total = Number(result.data?.total || 0);
-  const missing = props.filters?.state === 'trash' ? [] : missingPreviewIds(items, props.layout.javImage);
-  const metered = props.filters?.state === 'trash' ? [] : meteredPreviewIds(items, props.layout.javImage);
+  const { missing, metered } = useMemo(() => (props.filters?.state === 'trash'
+    ? { missing: [] as number[], metered: [] as number[] }
+    : {
+      missing: missingPreviewIds(items, props.layout.javImage),
+      metered: meteredPreviewIds(items, props.layout.javImage),
+    }), [props.filters?.state, items, props.layout.javImage]);
   const [completionReserved] = useState(completionRowRemembered);
   useEffect(() => { if (result.data && !result.isPlaceholderData) rememberCompletionRow(missing.length > 0 || metered.length > 0) },
     [result.data, result.isPlaceholderData, missing.length, metered.length]);
@@ -117,7 +119,10 @@ export function CatalogListPage(props: CatalogGridProps & {
     if (!result.data || result.isPlaceholderData || offset < total || pagination.pageIndex === 0) return;
     setState(now => ({ ...now, pagination: { ...now.pagination, pageIndex: Math.max(0, Math.ceil(total / now.pagination.pageSize) - 1) } }));
   }, [result.data, result.isPlaceholderData, offset, total, pagination.pageIndex]);
-  const rowSelection: RowSelectionState = props.selectMode ? Object.fromEntries([...props.selected].map(id => [String(id), true])) : {};
+  const rowSelection: RowSelectionState = useMemo(
+    () => (props.selectMode ? Object.fromEntries([...selected].map(id => [String(id), true])) : {}),
+    [props.selectMode, selected],
+  );
   const columns = useMemo(() => {
     const helper = createColumnHelper<typeof features, MediaItem>();
     /* 列的先后照 `catalogColumns`，与骨架、「显示列」里的顺序同一份。 */
@@ -130,11 +135,11 @@ export function CatalogListPage(props: CatalogGridProps & {
         cell: ({ row }) => <ListIdentity item={row.original} helpers={props.helpers} javImage={props.layout.javImage}
           disabled={result.isPlaceholderData} watchArtwork={artworkWindow} onOpen={event => {
             if (props.selectMode) props.actions.toggleSelection(row.original.id, event.shiftKey);
-            else (props.filters?.state === 'trash' ? props.actions.openResource : props.actions.open)(row.original, event.currentTarget);
+            else openItem(row.original, event.currentTarget);
           }} /> }),
       helper.display({ id: 'library', header: t('catalog:shared.library'), cell: ({ row }) => <ListLibrary item={row.original} /> }),
       helper.display({ id: 'actions', header: t('catalog:mediaActions.label'), cell: ({ row }) =>
-        <MediaRowActions {...contextProps(row.original)} disabled={result.isPlaceholderData} /> }),
+        <MediaRowActions item={row.original} actions={props.actions} selected={row.getIsSelected()} onOpen={openItem} disabled={result.isPlaceholderData} /> }),
       helper.display({ id: 'people', header: t('catalog:shared.performers'), cell: ({ row }) => <ListPeople item={row.original} selectMode={props.selectMode} openEntity={props.actions.openEntity} openUnowned={props.actions.openUnowned} /> }),
       /* 标签与卡片同一套：关注条目的标签不可点，其余点一下按这个标签筛选。 */
       helper.display({ id: 'tags', header: t('catalog:shared.tags'), cell: ({ row }) => {
@@ -172,7 +177,7 @@ export function CatalogListPage(props: CatalogGridProps & {
       helper.accessor(item => item.release_date, { id: 'release', header: t('catalog:catalogList.releaseDate'), enableSorting: true,
         cell: ({ row }) => row.original.release_date || '—' }),
     ]).sort((a, b) => COLUMN_ORDER.indexOf(a.id!) - COLUMN_ORDER.indexOf(b.id!));
-  }, [props.helpers, props.actions, props.layout, props.selectMode, props.filters?.state, props.selected, result.isPlaceholderData, artworkWindow]);
+  }, [props.helpers, props.actions, props.layout, props.selectMode, openItem, result.isPlaceholderData, artworkWindow]);
   const table = useTable({
     features, columns, data: items, getRowId: item => String(item.id),
     manualSorting: true, manualPagination: true, rowCount: total,
@@ -190,7 +195,7 @@ export function CatalogListPage(props: CatalogGridProps & {
     onRowSelectionChange: updater => {
       const next = typeof updater === 'function' ? updater(rowSelection) : updater;
       for (const item of items) {
-        if (Boolean(next[String(item.id)]) !== props.selected.has(item.id)) props.actions.toggleSelection(item.id, false);
+        if (Boolean(next[String(item.id)]) !== selected.has(item.id)) props.actions.toggleSelection(item.id, false);
       }
     },
   });
@@ -283,96 +288,4 @@ export function CatalogListPage(props: CatalogGridProps & {
       scrollTarget={tableTop} stickyHeader={() => document.querySelector<HTMLElement>(`${filterHost} [data-filter-frame]`)}
       onChange={next => table.setPagination(next)} unit={t('catalog:catalogList.footerUnit')} pageUnit={t('catalog:catalogList.footerPageUnit')} /> : null}
   </div></>;
-}
-
-type WatchArtwork = (node: HTMLElement, onChange: (visible: boolean) => void) => () => void;
-
-/** 表格保留文字和按键位置，只有视口附近的行挂载封面。Ctrl+F 与方向键使用原来的行。 */
-export function useCatalogArtworkWindow(): WatchArtwork {
-  const callbacks = useRef(new WeakMap<Element, (visible: boolean) => void>());
-  const observer = useRef<IntersectionObserver | null>(null);
-  return useCallback((node, onChange) => {
-    const watching = observer.current ??= new IntersectionObserver(entries => {
-      for (const entry of entries) callbacks.current.get(entry.target)?.(entry.isIntersecting);
-    }, { rootMargin: '480px 0px' });
-    callbacks.current.set(node, onChange);
-    watching.observe(node);
-    return () => { callbacks.current.delete(node); watching.unobserve(node) };
-  }, []);
-}
-
-export function ListIdentity({ item, helpers, javImage, disabled = false, watchArtwork, href, onOpen }: {
-  item: MediaItem; helpers: Pick<CatalogGridProps['helpers'], 'displayName' | 'titleHtml'>; javImage: string;
-  disabled?: boolean; watchArtwork?: WatchArtwork | undefined; href?: string; onOpen?(event: MouseEvent<HTMLElement>): void;
-}) {
-  const picture = useRef<HTMLSpanElement>(null);
-  const [near, setNear] = useState(false);
-  useEffect(() => {
-    if (picture.current && watchArtwork) return watchArtwork(picture.current, setNear);
-  }, [watchArtwork]);
-  const showArtwork = !watchArtwork || near;
-  const artwork = showArtwork ? cardArtwork(item, 'small', false, javImage) : null;
-  /* 与卡片同一判据：按画幅筛时组里只剩这一卷或这一个版本，就按单个文件写。 */
-  const parts = Number(item.part_group?.count) > 1 ? item.part_group || null : null;
-  const editions = Number(item.edition_group?.count) > 1 ? item.edition_group || null : null;
-  const rawName = (parts ? codedText(parts, 'title') : '') || item.name || '';
-  const name = helpers.displayName(item, rawName).trim() || t('catalog:catalogList.untitled');
-  const titleHtml = helpers.titleHtml(item, rawName).trim() || t('catalog:catalogList.untitled');
-  useEntityNames();
-  const watched = !parts && Number(item.play_seconds) > 0 && Number(item.duration) > 0
-    ? Math.min(Number(item.play_seconds) / Number(item.duration), 1) : 0;
-  const flaggedBy = [Number(item.liked) > 0 ? t('catalog:catalogList.flagLiked') : '', Number(item.o_count) > 0 ? t('catalog:catalogList.flagClimax') : ''].filter(Boolean);
-  const glyph = (name: string) => <svg viewBox="0 0 24 24" aria-hidden="true"><use href={`#i-${name}`} /></svg>;
-  const Target = href ? 'a' : 'button';
-  const targetProps = href ? { href } : { type: 'button' as const, disabled };
-  return <div data-list-identity="">
-    <Target {...targetProps} data-list-open="" data-rectangle-trigger="" tabIndex={-1} aria-hidden="true" onClick={onOpen}>
-      <span ref={picture} data-list-picture="">{artwork?.html
-        ? <ArtSlot artwork={artwork} relayout={root => relayoutCovers(root, 'small')} />
-        : showArtwork ? <span>{t('catalog:catalogList.noPreview')}</span> : null}
-        {parts && !editions ? <span data-media-group="">{t('catalog:catalogList.partCount', { count: Number(parts.count) })}</span> : null}
-        {editions ? <span data-media-group="" title={editionNames(editions)}>{t('catalog:catalogList.editionCount', { count: Number(editions.count) })}</span> : null}
-        {watched > 0
-          ? <span data-media-progress="" role="progressbar" aria-label={t('catalog:catalogList.watchProgress')} aria-valuemin={0} aria-valuemax={100}
-            aria-valuenow={Math.round(watched * 100)}>
-            <i style={{ '--media-fill': `${(watched * 100).toFixed(1)}%` } as CSSProperties} />
-          </span>
-          : null}
-        {item.watch_later || flaggedBy.length
-          ? <span data-media-status="">
-            {item.watch_later ? <span data-status="later" title={t('catalog:shared.watchLater')} aria-label={t('catalog:shared.watchLater')}>{glyph('bookmark')}</span> : null}
-            {flaggedBy.length ? <span data-status="flagged" title={t('catalog:catalogList.flaggedBy', { reasons: joinList(flaggedBy) })}
-              aria-label={t('catalog:catalogList.flaggedBy', { reasons: joinList(flaggedBy) })}>{glyph('heart')}</span> : null}
-          </span>
-          : null}</span>
-    </Target>
-    <span data-list-text="">
-      <Target {...targetProps} data-list-name="" data-rectangle-trigger="" title={name} aria-label={href ? name : t('catalog:catalogList.openItem', { name })} onClick={onOpen}
-        dangerouslySetInnerHTML={{ __html: titleHtml }} />
-    </span>
-  </div>;
-}
-
-/** 媒体库那一列：标识加名字，与侧栏媒体库切换同一套。没有归属媒体库的写「—」。处理队列页的列表也用它。 */
-export function ListLibrary({ item }: { item: { library_id?: unknown } }) {
-  const tints = useLibraryTints({ names: true });
-  const tint = typeof item.library_id === 'string' && item.library_id ? tints.get(item.library_id) : undefined;
-  return tint?.name ? <span data-list-library="" title={t('catalog:catalogList.libraryName', { name: tint.name })}><SourceMark mark={tint.icon} /><span>{tint.name}</span></span> : '—';
-}
-
-/** 艺人那一列：头像与署名和卡片同一套（`identityParts`）。点头像或人名打开人物、厂牌页，没有署名的那批
- *  打开「未归属」；选择模式下不跳。 */
-export function ListPeople({ item, selectMode, openEntity, openUnowned }: {
-  item: MediaItem; selectMode: boolean; openEntity(kind: string, name: string): void; openUnowned(): void;
-}) {
-  useEntityNames();
-  const { avatar, who, cast } = identityParts(item, openEntity);
-  const openOwner = (event: MouseEvent<HTMLElement>) => {
-    if (selectMode) return;
-    const target = event.target as HTMLElement;
-    const entity = target.closest<HTMLElement>('[data-entity-kind]');
-    if (entity) { openEntity(entity.dataset.entityKind || '', entity.dataset.entityName || ''); return }
-    if (target.closest('[data-open-unowned]')) openUnowned();
-  };
-  return <ListCredits avatar={avatar} cast={cast} onClick={openOwner}>{who}</ListCredits>;
 }

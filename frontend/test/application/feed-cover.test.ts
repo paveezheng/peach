@@ -19,7 +19,7 @@ it('未入库新作的官方封面经 Peach 代理取图，页面不出现图床
   const host = render({ code: 'ABC-001', has_cover: false,
     cover_url: 'https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/abc00001/abc00001pl.jpg' });
   const image = host.querySelector('img')!;
-  expect(image.getAttribute('src')).toBe('/cover-image?code=ABC-001');
+  expect(image.getAttribute('src')).toBe('/cover-image?code=ABC-001&thumb=2');
   expect(host.innerHTML).not.toContain('dmm.co.jp');
 });
 

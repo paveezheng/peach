@@ -310,6 +310,7 @@ function AuthorCard(
 }
 
 export function SourceList(props: SourceListProps) {
+  'use no memo';
   const {
     data, sort, dir, page, layout, pageSize, selected, readOnly,
     onSort, onPage, onLayout, onPageSize, onSelected, toast, openFollow,

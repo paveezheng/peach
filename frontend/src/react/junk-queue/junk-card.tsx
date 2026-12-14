@@ -24,7 +24,7 @@ import { CardTags, Icon } from '../components/card-meta';
 import { suppressShiftTextSelection } from '../components/row-click';
 import { useDense } from '../components/use-dense';
 import { useLibraryTints } from '../components/library-tint';
-import { ListLibrary } from '../catalog-grid/catalog-list-page';
+import { ListLibrary } from '../catalog-grid/catalog-list-cells';
 import { busyProps } from '../settings/busy-props';
 import { t } from '../../i18n';
 import { partsLabel } from '../../core/server-text';

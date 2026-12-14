@@ -317,7 +317,7 @@ async function open(given: FollowFeedProps) {
 const authorOrder = (host: HTMLElement) =>
   [...host.querySelectorAll<HTMLElement>('button[data-follow-author]')].map((button) => button.dataset.followAuthor);
 const cardIds = (host: HTMLElement) =>
-  [...host.querySelectorAll<HTMLElement>('[data-follow-list] > [data-follow-item]')].map((card) => card.dataset.followItem);
+  [...host.querySelectorAll<HTMLElement>('[data-follow-list] [data-follow-item]')].map((card) => card.dataset.followItem);
 
 describe('页面', () => {
   it('创作者排按种子取样，换筛选推回来的新 view 不洗牌，换种子才换', async () => {

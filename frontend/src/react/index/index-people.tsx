@@ -23,6 +23,7 @@ import { rosterActions } from './roster-actions';
 import { toastHost } from './tag-operations';
 import { runBulkAction } from '../components/bulk-action';
 import { useWorkContextMenu, type WorkContextOperation } from '../components/work-context-menu';
+import { useVirtualGrid } from '../components/use-virtual-grid';
 import { serverLabels } from '../../core/server-text';
 import { t } from '../../i18n';
 
@@ -107,6 +108,7 @@ export function PeopleGrid(
     sorting?: IndexListSorting | undefined;
   },
 ) {
+  'use no memo';
   const company = isCompany(kind) || kind === 'series';
   const list = layout === 'list';
   const rectangle = useRectangleSelection(list ? undefined : onRectangle, { selecting: Boolean(picks) });
@@ -157,15 +159,27 @@ export function PeopleGrid(
     };
     return { key, cell, count: kind === 'agencies' ? (item.members ?? 0) : item.n };
   });
+  const virtual = useVirtualGrid({
+    count: cells.length,
+    estimatedRowHeight: big ? 260 : 190,
+    estimatedGap: 12,
+    overscanRows: 2,
+    minVirtualizeCount: 48,
+    disabled: list,
+  });
+  const visibleCells = !list && (virtual.startIndex > 0 || virtual.endIndex < cells.length)
+    ? cells.slice(virtual.startIndex, virtual.endIndex)
+    : cells;
   return (
-    <div data-index-grid="" data-layout={layout} data-cells={company ? 'company' : 'people'}
+    <div ref={list ? undefined : virtual.ref} style={list ? undefined : virtual.style}
+      data-index-grid="" data-layout={layout} data-cells={company ? 'company' : 'people'}
       data-select-mode={picks ? '' : undefined} {...rectangle}
       className={list ? undefined : `${company ? 'index-grid-company' : 'index-grid-person'} gap-3`}>
       {menu.menu}
       {list ? <IndexList preferenceId={`index-${kind}`} label={INDEX_TITLES[kind]} summary="columnDetails" actions={Boolean(picks)}
         rows={cells.map(({ key, count, cell }) => personRow(key, count, cell))}
         sorting={sorting} selecting={Boolean(picks)} onRectangle={onRectangle} />
-        : cells.map(({ key, cell }) => <Cell key={key} big={big} {...cell} />)}
+        : visibleCells.map(({ key, cell }) => <Cell key={key} big={big} {...cell} />)}
     </div>
   );
 }
@@ -177,6 +191,7 @@ export function OnlineAuthors(
   { items, layout, props: host, sorting }:
   { items: OnlineAuthor[]; layout: PeopleLayout; props: IndexProps; sorting?: IndexListSorting | undefined },
 ) {
+  'use no memo';
   useEntityNames();
   const big = layout === 'big';
   const list = layout === 'list';
@@ -195,11 +210,23 @@ export function OnlineAuthors(
     };
     return { key: author.key, cell, count: author.n };
   });
+  const virtual = useVirtualGrid({
+    count: cells.length,
+    estimatedRowHeight: big ? 260 : 190,
+    estimatedGap: 12,
+    overscanRows: 2,
+    minVirtualizeCount: 48,
+    disabled: list,
+  });
+  const visibleCells = !list && (virtual.startIndex > 0 || virtual.endIndex < cells.length)
+    ? cells.slice(virtual.startIndex, virtual.endIndex)
+    : cells;
   return (
-    <div data-index-grid="" data-layout={layout} data-cells="people" className={list ? undefined : 'index-grid-person gap-3'}>
+    <div ref={list ? undefined : virtual.ref} style={list ? undefined : virtual.style}
+      data-index-grid="" data-layout={layout} data-cells="people" className={list ? undefined : 'index-grid-person gap-3'}>
       {list ? <IndexList preferenceId="index-online-authors" label={t('catalog:peopleIndex.nounOnlineCreators')} summary="columnDetails"
         rows={cells.map(({ key, count, cell }) => personRow(key, count, cell))} sorting={sorting} />
-        : cells.map(({ key, cell }) => <Cell key={key} big={big} {...cell} />)}
+        : visibleCells.map(({ key, cell }) => <Cell key={key} big={big} {...cell} />)}
     </div>
   );
 }

@@ -128,7 +128,7 @@ export {
 } from './overlay';
 export { ROUTE_META, routeMetaOf, type RouteMeta } from './route-meta';
 export {
-  connectManagedRoutes, failManagedRoute, listenManagedEntry, managedEntries, managedEntry, managedTaken, openManagedRoute,
-  openResidentSurface, preloadManagedRoutes, releaseAllManagedRoutes, releaseManagedRoute, updateManagedRoute,
+  connectManagedRoutes, failManagedRoute, listenManagedEntry, managedEntries, managedEntry, managedRenderEntries, managedTaken, openManagedRoute,
+  openResidentSurface, parkManagedRoute, preloadManagedRoutes, releaseAllManagedRoutes, releaseManagedRoute, updateManagedRoute,
   type ManagedEntry, type ManagedOpenOptions, type ManagedPrefetch,
 } from './managed';

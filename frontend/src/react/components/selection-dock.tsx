@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { AnimatePresence, motion, useIsPresent } from 'motion/react';
+import { AnimatePresence, MotionConfig, motion, useIsPresent } from 'motion/react';
 import { useFocusVisible } from 'react-aria';
 import { Button } from '@/components/base/buttons/button';
 import { busyProps } from '../settings/busy-props';
@@ -127,5 +127,5 @@ function DockSurface({ actions, leading, children, count, label, placement = 'fl
 /** 持续挂载这个外壳，数量变化只更新内容，清空选择由内部完成退出。 */
 export function SelectionDock({ visible, ...props }: SelectionDockProps) {
   for (const entry of props.actions) assertBulkAction(entry.action);
-  return <AnimatePresence>{visible ? <DockSurface key="selection" {...props} /> : null}</AnimatePresence>;
+  return <MotionConfig reducedMotion="user"><AnimatePresence>{visible ? <DockSurface key="selection" {...props} /> : null}</AnimatePresence></MotionConfig>;
 }

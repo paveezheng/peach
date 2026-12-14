@@ -4,6 +4,7 @@ import { pageSelectPath } from '../react/components/page-selection';
 import { DIRECT_MANAGE_NAV, MANAGE_MENU_SECTIONS, MANAGE_SECTIONS, NAV_CATALOG, OPTIONAL_SIDEBAR_ITEMS, SIDEBAR_ITEMS, getManageMenuSections } from './navigation-items';
 import { FOLLOW_INITIAL_RANGE_OPTIONS } from './initial-follow-ranges';
 import { revealTexts } from '../ui-kit';
+import { bootstrapConfigurable } from '../query';
 import { $, ROUTE_ENTITIES, STATE_LABELS, STATE_ROUTES, api, isCatalogPath } from '../core';
 import { buildBars, catalogHeadProps, catalogLayoutProp, catalogState, clearCatalogGrid, commitContextFilter, goHome, homePath, loadCatalog, paintCatalogFilter, repaintCatalogGrid, syncCatalogFilterScreen } from './catalog.js';
 import { rememberedSidebarPath, requestPageTop } from '../history/page-navigation';
@@ -102,6 +103,12 @@ export function closeDrawerAfterNav(){if(narrowShell())openDrawer(false)}
 
 export function probeConfigurable(){
   if(runtimeConfigurable!==null)return;
+  const inline=bootstrapConfigurable();
+  if(inline!==null){
+    writeShell({runtimeConfigurable:inline});
+    if(inline&&manageSection())buildManageBar();
+    return;
+  }
   writeShell({runtimeConfigurable:false});
   api('/healthz').then(runtime=>{
     writeShell({runtimeConfigurable:!!runtime.configurable});

@@ -1,7 +1,7 @@
 import { peachHistory } from '@peach/history';
 import { isCatalogPath, ROUTE_STATES } from '@peach/legacy/core';
 import { entityLinkName } from '../../core/entity-links';
-import { WALL_FILTER_KEYS } from './wall-layout';
+import { WALL_FILTER_KEYS } from './wall-predicate';
 
 const PAGE_KINDS: Readonly<Record<string, string>> = {
   performers: 'performer', creators: 'creator', studios: 'studio', series: 'series', agencies: 'agency', tags: 'tag',

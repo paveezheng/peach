@@ -30,6 +30,7 @@ import { Note } from '../components/note';
 import { QueryErrorNote } from '../components/query-error-note';
 import { enterPageSelection, exitPageSelection, usePageSelection } from '../components/page-selection';
 import { useRectangleSelection, type RectangleCommit } from '../components/rectangle-selection';
+import { useVirtualGrid } from '../components/use-virtual-grid';
 import { SelectionDock } from '../components/selection-dock';
 import { FilenameComparison } from '../components/filename-comparison';
 import { ComparisonText } from '../review/comparison-text';
@@ -345,6 +346,17 @@ export function DuplicatesPage({ openItem, toast, failure }: DuplicatesProps) {
         keepRuleAction('all', t('cleanup:duplicates.trashGroup')),
       ];
 
+  const groupVirtual = useVirtualGrid({
+    count: groups.length,
+    estimatedRowHeight: 240,
+    estimatedGap: 16,
+    overscanRows: 2,
+    minVirtualizeCount: 24,
+  });
+  const visibleGroups = groupVirtual.startIndex === 0 && groupVirtual.endIndex === groups.length
+    ? groups
+    : groups.slice(groupVirtual.startIndex, groupVirtual.endIndex);
+
   return (
     <div className="mx-auto w-full max-w-board pb-10.5">
       {menu.menu}
@@ -405,7 +417,8 @@ export function DuplicatesPage({ openItem, toast, failure }: DuplicatesProps) {
         ? <div className="mb-5"><Note tone="error" title={t('cleanup:duplicates.trashFailed')}>{errorMessage(dispose.error)}</Note></div>
         : null}
       {groups.length
-        ? <div data-rectangle-gutter="" className="flow-root" {...groupRectangle}>{groups.map((group, index) => {
+        ? <div ref={groupVirtual.ref} style={groupVirtual.style} data-rectangle-gutter="" className="flow-root" {...groupRectangle}>{visibleGroups.map((group, offset) => {
+            const index = groupVirtual.startIndex + offset;
             const one = [group];
             const key = (rule: string) => `${index}:${rule}`;
             const groupSelected = picked.has(groupKey(group));

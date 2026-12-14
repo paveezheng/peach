@@ -15,7 +15,7 @@ import { indexPath, indexState, onlineAuthorRingHtml, openFollowAuthorFromIndex,
 import { applySourceStatus, censorOn, loadSourceStatus, preferencesState, wireAllDrag } from './preferences.js';
 import { loadBootstrap, resetBootstrapState } from '../query';
 import { scheduleIdle } from '../idle';
-import { mountBatchDock, runCatalogBatchFor, selectCardRectangle, setSelectMode } from './selection.js';
+import { runCatalogBatchFor, selectCardRectangle, setSelectMode } from './selection.js';
 import { releaseHoverPreviews } from './../card-art/hover';
 import { bootEntry, peachHistory } from './../history/index';
 import { $ } from '../core';
@@ -239,11 +239,12 @@ applicationEffects.own(peachHistory.listen(navigation=>{
 effects.own(resetBootstrapState);
 loadRouter(compositionState.shellActions).catch(error=>console.error('客户端导航装载失败',error));
 mountManageHeader();
-mountBatchDock();
+// 批量浮条仅在进入选择模式或选中项 >0 时按需加载，不把 motion/react 拖入首屏。
 buildManageBar();
 (async()=>{
   const boot=await loadBootstrap(effects.signal);
   if(!effects.isActive)return;
+  if(typeof boot?.configurable==='boolean')probeConfigurable();
   const fallback=[];
   if(boot?.sources&&Array.isArray(boot.sources.sources))applySourceStatus(boot.sources);
   else fallback.push(loadSourceStatus());

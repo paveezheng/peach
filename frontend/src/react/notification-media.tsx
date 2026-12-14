@@ -85,6 +85,7 @@ function NotificationTags({ tags, linkFor }: { tags?: string[]; linkFor: LinkFor
 }
 
 export function NotificationAssetMetadata({ item, linkFor }: { item: NotificationAsset; linkFor: LinkFor }) {
+  'use no memo';
   useEntityNames();
   const { kind, name, performers, refs, total } = cardIdentity(item);
   const ref = kind === 'performer' ? refs[0] : item.creator_entity ?? item.entity_refs?.creator?.[0];

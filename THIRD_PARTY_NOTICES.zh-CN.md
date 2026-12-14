@@ -183,6 +183,10 @@ amane 在自己的环境中运行，由 `tools/amane-bridge/uv.lock` 锁定，�
 | setup-uv | MIT | 在 CI 中安装 uv | [astral-sh/setup-uv](https://github.com/astral-sh/setup-uv) |
 | grpcio-tools | 未核实 | 生成已提交的 CloudDrive2 消息代码 | [grpc/grpc](https://github.com/grpc/grpc) |
 | vite | MIT | 前端构建 | [vitejs/vite](https://github.com/vitejs/vite) |
+| @vitejs/plugin-react | MIT | Vite 的 React 插件与编译器预设 | [vitejs/vite-plugin-react](https://github.com/vitejs/vite-plugin-react) |
+| @rolldown/plugin-babel | MIT | Vite 8 / Rolldown 的 Babel 转换桥接 | [rolldown/rolldown](https://github.com/rolldown/rolldown) |
+| @babel/core | MIT | React Compiler 编译期转换运行时 | [babel/babel](https://github.com/babel/babel) |
+| babel-plugin-react-compiler | MIT | React 19 编译期自动细粒度记忆化 | [facebook/react](https://github.com/facebook/react) |
 | tailwindcss | MIT | 生成工具类 CSS | [tailwindlabs/tailwindcss](https://github.com/tailwindlabs/tailwindcss) |
 | @tailwindcss/vite | MIT | Tailwind CSS 的 Vite 插件 | [tailwindlabs/tailwindcss](https://github.com/tailwindlabs/tailwindcss) |
 | typescript | Apache-2.0 | 类型检查 | [microsoft/TypeScript](https://github.com/microsoft/TypeScript) |

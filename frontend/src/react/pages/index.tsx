@@ -19,6 +19,7 @@ import type { PageData } from './page-data';
 import { SetupPage } from './setup/setup-page';
 import { InterfaceLocale } from '../interface-locale';
 import { mountFeedback } from '../feedback/feedback';
+import { ensureNamespaces } from '../../i18n';
 
 const PAGES: Readonly<Record<string, ComponentType<{ data: PageData }>>> = {
   setup: SetupPage,
@@ -27,6 +28,7 @@ const PAGES: Readonly<Record<string, ComponentType<{ data: PageData }>>> = {
   'ai-authorization': AIAuthorizationPage,
 };
 
+await ensureNamespaces(['onboarding', 'server']);
 installErrorReporting();
 mountFeedback();
 const mount = document.getElementById('peach-page');

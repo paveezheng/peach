@@ -24,6 +24,7 @@ import { spriteGlyph } from '../components/sprite-glyph';
 import { IndexSearch } from '../index/index-search';
 import { JunkCard } from './junk-card';
 import { JunkFilterChips, JunkList } from './junk-list';
+import { useSelectionSet } from '../../application/selection-store';
 import { useCatalogView } from '../catalog-grid/catalog-view';
 import { useQueueSort } from '../components/queue-sort';
 import { JunkCount } from './junk-count';
@@ -73,8 +74,9 @@ export function JunkQueuePage(props: JunkQueueProps) {
   /* 排序键在浮层上、排的是网格里那一份，所以在这一层持有。 */
   const order = useQueueSort<JunkItem>('junk-files', { size: (item) => Number(item.size || 0), new: (item) => item.id });
   const { navigate, selectAll } = props.actions;
+  const selected = useSelectionSet(props.selected, 'catalog');
   const loaded = (query.data?.items || []).map((item) => item.id);
-  const pickAll = query.data && !query.isFetching && !query.isError ? { loaded, picked: loaded.filter((id) => props.selected.has(id)).length,
+  const pickAll = query.data && !query.isFetching && !query.isError ? { loaded, picked: loaded.filter((id) => selected.has(id)).length,
     onChange: (on: boolean) => selectAll(loaded, on) } : null;
   const count = host
     ? createPortal(<JunkCount route={route} page={query.data} failed={query.isError && !query.data} pickAll={pickAll}
@@ -86,7 +88,7 @@ export function JunkQueuePage(props: JunkQueueProps) {
   return (
     <>
       {count}
-      <JunkBody key={`${route.view}:${route.kind}`} props={props} data={query.data} pending={waiting || !query.data?.items.length && query.isPlaceholderData} searching={!!search}
+      <JunkBody key={`${route.view}:${route.kind}`} props={props} selected={selected} data={query.data} pending={waiting || !query.data?.items.length && query.isPlaceholderData} searching={!!search}
         clearConditions={() => { setSearch(''); setFilters({}) }}
         tableSearch={<IndexSearch fullWidth label={t('cleanup:junk.search')} value={search} onQuery={setSearch} />}
         filters={{ values: filters, facets: query.data?.column_facets ?? {}, onChange: setFilters }}
@@ -110,8 +112,8 @@ function useCountHost(row: HTMLElement | null): HTMLElement | null {
 }
 
 /** 一个分类、一个视图的网格：骨架、卡片、往下露的下一段与空态。 */
-function JunkBody({ props, data, pending, error, retry, order, filters, busy, searching, tableSearch, clearConditions }: {
-  props: JunkQueueProps; data: JunkPage | undefined; pending: boolean; error: Error | null; retry(): void;
+function JunkBody({ props, selected, data, pending, error, retry, order, filters, busy, searching, tableSearch, clearConditions }: {
+  props: JunkQueueProps; selected: ReadonlySet<number>; data: JunkPage | undefined; pending: boolean; error: Error | null; retry(): void;
   order: ReturnType<typeof useQueueSort<JunkItem>>;
   filters: RemoteTableFilters;
   busy: boolean;
@@ -172,7 +174,7 @@ function JunkBody({ props, data, pending, error, retry, order, filters, busy, se
     }
     /* 列表版式一次画齐：整批已经在手上，表格行比卡矮，不用往下一段段露。 */
     if (view === 'list') return <>
-      <JunkList search={tableSearch} empty={noMatches} items={groups.flatMap(visible)} copies={copyInfo} view={props.view} selected={props.selected} selecting={props.selectMode} actions={props.actions} order={order} filters={filters} busy={busy} />
+      <JunkList search={tableSearch} empty={noMatches} items={groups.flatMap(visible)} copies={copyInfo} view={props.view} selected={selected} selecting={props.selectMode} actions={props.actions} order={order} filters={filters} busy={busy} />
       {Number(data.total || 0) > items.length ? <p data-junk-truncated="" className="py-6 text-center text-caption-1-regular text-text-secondary">
         {t('cleanup:junk.truncated', { shown: items.length.toLocaleString(), count: Number(data.total) })}</p> : null}
     </>;
@@ -180,7 +182,7 @@ function JunkBody({ props, data, pending, error, retry, order, filters, busy, se
       <>
         <div data-media-grid="" data-junk-grid="" data-select-mode={props.selectMode ? '' : undefined} {...rectangle}>
           {shown.map((item) => (
-            <JunkCard key={item.id} item={item} view={props.view} selected={props.selected.has(item.id)}
+            <JunkCard key={item.id} item={item} view={props.view} selected={selected.has(item.id)}
               selectMode={props.selectMode} helpers={props.helpers} actions={props.actions} copies={copyInfo(item)} />
           ))}
         </div>

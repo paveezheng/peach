@@ -88,6 +88,7 @@ export interface DataTableProps<T> {
 export function DataTable<T extends RowData>({ preferenceId, label, items, columns, rowId, rowLabel = rowId, selected = EMPTY_SELECTION, onSelected, actions = noActions, controls,
   title = label, titleId, description, footerActions, toolbarActions, toolbarSearch, searchText, panel = true, unit = t('shell:dataTable.recordUnit'), filters, busy,
   contextOperations, remotePage, mediaRows = false, emptyState, unavailable }: DataTableProps<T>) {
+  'use no memo';
   const canSelect = !!onSelected;
   const tableTop = useRef<HTMLDivElement>(null);
   const [localSorting, setLocalSorting] = useState<SortingState>([]);
@@ -113,12 +114,16 @@ export function DataTable<T extends RowData>({ preferenceId, label, items, colum
   };
   const [search, setSearch] = useState('');
   const term = search.trim().normalize('NFKC').toLocaleLowerCase();
-  const matches = searchText && term
-    ? items.filter(item => searchText(item).normalize('NFKC').toLocaleLowerCase().includes(term)) : items;
-  const filtered = useTableFilters(matches, Object.fromEntries(columns.filter(column => column.filter)
-    .map(column => [column.id, column.filter!])), () => setPagination(now => ({ ...now, pageIndex: 0 })), filters);
+  const matches = useMemo(() => (searchText && term
+    ? items.filter(item => searchText(item).normalize('NFKC').toLocaleLowerCase().includes(term)) : items), [items, searchText, term]);
+  const filterSpecs = useMemo(() => Object.fromEntries(columns.filter(column => column.filter)
+    .map(column => [column.id, column.filter!])), [columns]);
+  const filtered = useTableFilters(matches, filterSpecs, () => setPagination(now => ({ ...now, pageIndex: 0 })), filters);
   const [retained, setRetained] = useState<T[]>([]);
-  const available = new Map((filters || remotePage ? [...retained, ...items] : items).map(item => [rowId(item), item]));
+  const available = useMemo(
+    () => new Map((filters || remotePage ? [...retained, ...items] : items).map(item => [rowId(item), item])),
+    [filters, remotePage, retained, items, rowId],
+  );
   const activateSelection = useTableSelection(() => onSelected?.([]), canSelect);
   /* 处理队列页的右上角多选开关与这里的勾选是同一份状态：勾了就进入多选，退出时清空。 */
   const selecting = usePageSelection(() => onSelected?.([]), { enabled: canSelect, topbar: mediaRows });
@@ -127,14 +132,17 @@ export function DataTable<T extends RowData>({ preferenceId, label, items, colum
   const total = knownTotal ?? 0;
   const pages = Math.max(1, Math.ceil(total / pagination.pageSize));
   const pageIndex = Math.min(pagination.pageIndex, pages - 1);
-  const rowSelection: RowSelectionState = Object.fromEntries(selected.map((id) => [id, true]));
+  const rowSelection: RowSelectionState = useMemo(() => Object.fromEntries(selected.map((id) => [id, true])), [selected]);
+  const rowLabelRef = useRef(rowLabel);
+  rowLabelRef.current = rowLabel;
+  const isRemotePage = Boolean(remotePage);
   const definitions = useMemo(() => {
     const helper = createColumnHelper<typeof features, T>();
     return helper.columns([
       ...(canSelect ? [helper.display({ id: 'select', header: ({ table }) => (
-        <TableSelectionHeader table={table} page={Boolean(remotePage)} label={remotePage ? t('catalog:catalogList.selectAllOnPage') : t('shell:dataTable.selectAll', { label })} disabled={busy} />
+        <TableSelectionHeader table={table} page={isRemotePage} label={isRemotePage ? t('catalog:catalogList.selectAllOnPage') : t('shell:dataTable.selectAll', { label })} disabled={busy} />
       ), cell: ({ row }) => (
-        <Checkbox data-table-selection="" slot={null} aria-label={t('shell:dataTable.selectRow', { name: rowLabel(row.original) })} isSelected={row.getIsSelected()}
+        <Checkbox data-table-selection="" slot={null} aria-label={t('shell:dataTable.selectRow', { name: rowLabelRef.current(row.original) })} isSelected={row.getIsSelected()}
           onChange={(on) => row.toggleSelected(on)} />
       ) })] : []),
       ...columns.map((column) => helper.accessor((item: T) => column.value?.(item) ?? '', {
@@ -147,7 +155,7 @@ export function DataTable<T extends RowData>({ preferenceId, label, items, colum
         cell: ({ row }) => column.render(row.original),
       })),
     ]);
-  }, [canSelect, columns, label, rowLabel, busy, remotePage]);
+  }, [canSelect, columns, label, busy, isRemotePage]);
   const table = useTable({
     features, data: filtered.items, columns: definitions, getRowId: rowId,
     manualSorting: Boolean(remotePage), manualPagination: Boolean(remotePage), rowCount: total,

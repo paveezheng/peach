@@ -46,9 +46,9 @@ it('发现封面优先本机缓存，远程封面经 Peach 代理并保留原地
   expect(local.querySelector('img')?.getAttribute('src')).toContain('/cover?code=ABC-001');
   local.innerHTML = discoveryArtwork({ ...item, has_cover: false }, 'small', 'cover');
   const image = local.querySelector('img')!;
-  expect(image.getAttribute('src')).toBe('/cover-image?code=ABC-001');
+  expect(image.getAttribute('src')).toBe('/cover-image?code=ABC-001&thumb=2');
   expect(image.dataset.javImageLayout).toBe('small');
-  expect(image.dataset.javCover).toBe('/cover-image?code=ABC-001');
+  expect(image.dataset.javCover).toBe('/cover-image?code=ABC-001&thumb=2');
   expect(local.innerHTML).not.toContain('dmm.co.jp');
   expect(advanceImageFallback(image)).toBe('drop');
   expect(local.querySelector('span.media-nopic')?.textContent).toBe('封面无法显示');

@@ -1,12 +1,14 @@
 import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerNameWritings, setNameLanguage } from '../../src/core/entity-names';
+import { loadRouteChunks } from '../../src/react/router/route-chunk';
 import { queryClient } from '../../src/react/query';
 import { FavoriteButton, LibraryShortcuts } from '../../src/react/library-shortcuts/shortcut-controls';
 import { favoriteHref, isFavorite, SHORTCUTS_KEY, type Favorite, type Shortcuts } from '../../src/react/library-shortcuts/library-shortcuts';
 import { click, mount, pending, settle, submit, type } from './render';
 
 notifyManager.setScheduler((notify) => notify());
+beforeAll(async () => { await loadRouteChunks() });
 beforeEach(() => { registerNameWritings([]); setNameLanguage('zh-CN') });
 afterEach(() => { queryClient.clear() });
 const empty: Shortcuts = { favorites: [], filters: [] };

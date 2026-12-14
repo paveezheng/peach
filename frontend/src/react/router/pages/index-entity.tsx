@@ -226,21 +226,28 @@ function EntityOpen({ target }: { target: { segment: string; kind: string; name:
   const actions = useContext(ShellActionsContext);
   const epoch = useOpenEpoch();
   const location = useLocation();
+  const openedOnce = useRef(false);
   usePageOpen(epoch, (fresh, live) => {
     const shell = actions?.entity;
     if (!actions || !shell) return;
+    const explicitReopen = fresh && openedOnce.current;
+    openedOnce.current = true;
     void (async () => {
+      const params = new URLSearchParams({ kind: target.kind });
+      params.set(/^[0-9]+$/.test(target.name) ? 'id' : 'name', target.name);
+      // 骨架加载与 `/api/entity` 并行发出；命中 pointerdown 意图预取时复用缓存，显式重开时绕过缓存拉取最新规范 ID。
+      const entityRequest = queryClient.fetchQuery({
+        queryKey: ['entity-route', target.kind, target.name],
+        queryFn: ({ signal }) => apiGet<EntityPageData>(`/api/entity?${params}`, signal),
+        staleTime: restoringPage() ? Infinity : explicitReopen ? 0 : 30_000,
+      }).catch(() => null);
       if (fresh || !entityShown()) {
         actions.surfaceChanged('entity', location.pathname);
         await shell.loading(target.kind, target.name, live);
         if (!live()) return;
         void pageNavigationReady(live, indexHost(), { pending: true });
       }
-      const params = new URLSearchParams({ kind: target.kind });
-      params.set(/^[0-9]+$/.test(target.name) ? 'id' : 'name', target.name);
-      const entity = await queryClient.fetchQuery({ queryKey: ['entity-route', target.kind, target.name],
-        queryFn: ({ signal }) => apiGet<EntityPageData>(`/api/entity?${params}`, signal), staleTime: restoringPage() ? Infinity : 0 })
-        .catch(() => null);
+      const entity = await entityRequest;
       if (!live()) return;
       if (entity?.redirect) {
         shellNavigate(entityPath(entity.redirect.kind, entity.redirect.name, entity.redirect.id) + location.search + location.hash,

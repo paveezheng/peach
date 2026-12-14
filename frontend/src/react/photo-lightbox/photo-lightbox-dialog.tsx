@@ -245,7 +245,7 @@ export function PhotoLightbox({ slides, index, Swiper, host: actions, onClose, d
               <div className="swiper-zoom-container">
                 {lost.has(at)
                   ? <span data-photo-missing="">{t('catalog:photoLightbox.imageMissing')}</span>
-                  : <img src={broken.has(at) ? item.thumb : item.src} alt={item.name ?? ''} loading="lazy"
+                  : <img src={broken.has(at) ? item.thumb : item.src} alt={item.name ?? ''} loading="lazy" decoding="async"
                     referrerPolicy="no-referrer" onLoad={(event) => loaded(at, event.currentTarget)}
                     onError={() => failed(at)} />}
               </div>
@@ -302,7 +302,7 @@ export function PhotoLightbox({ slides, index, Swiper, host: actions, onClose, d
         <div className="swiper-wrapper">
           {slides.map((item, at) => (
             <div key={at} className="swiper-slide">
-              <img src={item.thumb} alt="" loading="lazy" referrerPolicy="no-referrer" />
+              <img src={item.thumb} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" />
             </div>
           ))}
         </div>

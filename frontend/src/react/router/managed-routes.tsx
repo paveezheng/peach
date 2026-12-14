@@ -17,29 +17,23 @@ import { javDisplayName, javTitleHtml } from '@peach/legacy/jav-title';
 import { tagLabel } from '@peach/legacy/tags';
 
 import { prefetchActivity } from '../activity/tasks';
-import { BatchDockSurface } from '../batch-dock/batch-dock-island';
 import type { DataCleanupSection, LibraryProcessingProps } from '../bundle';
 import { CatalogFilterPage } from '../catalog-filter/catalog-filter-page';
 import { CatalogGridPage } from '../catalog-grid/catalog-grid-page';
 import { prefetchCatalogGrid } from '../catalog-grid/catalog-grid';
 import { catalogView } from '../catalog-grid/catalog-view';
+import { catalogListChunk, videoWallChunk } from '../catalog-grid/catalog-chunks';
 import { prefetchDataCleanup, prefetchDataCleanupTool } from '../data-cleanup/data-cleanup';
 import { CLEANUP_TOOLS, type CleanupToolPath } from '../../cleanup-tools';
 import { prefetchEntityPage, type EntityPageProps } from '../entity-page/entity-page';
-import { EntityPage } from '../entity-page/entity-page-view';
 import { prefetchDuplicates } from '../duplicates/duplicates';
 import { prefetchRepairs } from '../settings/repair-center-data';
 import { prefetchDiagnostics } from '../diagnostics/diagnostics';
 import { prefetchFeedNew } from '../feed-new/feed-new';
-import { FeedNewPage } from '../feed-new/feed-new-page';
 import { prefetchFollowFeed } from '../follow-feed/follow-feed';
-import { FollowFeedPage } from '../follow-feed/follow-feed-page';
 import { prefetchFollowManage } from '../follow-manage/follow-manage';
 import { GlowPickerSurface } from '../glow-picker/glow-picker-island';
-import { ImmerseSurface } from '../immerse/immerse-island';
 import { prefetchIndex } from '../index/index-data';
-import { IndexPage } from '../index/index-page';
-import { JunkQueuePage } from '../junk-queue/junk-queue-page';
 import { prefetchJav } from '../jav/jav';
 import { prefetchLibraryProcessing } from '../library-processing/library-processing';
 import { LibraryProcessingCard } from '../library-processing/library-processing-card';
@@ -51,9 +45,7 @@ import { prefetchReview } from '../review/review';
 import { prefetchScraping } from '../scraping/scraping';
 import { SearchPage } from '../search/search-page';
 import { prefetchConfiguration } from '../settings/configuration';
-import { SettingsPanelSurface } from '../settings-panel/settings-panel';
 import { SidebarSurface } from '../sidebar/sidebar-island';
-import { StageSurface } from '../stage/stage';
 import { prefetchStats } from '../stats/stats';
 import { DEFAULT_WINDOW, prefetchTaste } from '../taste/taste';
 import { CatalogMatch } from './pages/catalog';
@@ -61,13 +53,14 @@ import { FollowMatch, PlaylistsMatch } from './pages/follow';
 import { ImmerseMatch } from './pages/immerse';
 import { EntityMatch, IndexMatch } from './pages/index-entity';
 import { ManagedMatch, ResourceSyncRedirect } from './pages/managed';
+import { batchDockChunk, immerseChunk, settingsPanelChunk, stageChunk } from './resident-chunks';
 import { routeChunk, type RouteChunk } from './route-chunk';
 import type {
   BrowseOpenProps, BrowseRoutePath, CatalogOpenProps, CatalogPagePath, EntityRoutePath, IndexOpenProps,
   IndexOpenPropsTable, IndexRoutePath, ManagedOpenProps, ManagedPath, ResidentName, ResidentOpenProps, ShellActions,
   SurfaceName, SurfaceOpenProps,
 } from './shell-actions';
-import { t } from '../../i18n';
+import { ensureNamespaces, t, type LocaleNamespace } from '../../i18n';
 
 interface ManagedRoute<P> {
   prefetch(open: P, signal: AbortSignal): Promise<void>;
@@ -87,32 +80,50 @@ type ResidentRouteTable = { [Name in ResidentName]: ManagedRoute<ResidentOpenPro
 export type RoutedPath =
   ManagedPath | BrowseRoutePath | IndexRoutePath | EntityRoutePath | CatalogPagePath | SurfaceName | ResidentName;
 
-/* 低频页的代码不在入口里（ADR-0118）：首屏取数与 chunk 并行装载，两样都落地才画页。数据先回来时等代码，
- * 代码先到时等数据；任何一样失败照旧交给 `openManagedRoute`，中止就是用户已经走开。 */
-async function withPage(chunk: RouteChunk<unknown>, data: Promise<void>): Promise<void> {
-  const [code, first] = await Promise.allSettled([chunk.preload(), data]);
+/* 低频页的代码不在入口里（ADR-0118）：首屏取数、chunk 与惰性语言命名空间并行装载，全部落地才画页。
+ * 数据先回来时等代码与文案，代码先到时等数据；任何一样失败照旧交给 `openManagedRoute`，中止就是用户已经走开。 */
+async function withPage(
+  chunk: RouteChunk<unknown>,
+  data: Promise<void>,
+  namespaces: readonly LocaleNamespace[] = [],
+): Promise<void> {
+  const [code, first, locales] = await Promise.allSettled([
+    chunk.preload(),
+    data,
+    namespaces.length ? ensureNamespaces(namespaces) : Promise.resolve(),
+  ]);
   if (first.status === 'rejected') throw first.reason;
   if (code.status === 'rejected') throw code.reason;
+  if (locales.status === 'rejected') throw locales.reason;
 }
 
-const javPage = routeChunk(() => import('../jav/jav-page'));
+const SERVER_NS: readonly LocaleNamespace[] = ['server'];
+const TASTE_NS: readonly LocaleNamespace[] = ['server', 'onboarding'];
+
+const javPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../jav/jav-page'); });
 const aiSearchPage = routeChunk(() => import('../search/library-assistant'));
 const statsPage = routeChunk(() => import('../stats/stats-page'));
-const tastePage = routeChunk(() => import('../taste/taste-page'));
-const reviewPage = routeChunk(() => import('../review/review-page'));
-const dataCleanupPage = routeChunk(() => import('../data-cleanup/data-cleanup-page'));
-const duplicatesPage = routeChunk(() => import('../duplicates/duplicates-page'));
-const qualityGoalsPage = routeChunk(() => import('../quality-goals/quality-goals-page'));
-const scrapingPage = routeChunk(() => import('../scraping/scraping-page'));
+const tastePage = routeChunk(async () => { await ensureNamespaces(TASTE_NS); return import('../taste/taste-page'); });
+const reviewPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../review/review-page'); });
+const dataCleanupPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../data-cleanup/data-cleanup-page'); });
+const duplicatesPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../duplicates/duplicates-page'); });
+const qualityGoalsPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../quality-goals/quality-goals-page'); });
+const scrapingPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../scraping/scraping-page'); });
 const configurationPage = routeChunk(async () => {
+  await ensureNamespaces(SERVER_NS);
   const [{ ConfigurationPage }, { DiagnosticsPage }] = await Promise.all([
     import('../settings/configuration-page'), import('../diagnostics/diagnostics-page')]);
   return { ConfigurationPage, DiagnosticsPage };
 });
-const activityPage = routeChunk(() => import('../activity/activity-page'));
-const followManagePage = routeChunk(() => import('../follow-manage/follow-manage-page'));
+const activityPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../activity/activity-page'); });
+const followManagePage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../follow-manage/follow-manage-page'); });
 const playlistsPage = routeChunk(() => import('../playlists/playlists-page'));
-const repairCenterPage = routeChunk(() => import('../settings/repair-center'));
+const repairCenterPage = routeChunk(async () => { await ensureNamespaces(SERVER_NS); return import('../settings/repair-center'); });
+const followFeedPage = routeChunk(() => import('../follow-feed/follow-feed-page'));
+const indexPage = routeChunk(() => import('../index/index-page'));
+const entityPage = routeChunk(() => import('../entity-page/entity-page-view'));
+const junkQueuePage = routeChunk(() => import('../junk-queue/junk-queue-page'));
+const feedNewPage = routeChunk(() => import('../feed-new/feed-new-page'));
 
 /* 数据管理页读数卡的去处里，只有重复文件不按管理区身份找：它报的是数据管理的身份。 */
 function openCleanupSection(section: DataCleanupSection, actions: ShellActions, go: (path: string) => void) {
@@ -304,8 +315,11 @@ export const BROWSE_ROUTES: BrowseRouteTable = {
   },
   '/follow': {
     element: <FollowMatch />,
-    prefetch: (open, signal) => prefetchFollowFeed(open, signal),
-    page: (open) => <FollowFeedPage {...open} />,
+    prefetch: (open, signal) => withPage(followFeedPage, prefetchFollowFeed(open, signal)),
+    page: (open) => {
+      const { FollowFeedPage } = followFeedPage.get();
+      return <FollowFeedPage {...open} />;
+    },
   },
 };
 const isBrowsePath = (path: string): path is BrowseRoutePath => Object.hasOwn(BROWSE_ROUTES, path);
@@ -314,13 +328,14 @@ const isBrowsePath = (path: string): path is BrowseRoutePath => Object.hasOwn(BR
    不重挂（后退前进到同一页的另一份 search 时领新的页面打开序号，元素按地址重开一次）。首屏只取第一页。 */
 const indexRoute: ManagedRoute<IndexOpenProps> = {
   element: <IndexMatch />,
-  prefetch: (open, signal) => prefetchIndex(open, signal),
-  page: (open, actions) => (
-    <IndexPage {...open} route={actions.routeIndex} savePreference={actions.savePeopleLayout}
+  prefetch: (open, signal) => withPage(indexPage, prefetchIndex(open, signal)),
+  page: (open, actions) => {
+    const { IndexPage } = indexPage.get();
+    return <IndexPage {...open} route={actions.routeIndex} savePreference={actions.savePeopleLayout}
       exitSelectMode={actions.exitSelectMode} enterSelectMode={actions.enterSelectMode} personAvatar={actions.personAvatar} authorAvatar={actions.authorAvatar}
       tagLabel={tagLabel} openEntity={actions.openEntity} showTags={actions.showIndexTags}
-      openFollowAuthor={actions.openFollowAuthor} openFollowTag={actions.openFollowTag} />
-  ),
+      openFollowAuthor={actions.openFollowAuthor} openFollowTag={actions.openFollowTag} />;
+  },
 };
 export const INDEX_ROUTES: IndexRouteTable = {
   '/performers': indexRoute, '/creators': indexRoute, '/studios': indexRoute, '/agencies': indexRoute, '/tags': indexRoute,
@@ -334,8 +349,11 @@ export const INDEX_ROUTES: IndexRouteTable = {
    遗留层拼的 HTML（头像、新作那一行、源文件键）都是壳的那一份，跟着打开走。 */
 const entityRoute: ManagedRoute<EntityPageProps> = {
   element: <EntityMatch />,
-  prefetch: (open) => prefetchEntityPage(open),
-  page: (open) => <EntityPage {...open} />,
+  prefetch: (open) => withPage(entityPage, prefetchEntityPage(open)),
+  page: (open) => {
+    const { EntityPage } = entityPage.get();
+    return <EntityPage {...open} />;
+  },
 };
 export const ENTITY_ROUTES: EntityRouteTable = {
   '/performers/*': entityRoute, '/studios/*': entityRoute, '/creators/*': entityRoute, '/series/*': entityRoute,
@@ -359,8 +377,11 @@ export const CATALOG_ROUTES: CatalogRouteTable = {
   },
   '/junk-files': {
     element: <CatalogMatch />,
-    prefetch: async () => {},
-    page: (open) => <JunkQueuePage {...open} />,
+    prefetch: async () => { await junkQueuePage.preload() },
+    page: (open) => {
+      const { JunkQueuePage } = junkQueuePage.get();
+      return <JunkQueuePage {...open} />;
+    },
   },
 };
 const isCatalogPage = (path: string): path is CatalogPagePath => Object.hasOwn(CATALOG_ROUTES, path);
@@ -380,8 +401,11 @@ export const SURFACE_ROUTES: SurfaceRouteTable = {
     page: (open) => <CatalogFilterPage {...open} />,
   },
   'feed-new': {
-    prefetch: (open) => prefetchFeedNew(open),
-    page: (open) => <FeedNewPage {...open} />,
+    prefetch: (open) => withPage(feedNewPage, prefetchFeedNew(open)),
+    page: (open) => {
+      const { FeedNewPage } = feedNewPage.get();
+      return <FeedNewPage {...open} />;
+    },
   },
   'library-processing': {
     prefetch: (_open, signal) => prefetchLibraryProcessing(signal),
@@ -403,8 +427,11 @@ const isSurfaceName = (key: string): key is SurfaceName => Object.hasOwn(SURFACE
    在同一个任务里放进 body 末尾。 */
 export const RESIDENT_ROUTES: ResidentRouteTable = {
   'batch-dock': {
-    prefetch: async () => {},
-    page: () => <BatchDockSurface />,
+    prefetch: async () => { await batchDockChunk.preload() },
+    page: () => {
+      const { BatchDockSurface } = batchDockChunk.get();
+      return <BatchDockSurface />;
+    },
   },
   'glow-picker': {
     prefetch: async () => {},
@@ -415,20 +442,29 @@ export const RESIDENT_ROUTES: ResidentRouteTable = {
     page: () => <ManageHeaderSurface />,
   },
   immerse: {
-    prefetch: async () => {},
-    page: () => <ImmerseSurface />,
+    prefetch: async () => { await immerseChunk.preload() },
+    page: () => {
+      const { ImmerseSurface } = immerseChunk.get();
+      return <ImmerseSurface />;
+    },
   },
   'settings-panel': {
-    prefetch: async () => {},
-    page: () => <SettingsPanelSurface />,
+    prefetch: async () => { await settingsPanelChunk.preload() },
+    page: () => {
+      const { SettingsPanelSurface } = settingsPanelChunk.get();
+      return <SettingsPanelSurface />;
+    },
   },
   sidebar: {
     prefetch: async () => {},
     page: () => <SidebarSurface />,
   },
   stage: {
-    prefetch: async () => {},
-    page: () => <StageSurface />,
+    prefetch: async () => { await stageChunk.preload() },
+    page: () => {
+      const { StageSurface } = stageChunk.get();
+      return <StageSurface />;
+    },
   },
 };
 const isResidentName = (key: string): key is ResidentName => Object.hasOwn(RESIDENT_ROUTES, key);
@@ -465,4 +501,56 @@ export function prefetchManagedRoute(path: string, open: object, signal: AbortSi
 /** 画这一页。 */
 export function managedPage(path: RoutedPath, open: object, actions: ShellActions, go: (path: string) => void) {
   return routeOf(path).page(open, actions, go);
+}
+
+const ROUTE_CHUNKS_BY_KEY: Record<string, RouteChunk<unknown>> = {
+  ai: aiSearchPage,
+  jav: javPage,
+  stats: statsPage,
+  taste: tastePage,
+  review: reviewPage,
+  'data-cleanup': dataCleanupPage,
+  cleanup: dataCleanupPage,
+  duplicates: duplicatesPage,
+  'quality-goals': qualityGoalsPage,
+  quality: qualityGoalsPage,
+  sources: scrapingPage,
+  scraping: scrapingPage,
+  settings: configurationPage,
+  configuration: configurationPage,
+  tasks: activityPage,
+  activity: activityPage,
+  subscriptions: followManagePage,
+  'follow-manage': followManagePage,
+  playlists: playlistsPage,
+  follow: followFeedPage,
+  performers: indexPage,
+  creators: indexPage,
+  studios: indexPage,
+  agencies: indexPage,
+  series: indexPage,
+  tags: indexPage,
+  entity: entityPage,
+  'junk-files': junkQueuePage,
+  ads: junkQueuePage,
+  immerse: immerseChunk,
+  wall: videoWallChunk,
+  list: catalogListChunk,
+  stage: stageChunk,
+  preferences: settingsPanelChunk,
+};
+
+/** 意图预载：侧栏悬停/聚焦或实体链接按下时静默预载目标路由 chunk，替代首屏空闲全量广播。 */
+export function preloadRouteByKey(key: string): void {
+  const chunk = ROUTE_CHUNKS_BY_KEY[key];
+  if (chunk && !chunk.loaded()) void chunk.preload().catch(() => {});
+}
+
+export function preloadRouteByPath(path: string): void {
+  const normalized = path.replace(/^\/+/, '').split('/')[0] || '';
+  if (path.includes('/*')) {
+    if (!entityPage.loaded()) void entityPage.preload().catch(() => {});
+    return;
+  }
+  preloadRouteByKey(normalized);
 }

@@ -42,7 +42,7 @@ import { SelectionDock } from '../components/selection-dock';
 import { providerIcon } from '../components/source-label';
 import { useDense } from '../components/use-dense';
 import { useLibraryTints } from '../components/library-tint';
-import { ListLibrary } from '../catalog-grid/catalog-list-page';
+import { ListLibrary } from '../catalog-grid/catalog-list-cells';
 import { JavBatchResources, type BatchResourceWork } from '../jav/jav-batch-resources';
 import {
   fetchQualityGoals, previewUrl, QUALITY_GOALS_KEY, type QualityGoal,
@@ -98,7 +98,7 @@ function GoalCard({ item, openItem, searchResources, javTitleHtml, javDisplayNam
         style={{ '--card-ratio': String(16 / 9) } as CSSProperties}>
         {/* 图片取不到时露出来的就是这句。 */}
         {broken ? <span data-media-nopic="">{t('manage:hdUpgrades.noPreview')}</span>
-          : <span data-media-art="thumb"><img className="absolute inset-0 size-full object-contain" src={previewUrl(item)} alt="" loading="lazy" data-goal-cover=""
+          : <span data-media-art="thumb"><img className="absolute inset-0 size-full object-contain" src={previewUrl(item)} alt="" loading="lazy" decoding="async" data-goal-cover=""
             onError={() => setBroken(true)} /></span>}
         <span data-media-badge="" dangerouslySetInnerHTML={{ __html: srcBadge(item.location, item.cost) }} />
         {Number(item.duration) > 0 ? <span data-media-duration="">{fmtDur(item.duration)}</span> : null}

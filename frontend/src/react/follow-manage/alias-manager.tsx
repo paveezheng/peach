@@ -88,6 +88,7 @@ function AuthorIdentity({ sources, name, canonicalKey }: {
 }
 
 export function AliasManager({ groups, suggestions, sources = [], readOnly, toast }: AliasManagerProps) {
+  'use no memo';
   const suggestionView = useTablePreferences('alias-suggestions', suggestionPreferences);
   const savedView = useTablePreferences('alias-saved', savedPreferences);
   const [renaming, setRenaming] = useState<AliasGroup | null>(null);

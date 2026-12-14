@@ -3,6 +3,7 @@
  * 页头的大数是各类合计。每根柱子的数标在柱端，数值轴不画：几类之间差一两个数量级时，
  * 短柱子从刻度上读不出数。柱子由 Motion 逐根长出来，系统开了减弱动态效果时直接画终态
  * （`../entry.tsx` 的 `MotionConfig`）；悬停浮层是 `./chart-tip.tsx`。 */
+import { MotionConfig } from 'motion/react';
 import { EvilBarChart } from '@/registry/charts/recharts-bar-chart';
 
 import { CategoryTick, categoryAxisWidth, CHART_CARD, ChartEmpty, ChartHead, tone } from './chart-card';
@@ -56,7 +57,8 @@ export function BarCard(
      类别轴 `interval={0}`：每根柱子都要有名字，Recharts 默认会把挤在一起的名字隔一个藏掉；
      名字放不下就由 `CategoryTick` 截断。 */
   return (
-    <section className={CHART_CARD} aria-label={title}>
+    <MotionConfig reducedMotion="user">
+      <section className={CHART_CARD} aria-label={title}>
       <ChartHead title={title} figure={total.toLocaleString()} note={unit(total)} />
       <EvilBarChart data={data} config={{ value: { label: series, colors: tone(color) } }}
         layout={layout} barRadius={4}
@@ -82,6 +84,7 @@ export function BarCard(
           }} />
         <ChartTip />
       </EvilBarChart>
-    </section>
+      </section>
+    </MotionConfig>
   );
 }

@@ -27,6 +27,7 @@ export interface NavigationOrder {
 }
 
 export function useNavigationOrder(group: NavigationGroup, feedback?: SettingsSaveFeedback): NavigationOrder {
+  'use no memo';
   const store = appSettingsStore();
   useSyncExternalStore(store.subscribe, store.version);
   const save = useSaveSettings('navigation-order');

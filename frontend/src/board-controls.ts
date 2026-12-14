@@ -8,13 +8,37 @@ export function syncBoardRange(input: HTMLInputElement) {
   input.style.setProperty('--board-range-value',`${percent}%`);
 }
 
+const SKIP_BOARD_CONTROLS='[data-media-card],[data-media-grid],[data-media-sections],[data-follow-item],[data-photo-wall],[data-photo-cell],[data-index-grid],[data-index-cell],[data-shorts-strip],.ovtrack,.ui-ov-edges,[data-glass-backdrop],[data-glass-refract],[data-glass-drift]';
+const BOARD_CONTROLS_SELECTOR='input[type=range],.iconswitch,.insightswitch,.follow-workspace-switch,.ui-board-local-nav:not([data-section-nav])';
+
+/** 按单次选择器扫描绑定范围内的滑块、分段器与本地标签栏。 */
+export function syncBoardControls(root:ParentNode):void{
+  if(root instanceof Element){
+    if(root.closest(SKIP_BOARD_CONTROLS))return;
+    if(root.matches('input[type=range]')){syncBoardRange(root as HTMLInputElement);return}
+    if(root.matches('.iconswitch,.insightswitch,.follow-workspace-switch'))wireBoardSegments(root);
+    if(root.matches('.ui-board-local-nav:not([data-section-nav])'))wireBoardTabs(root);
+    if(!root.childElementCount)return;
+  }
+  const matches=root.querySelectorAll<HTMLElement>(BOARD_CONTROLS_SELECTOR);
+  for(const el of matches){
+    if(el.tagName==='INPUT')syncBoardRange(el as HTMLInputElement);
+    else if(el.matches('.ui-board-local-nav:not([data-section-nav])'))wireBoardTabs(el);
+    else wireBoardSegments(el);
+  }
+}
+
 const boardDocuments = new WeakSet<Document>();
 export function initBoardControls() {
   if(boardDocuments.has(document))return;
   boardDocuments.add(document);
-  const scan=(root:ParentNode)=>{root.querySelectorAll<HTMLInputElement>('input[type=range]').forEach(syncBoardRange);wireBoardSegments(root);wireBoardTabs(root)};
-  scan(document);
-  const observer=new MutationObserver(records=>{for(const record of records)for(const node of record.addedNodes)if(node instanceof Element){if(node.matches('input[type=range]'))syncBoardRange(node as HTMLInputElement);scan(node)}});
+  syncBoardControls(document);
+  const observer=new MutationObserver(records=>{
+    for(const record of records){
+      if(record.target instanceof Element&&record.target.closest(SKIP_BOARD_CONTROLS))continue;
+      for(const node of record.addedNodes)if(node instanceof Element)syncBoardControls(node);
+    }
+  });
   observer.observe(document.body,{subtree:true,childList:true});
   document.addEventListener('input',event=>{if(event.target instanceof HTMLInputElement&&event.target.type==='range')syncBoardRange(event.target)});
   initBoardTooltip();

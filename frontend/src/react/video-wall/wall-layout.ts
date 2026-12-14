@@ -1,7 +1,7 @@
 /* 矩形块拼贴参考 Folia 的 blockTemplates/layout，AGPL-3.0，固定 revision
  * 9a01e788ed52d25ea01b1f0d37934e5e371ae82b。Peach 按浏览位置接续馆藏。 */
 import { getBlockTemplate } from './folia/blockTemplates';
-import type { MediaItem } from '../catalog-grid/types';
+export { WALL_FILTER_KEYS, finiteWallFilters, wallHasCover } from './wall-predicate';
 export interface WallRect { x: number; y: number; width: number; height: number }
 export interface WallCamera { x: number; y: number; scale: number }
 export interface WallTile extends WallRect { key: string; index: number }
@@ -27,11 +27,6 @@ function blockSlot(column: number, row: number, slot: number): WallRect {
   const { x,y,cols:w,rows:h } = getBlockTemplate(column, row)[slot]!;
   return { x: column * BLOCK_W + x * PITCH, y: row * BLOCK_H + y * ROW_PITCH,
     width: w * PITCH - GAP, height: h * ROW_PITCH - GAP };
-}
-
-/** 只接受有实际封面引用的视频；缩略图设置不改变入墙资格。 */
-export function wallHasCover(item: MediaItem): boolean {
-  return (!item.medium || item.medium === 'video') && !!item.has_cover && !!(item.cover_key || item.code);
 }
 
 /** 按实例键定位，不依赖视口裁剪结果，展开播放器可留在屏外。 */
@@ -165,10 +160,4 @@ export class WallExploration {
     this.positions.set(key, index); this.used.add(index);
     return this.tile(key, count);
   }
-}
-
-export const WALL_FILTER_KEYS = ['q','performer','series','creator','studio','owner','tag','state','orient','len','dur_min','dur_max','region'] as const;
-
-export function finiteWallFilters(filters: Readonly<Record<string, string>> = {}): boolean {
-  return WALL_FILTER_KEYS.some(key => !!filters[key]);
 }

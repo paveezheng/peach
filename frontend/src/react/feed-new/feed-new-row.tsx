@@ -60,6 +60,7 @@ export function FeedNewRow({ feedNew, host, wire, act, settled, error, retry }: 
   /** 有没有卡：画出来、或最后一张被收起时报一次。 */
   settled?(hasItems: boolean): void;
 }) {
+  'use no memo';
   const actions = useContext(ShellActionsContext);
   useEntityNames();
   const menu = useWorkContextMenu();

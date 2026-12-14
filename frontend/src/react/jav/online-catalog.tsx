@@ -168,6 +168,7 @@ function CatalogPerformerFilter({ filters, data, people, selected, personLabel, 
 }
 
 export function OnlineCatalog({ navigate, query: keyword = '' }: { navigate(path: string): void; query?: string }) {
+  'use no memo';
   const namesVersion = useEntityNames();
   const [filters, setFilters] = useState(catalogFilters);
   const [sorting, setSorting] = useState(onlineSorting);

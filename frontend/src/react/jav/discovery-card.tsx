@@ -32,6 +32,7 @@ const COVER_BOX = 'relative inline-grid place-items-center overflow-hidden round
 /** 还没有封面的那一格：在等什么、为什么没有，排队的可以「优先处理」，取过没取到的可以「立即重试」，
  *  都是当场取这一部（`fetchCoverNow`），取到就把卡换成本机那张。字样与首页新作那一行同一份。 */
 function CoverWait({ item, readOnly }: { item: Discovery; readOnly: boolean }) {
+  'use no memo';
   const action = useAction();
   const [reason, setReason] = useState('');
   useSyncExternalStore(coverFetching.subscribe, coverFetching.revision);
@@ -64,6 +65,7 @@ export function DiscoveryCard({ item, layout, javImage, readOnly, navigate, tag 
   badge?: ReactNode; onFilterPerson?(person: DiscoveryPerson): void;
   studioFilter?: { selected: boolean; onPress(): void; entityId?: number | null };
 }) {
+  'use no memo';
   useEntityNames();
   const online = !!onFilterPerson;
   const worksSelection = useJavSelection();

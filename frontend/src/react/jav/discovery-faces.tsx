@@ -32,6 +32,7 @@ export function DiscoveryPerformerName({ person, name, title, icon, onFilter }: 
 
 /** 发现人物使用馆藏的共演头像几何与悬停动作。 */
 export function DiscoveryFaces({ item, limit = 5 }: { item: Discovery; limit?: number }) {
+  'use no memo';
   useEntityNames();
   const people = discoveryCast(item.performer_refs, item.performers);
   const faces = people.slice(0, limit).map(person => {

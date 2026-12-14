@@ -2,37 +2,45 @@
  *
  * 源文是仓库根下的 `resources/locales/zh-CN/<命名空间>.json`，英文在 `resources/locales/en/`，两份由同一个 PR 维护；其他语言经 Weblate 回流。
  * 界面语言在模块求值时从本地偏好同步算出（默认「自动」：浏览器语言优先，其次系统语言），整页只有这一份实例：
- * 导航词表这类模块在顶层就取译文，换语言靠整页重载，不做运行中切换。缺译文的键回落到 zh-CN。 */
+ * 导航词表这类模块在顶层就取译文，换语言靠整页重载，不做运行中切换。
+ *
+ * 首屏只通过 ES2022 top-level await 加载当前界面语言的一份核心语言包（`core-<lang>.ts`），不把未启用语言、
+ * 引导教程（`onboarding`）与服务端错误词典（`server`，单语言约 300 KB）打进主入口 `peach-app.js`；低频路由与
+ * 浮层在挂载前经 `ensureNamespaces()` 按需补齐，保证首次渲染零缺键闪烁。 */
 import i18next from 'i18next';
 
 import { SETTINGS_KEY } from '../settings-key';
-import enCatalog from '../../../resources/locales/en/catalog.json' with { type: 'json' };
-import enCleanup from '../../../resources/locales/en/cleanup.json' with { type: 'json' };
-import enFollow from '../../../resources/locales/en/follow.json' with { type: 'json' };
-import enManage from '../../../resources/locales/en/manage.json' with { type: 'json' };
-import enNavigation from '../../../resources/locales/en/navigation.json' with { type: 'json' };
-import enOnboarding from '../../../resources/locales/en/onboarding.json' with { type: 'json' };
-import enSettings from '../../../resources/locales/en/settings.json' with { type: 'json' };
-import enServer from '../../../resources/locales/en/server.json' with { type: 'json' };
-import enShell from '../../../resources/locales/en/shell.json' with { type: 'json' };
-import zhCatalog from '../../../resources/locales/zh-CN/catalog.json' with { type: 'json' };
-import zhCleanup from '../../../resources/locales/zh-CN/cleanup.json' with { type: 'json' };
-import zhFollow from '../../../resources/locales/zh-CN/follow.json' with { type: 'json' };
-import zhManage from '../../../resources/locales/zh-CN/manage.json' with { type: 'json' };
-import zhNavigation from '../../../resources/locales/zh-CN/navigation.json' with { type: 'json' };
-import zhOnboarding from '../../../resources/locales/zh-CN/onboarding.json' with { type: 'json' };
-import zhSettings from '../../../resources/locales/zh-CN/settings.json' with { type: 'json' };
-import zhServer from '../../../resources/locales/zh-CN/server.json' with { type: 'json' };
-import zhShell from '../../../resources/locales/zh-CN/shell.json' with { type: 'json' };
 
 export const INTERFACE_LANGUAGES = ['zh-CN', 'en'] as const;
 export type InterfaceLanguage = typeof INTERFACE_LANGUAGES[number];
 export const SOURCE_LANGUAGE: InterfaceLanguage = 'zh-CN';
 
-export const resources = {
-  'zh-CN': { navigation: zhNavigation, shell: zhShell, settings: zhSettings, cleanup: zhCleanup, manage: zhManage, follow: zhFollow, catalog: zhCatalog, onboarding: zhOnboarding, server: zhServer },
-  en: { navigation: enNavigation, shell: enShell, settings: enSettings, cleanup: enCleanup, manage: enManage, follow: enFollow, catalog: enCatalog, onboarding: enOnboarding, server: enServer },
-} as const;
+export const CORE_NAMESPACES = ['navigation', 'shell', 'catalog', 'settings', 'manage', 'follow', 'cleanup'] as const;
+export const LAZY_NAMESPACES = ['onboarding', 'server'] as const;
+export const LOCALE_NAMESPACES = [...CORE_NAMESPACES, ...LAZY_NAMESPACES] as const;
+export type CoreNamespace = typeof CORE_NAMESPACES[number];
+export type LazyNamespace = typeof LAZY_NAMESPACES[number];
+export type LocaleNamespace = typeof LOCALE_NAMESPACES[number];
+
+type LocaleBundle = Record<string, unknown>;
+type LocaleLoader = () => Promise<{ default: LocaleBundle }>;
+
+const CORE_LOADERS: Record<InterfaceLanguage, () => Promise<{ coreBundles: Record<CoreNamespace, LocaleBundle> }>> = {
+  'zh-CN': () => import('./core-zh-CN'),
+  en: () => import('./core-en'),
+};
+
+/** 惰性命名空间的按语言加载表：经薄 TS 包装拆成具名 chunk，兼顾源码映射 Debug ID 与按需加载。 */
+const LAZY_LOADERS: Record<InterfaceLanguage, Record<LazyNamespace, LocaleLoader>> = {
+  'zh-CN': {
+    onboarding: () => import('./lazy-zh-CN-onboarding'),
+    server: () => import('./lazy-zh-CN-server'),
+  },
+  en: {
+    onboarding: () => import('./lazy-en-onboarding'),
+    server: () => import('./lazy-en-server'),
+  },
+};
 
 /** 设置里能选的值：`auto` 按浏览器与系统语言自动选，其余是固定的界面语言。 */
 export const INTERFACE_LANGUAGE_CHOICES = ['auto', ...INTERFACE_LANGUAGES] as const;
@@ -80,21 +88,127 @@ export function storedInterfaceLanguage(
   return resolveInterfaceLanguage(saved.interfaceLanguage, saved.systemLanguage, browser);
 }
 
+export const interfaceLanguage = storedInterfaceLanguage();
+
+/** 已装入内存的语言资源表；单测环境下全量预装，生产环境下按需填入。 */
+export const resources: Record<InterfaceLanguage, Partial<Record<LocaleNamespace, LocaleBundle>>> = {
+  'zh-CN': {},
+  en: {},
+};
+
+if (import.meta.env.VITEST) {
+  // 单测环境全量预装两种语言的全部命名空间，并经动态导入保留 `vi.doMock('.../server.json')` 拦截。
+  const testLoaders: Record<InterfaceLanguage, Record<LocaleNamespace, LocaleLoader>> = {
+    'zh-CN': {
+      navigation: () => import('../../../resources/locales/zh-CN/navigation.json'),
+      shell: () => import('../../../resources/locales/zh-CN/shell.json'),
+      catalog: () => import('../../../resources/locales/zh-CN/catalog.json'),
+      settings: () => import('../../../resources/locales/zh-CN/settings.json'),
+      manage: () => import('../../../resources/locales/zh-CN/manage.json'),
+      follow: () => import('../../../resources/locales/zh-CN/follow.json'),
+      cleanup: () => import('../../../resources/locales/zh-CN/cleanup.json'),
+      onboarding: () => import('../../../resources/locales/zh-CN/onboarding.json'),
+      server: () => import('../../../resources/locales/zh-CN/server.json'),
+    },
+    en: {
+      navigation: () => import('../../../resources/locales/en/navigation.json'),
+      shell: () => import('../../../resources/locales/en/shell.json'),
+      catalog: () => import('../../../resources/locales/en/catalog.json'),
+      settings: () => import('../../../resources/locales/en/settings.json'),
+      manage: () => import('../../../resources/locales/en/manage.json'),
+      follow: () => import('../../../resources/locales/en/follow.json'),
+      cleanup: () => import('../../../resources/locales/en/cleanup.json'),
+      onboarding: () => import('../../../resources/locales/en/onboarding.json'),
+      server: () => import('../../../resources/locales/en/server.json'),
+    },
+  };
+  await Promise.all(INTERFACE_LANGUAGES.flatMap((lang) =>
+    LOCALE_NAMESPACES.map(async (ns) => {
+      const mod = await testLoaders[lang][ns]();
+      resources[lang][ns] = mod.default;
+    })));
+} else {
+  const { coreBundles } = await CORE_LOADERS[interfaceLanguage]();
+  Object.assign(resources[interfaceLanguage], coreBundles);
+}
+
 /** 按给定语言建一份同步就绪的实例；页面用模块级那一份，测试用它比对各语言。 */
 export function createTranslator(language: InterfaceLanguage) {
   const instance = i18next.createInstance();
   void instance.init({
     lng: language, fallbackLng: SOURCE_LANGUAGE, supportedLngs: [...INTERFACE_LANGUAGES],
-    resources, ns: Object.keys(resources[SOURCE_LANGUAGE]), defaultNS: 'navigation',
+    resources, ns: [...LOCALE_NAMESPACES], defaultNS: 'navigation',
     // 中文的句间分隔是空串（英文是空格），空串要原样返回，不能当成缺键。
     initAsync: false, returnNull: false, returnEmptyString: true, interpolation: { escapeValue: false },
   });
   return instance;
 }
 
-export const interfaceLanguage = storedInterfaceLanguage();
 const translator = createTranslator(interfaceLanguage);
 if (typeof document !== 'undefined') document.documentElement.lang = interfaceLanguage;
+
+const pendingBundles = new Map<string, Promise<void>>();
+const localeListeners = new Set<() => void>();
+let currentLocaleVersion = 0;
+
+function notifyLocaleLoaded(): void {
+  currentLocaleVersion += 1;
+  for (const listener of [...localeListeners]) listener();
+}
+
+/** 订阅惰性命名空间装载完成事件，供需要响应补载文案的组件重渲染。 */
+export function subscribeLocales(listener: () => void): () => void {
+  localeListeners.add(listener);
+  return () => { localeListeners.delete(listener) };
+}
+
+export function localeVersion(): number {
+  return currentLocaleVersion;
+}
+
+export function hasLoadedNamespace(ns: LocaleNamespace, language: InterfaceLanguage = interfaceLanguage): boolean {
+  return Boolean(resources[language][ns]) && translator.hasResourceBundle(language, ns);
+}
+
+function loadLazyNamespace(language: InterfaceLanguage, ns: LocaleNamespace): Promise<void> {
+  if (hasLoadedNamespace(ns, language)) return Promise.resolve();
+  const key = `${language}:${ns}`;
+  const inflight = pendingBundles.get(key);
+  if (inflight) return inflight;
+  const loader = (ns === 'onboarding' || ns === 'server')
+    ? LAZY_LOADERS[language][ns]
+    : async () => ({ default: (await CORE_LOADERS[language]()).coreBundles[ns] });
+  const promise = loader().then((mod) => {
+    const bundle = mod.default;
+    resources[language][ns] = bundle;
+    translator.addResourceBundle(language, ns, bundle, true, true);
+    notifyLocaleLoaded();
+  }).finally(() => {
+    pendingBundles.delete(key);
+  });
+  pendingBundles.set(key, promise);
+  return promise;
+}
+
+/** 确保指定命名空间在首次渲染前已装入当前语言实例；重复调用自动去重，零缺键闪烁。 */
+export function ensureNamespaces(
+  namespaces: readonly LocaleNamespace[],
+  language: InterfaceLanguage = interfaceLanguage,
+): Promise<void> {
+  const missing = namespaces.filter((ns) => !hasLoadedNamespace(ns, language));
+  if (!missing.length) return Promise.resolve();
+  return Promise.all(missing.map((ns) => loadLazyNamespace(language, ns))).then(() => {});
+}
+
+// 英文界面在首屏稳定后空闲预热服务端错误词典，避免首屏阻塞同时确保偶发报错直接显示英文译文。
+if (!import.meta.env.VITEST && interfaceLanguage !== SOURCE_LANGUAGE && typeof window !== 'undefined') {
+  const warmServer = () => { void ensureNamespaces(['server']).catch(() => {}) };
+  if (typeof globalThis.requestIdleCallback === 'function') {
+    globalThis.requestIdleCallback(warmServer, { timeout: 4_000 });
+  } else {
+    window.setTimeout(warmServer, 1_500);
+  }
+}
 
 /** 取当前界面语言的译文，键写成 `命名空间:路径`。 */
 export const t = translator.t.bind(translator);

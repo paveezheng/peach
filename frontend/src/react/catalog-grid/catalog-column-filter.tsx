@@ -63,6 +63,7 @@ export function CatalogColumnFilter({ column, label, filters, scope, revision, t
   column: 'people' | 'library' | 'tags' | 'rating' | 'resolution';
   scope: Readonly<Record<string, string>>; revision: number; tagLabel(tag: string): string;
 }) {
+  'use no memo';
   useEntityNames();
   const libraries = useLibraryFilterOptions(column === 'library');
   const selected = readColumnFilters(filters.column_filters);

@@ -21,6 +21,7 @@ interface Drag {
   phase: 'pending' | 'dragging' | 'canceled';
   rectangle?: HTMLDivElement;
   hits: Set<HTMLElement>;
+  virtualKeys?: string[];
   lastPoint?: Point;
   frame?: number;
   scrollViewport?: HTMLElement;
@@ -30,9 +31,10 @@ interface Drag {
 
 export function useRectangleSelection(commit: RectangleCommit | undefined, {
   items = '[data-rectangle-key]', start = items, selecting = false, onEnter = enterSelection, table = false, commitOnRelease = false,
-  cacheGeometry = commitOnRelease,
+  cacheGeometry = commitOnRelease, virtualHits,
 }: { items?: string; start?: string; selecting?: boolean; onEnter?(): void; table?: boolean;
-  commitOnRelease?: boolean; cacheGeometry?: boolean } = {}) {
+  commitOnRelease?: boolean; cacheGeometry?: boolean;
+  virtualHits?: (box: { left: number; right: number; top: number; bottom: number; host: DOMRect }) => string[] | null } = {}) {
   const drag = useRef<Drag | null>(null);
   const clearVisual = () => {
     const active = drag.current;
@@ -92,7 +94,21 @@ export function useRectangleSelection(commit: RectangleCommit | undefined, {
   };
   const paint = (host: HTMLElement, active: Drag, point: Point) => {
     const box = bounds(host, active, point);
-    const next = new Set(active.scrollViewport ? cachedHits(host, active, box) : hitItems(host, box));
+    const virtual = virtualHits?.(box) ?? null;
+    let next: Set<HTMLElement>;
+    if (virtual) {
+      active.virtualKeys = virtual;
+      const hitSet = new Set(virtual);
+      next = new Set(
+        [...host.querySelectorAll<HTMLElement>(items)].filter(item => {
+          const key = itemKey(item);
+          return !!key && hitSet.has(key);
+        }),
+      );
+    } else {
+      delete active.virtualKeys;
+      next = new Set(active.scrollViewport ? cachedHits(host, active, box) : hitItems(host, box));
+    }
     for (const item of active.hits) if (!next.has(item)) item.removeAttribute('data-rectangle-hit');
     for (const item of next) if (!active.hits.has(item)) item.setAttribute('data-rectangle-hit', '');
     active.hits = next;
@@ -196,8 +212,10 @@ export function useRectangleSelection(commit: RectangleCommit | undefined, {
       const active = drag.current;
       if (!active || active.pointer !== event.pointerId) return;
       const host = event.currentTarget;
-      const keys = active.phase === 'dragging' ? hitItems(host, bounds(host, active, event))
-        .map(itemKey).filter((key): key is string => Boolean(key)) : null;
+      const box = active.phase === 'dragging' ? bounds(host, active, event) : null;
+      const keys = box
+        ? (virtualHits?.(box) ?? hitItems(host, box).map(itemKey).filter((key): key is string => Boolean(key)))
+        : null;
       clear();
       if (keys) commit?.(keys, active.add || hasSelectionModifier(event));
     },

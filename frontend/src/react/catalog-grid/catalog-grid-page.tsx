@@ -8,11 +8,12 @@
  * 下排。无限滚动见下面的 `LoadMore`：哨兵进入视口下方一屏
  * 内自动取下一页，点它等于手动取；失败在哨兵后面留一条可重试的 Note，之后只有手动才重试。 */
 import {
-  Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode,
-  type RefObject,
+  Fragment, Suspense, ViewTransition, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type ComponentProps, type PointerEvent, type ReactNode, type RefObject,
 } from 'react';
 import { useInfiniteQuery, useQuery, type InfiniteData, type QueryKey } from '@tanstack/react-query';
-import { mixFace as mixArtwork, mixLabel, relayoutCovers, type Artwork } from '@peach/card-art';
+import { mergeProps } from 'react-aria';
+import { mixFace as mixArtwork, mixLabel, relayoutCovers, wireHoverContainer, type Artwork } from '@peach/card-art';
 import { isOverlayPath, peachHistory } from '@peach/history';
 import { requestErrorMessage } from '@peach/legacy/core';
 import { activityStatusHtml, LOAD_MORE_STATUS } from '@peach/legacy/ui';
@@ -22,42 +23,86 @@ import { PLAYBACK_PROGRESS_EVENT, type PlaybackProgress } from '../../player/tel
 import { LOAD_MORE_MARGIN, RetryNote } from '../components/grid-reveal';
 import { SkeletonContent } from '../components/skeleton-content';
 import { CatalogColumnFilterChips } from '../components/column-filter-chips';
-import { cardRatio, MediaCard, type MediaCardVariant } from '../components/media-card';
+import { cardRatio, MediaCard, MediaGridDelegationContext, type MediaCardVariant, type MediaGridDelegation } from '../components/media-card';
+import { ArtErrorDelegationContext, createArtErrorRegistry, type ArtErrorRegistry } from '../components/art-slot';
+import { useMediaContextMenu } from '../components/media-actions';
+import { useVirtualGrid, type VirtualGridBox, type VirtualGridMetrics } from '../components/use-virtual-grid';
 import { MIX_FLIP_FACES, MixCard } from '../components/mix-card';
 import {
   SHORTS_BATCH, arrangeTiles, catalogCardProps, catalogListScope, catalogParams, catalogQuery, catalogSummary, collapseGroups, entityQuery, latestCatalogPages, mixHasPicture,
   replaceCatalogItem, shortsBoundaries, shortsParams, splitSections, type GridPage, type ShortsCut, type Tile,
 } from './catalog-grid';
 import type { CatalogGridProps, MediaCardLayout, MediaCardHelpers, MediaItem, MediaPage } from './types';
-import { VideoWall } from '../video-wall/video-wall';
-import { finiteWallFilters, wallHasCover } from '../video-wall/wall-layout';
+import { catalogListChunk, videoWallChunk } from './catalog-chunks';
+import type { VideoWall as VideoWallComponent } from '../video-wall/video-wall';
+import type { CatalogListPage as CatalogListPageComponent } from './catalog-list-page';
+import { finiteWallFilters, wallHasCover } from '../video-wall/wall-predicate';
 import { wallEmpty } from '../video-wall/wall-empty';
 import { EmptyStateView } from '../components/empty-state';
 import { LibraryCompletionPrompt, meteredPreviewIds, missingPreviewIds } from '../library-processing/library-completion';
 import { useCatalogView } from './catalog-view';
 import { queryClient } from '../query';
-import { CatalogListPage } from './catalog-list-page';
+import { registerVisiblePages } from '../result-updates';
+import { prefetchItemIntent } from '../item-detail/item-detail';
+import { prefetchEntityIntent } from '../entity-page/entity-page';
+import { preloadStageChunk } from '../router/resident-chunks';
+import { preloadRouteByPath } from '../router/managed-routes';
 import { useCatalogListPosition } from './catalog-list-position';
 import { catalogColumns } from './catalog-table-columns';
-import { t } from '../../i18n';
+import { ensureNamespaces, hasLoadedNamespace, localeVersion, subscribeLocales, t } from '../../i18n';
 import { useRectangleSelection } from '../components/rectangle-selection';
+import { SELECTION_STORE_SET, setLogicalCardOrder } from '../../application/selection-store';
+
+const LazyVideoWall = lazy(async () => ({ default: (await videoWallChunk.preload()).VideoWall }));
+const LazyCatalogListPage = lazy(async () => ({ default: (await catalogListChunk.preload()).CatalogListPage }));
+
+function VideoWallHost(props: ComponentProps<typeof VideoWallComponent>) {
+  if (videoWallChunk.loaded()) {
+    const { VideoWall } = videoWallChunk.get();
+    return <VideoWall {...props} />;
+  }
+  return <Suspense fallback={null}><LazyVideoWall {...props} /></Suspense>;
+}
+
+function CatalogListHost(props: ComponentProps<typeof CatalogListPageComponent>) {
+  if (catalogListChunk.loaded()) {
+    const { CatalogListPage } = catalogListChunk.get();
+    return <CatalogListPage {...props} />;
+  }
+  return <Suspense fallback={null}><LazyCatalogListPage {...props} /></Suspense>;
+}
+
+const prefersReducedMotion = (): boolean =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 export function CatalogGridPage(props: CatalogGridProps) {
   const view = useCatalogView();
   const [position, setPosition] = useCatalogListPosition(catalogListScope(props));
+  const vtMode = prefersReducedMotion() ? 'none' : 'auto';
   if (props.mode === 'items') return <ItemsGrid {...props} />;
   const key = props.mode === 'entity'
     ? `entity:${props.entityKey || ''}:${props.revision}`
     : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical)}:${props.batchSize || 60}:${props.revision}`;
-  if (view === 'list' && !props.wall) return <CatalogListPage key={key} {...props} position={position} setPosition={setPosition} />;
+  if (view === 'list' && !props.wall) {
+    return (
+      <ViewTransition default="none" enter={vtMode} exit={vtMode}>
+        <CatalogListHost key={key} {...props} position={position} setPosition={setPosition} />
+      </ViewTransition>
+    );
+  }
   const scope = props.mode === 'entity' ? 'entity' : `catalog:${!!props.wall}`;
   const encoded = position.filters.column_filters;
-  return <GridBody key={scope} {...catalogCardProps(props, encoded)}
-    filterBar={!props.wall && encoded ? <CatalogColumnFilterChips encoded={encoded} columns={catalogColumns} tagLabel={props.helpers.tagLabel}
-      onChange={next => {
-        const filters: Record<string, string> = next ? { column_filters: next } : {};
-        setPosition(current => ({ ...current, filters, pagination: { ...current.pagination, pageIndex: 0 } }));
-      }} /> : undefined} />;
+  return (
+    <ViewTransition default="none" enter={vtMode} exit={vtMode}>
+      <GridBody key={scope} {...catalogCardProps(props, encoded)}
+        filterBar={!props.wall && encoded ? <CatalogColumnFilterChips encoded={encoded} columns={catalogColumns} tagLabel={props.helpers.tagLabel}
+          onChange={next => {
+            const filters: Record<string, string> = next ? { column_filters: next } : {};
+            setPosition(current => ({ ...current, filters, pagination: { ...current.pagination, pageIndex: 0 } }));
+          }} /> : undefined} />
+    </ViewTransition>
+  );
 }
 
 function Icon({ name }: { name: string }) {
@@ -82,14 +127,85 @@ function MediaGrid({ children, selectMode }: { children: ReactNode; selectMode?:
     data-select-mode={selectMode ? '' : undefined}>{children}</div>;
 }
 
+interface SectionHitResolver {
+  node(): HTMLElement | null;
+  hitKeys(box: VirtualGridBox): string[];
+}
+
+/** 虚拟化卡片网格段：保留真实 CSS Grid 与间距，仅挂载视口及上下预渲染行。 */
+function VirtualizedMediaGrid({
+  tiles,
+  startOffset,
+  renderTile,
+  sharedMetrics,
+  onMetrics,
+  registerResolver,
+  onVisibleRange,
+}: {
+  tiles: readonly Tile[];
+  startOffset: number;
+  renderTile(tile: Tile, globalIndex: number): ReactNode;
+  sharedMetrics: VirtualGridMetrics | null;
+  onMetrics(metrics: VirtualGridMetrics): void;
+  registerResolver(key: number, resolver: SectionHitResolver | null): void;
+  onVisibleRange?(start: number, end: number): void;
+}) {
+  const virtual = useVirtualGrid({
+    count: tiles.length,
+    estimatedRowHeight: 290,
+    estimatedGap: 24,
+    overscanRows: 2,
+    minVirtualizeCount: 36,
+    sharedMetrics,
+    onMetrics,
+    onVisibleRangeChange: onVisibleRange
+      ? (start, end) => onVisibleRange(startOffset + start, startOffset + end)
+      : undefined,
+  });
+  const tilesRef = useRef(tiles);
+  tilesRef.current = tiles;
+  const hitRef = useRef(virtual.hitIndicesInBox);
+  hitRef.current = virtual.hitIndicesInBox;
+
+  useEffect(() => {
+    registerResolver(startOffset, {
+      node: () => virtual.ref.current,
+      hitKeys: box => {
+        const indices = hitRef.current(box);
+        const list = tilesRef.current;
+        const keys: string[] = [];
+        for (const i of indices) {
+          const tile = list[i];
+          if (tile && tile.kind === 'card') keys.push(String(tile.item.id));
+        }
+        return keys;
+      },
+    });
+    return () => registerResolver(startOffset, null);
+  }, [registerResolver, startOffset, virtual.ref]);
+
+  const visibleTiles = virtual.startIndex === 0 && virtual.endIndex === tiles.length
+    ? tiles
+    : tiles.slice(virtual.startIndex, virtual.endIndex);
+
+  return (
+    <div ref={virtual.ref} data-media-grid="" data-catalog-view-mode="cards"
+      data-single-column={virtual.singleColumn ? '' : undefined}
+      style={virtual.style}>
+      {visibleTiles.map((tile, i) => renderTile(tile, startOffset + virtual.startIndex + i))}
+    </div>
+  );
+}
+
 /** 壳手上已有的一批（详情页的接着看）：不取数，只画卡。`next` 那一排的卡直接排进壳的横排。 */
 function ItemsGrid(props: CatalogGridProps) {
   const { actions } = props;
   const onOpen = useCallback((item: MediaItem, anchor: HTMLElement) => actions.open(item, anchor), [actions]);
   const variant: MediaCardVariant = props.variant === 'next' ? 'next' : 'grid';
+  const useStoreSelection = props.selected === SELECTION_STORE_SET;
   const cards = (props.items || []).map((item) => (
     <MediaCard key={item.id} item={item} variant={variant} layout={props.layout}
-      selected={props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
+      selected={useStoreSelection ? undefined : props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
       helpers={props.helpers} actions={actions} onOpen={onOpen} />
   ));
   if (variant === 'next') return <div data-media-next-row="">{cards}</div>;
@@ -171,24 +287,40 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
   const { tiles, pageStarts } = useMemo(() => arrangeTiles(result.data?.pages || [], {
     collapse: props.groupCollapse !== false, mix: !!props.mix && !trash, javImage: layout.javImage,
   }), [result.data, props.groupCollapse, props.mix, trash, layout.javImage]);
-  const shown = tiles.reduce((count, tile) => count + (tile.kind === 'card' ? 1 : 0), 0);
+  const shownItems = useMemo(
+    () => tiles.flatMap(tile => (tile.kind === 'card' ? [tile.item] : [])),
+    [tiles],
+  );
+  const shown = shownItems.length;
   const total = Number(result.data?.pages[0]?.total ?? summary.data?.total ?? shown);
   const finiteWall = entity || finiteWallFilters(props.filters);
   const wallAvailable = !trash && !props.selectMode && !!actions.wallPlayer && !!actions.wallDetails;
-  const wallItems = tiles.flatMap(tile => tile.kind === 'card' && wallHasCover(tile.item) ? [tile.item] : []);
-  const wallPool = wallItems;
+  const wallPool = useMemo(
+    () => (props.wall ? shownItems.filter(wallHasCover) : []),
+    [props.wall, shownItems],
+  );
   const body = useRef<HTMLDivElement | null>(null);
   const cuts = useShortsStrips(props, result.isPlaceholderData ? undefined : result.data, tiles, pageStarts, body);
   /* 状态条数的是这一页画出来的全部卡：主网格加上插在中间的竖屏带。竖屏格只用视频帧，
      按帧图判断有没有图；筛竖屏时主网格本身也是竖屏格。 */
-  const shownItems = tiles.flatMap(tile => tile.kind === 'card' ? [tile.item] : []);
-  const shortItems = cuts.flatMap(cut => cut.items);
   const portrait = !!layout.portrait;
-  const merge = (...lists: number[][]) => [...new Set(lists.flat())];
-  const missing = trash ? [] : merge(missingPreviewIds(shownItems, layout.javImage, portrait),
-    missingPreviewIds(shortItems, layout.javImage, true));
-  const metered = trash ? [] : merge(meteredPreviewIds(shownItems, layout.javImage, portrait),
-    meteredPreviewIds(shortItems, layout.javImage, true));
+  const { missing, metered } = useMemo(() => {
+    if (trash) return { missing: [] as number[], metered: [] as number[] };
+    const shortItems = cuts.flatMap(cut => cut.items);
+    const merge = (a: number[], b: number[]) => (b.length ? [...new Set([...a, ...b])] : a);
+    return {
+      missing: merge(missingPreviewIds(shownItems, layout.javImage, portrait),
+        missingPreviewIds(shortItems, layout.javImage, true)),
+      metered: merge(meteredPreviewIds(shownItems, layout.javImage, portrait),
+        meteredPreviewIds(shortItems, layout.javImage, true)),
+    };
+  }, [trash, shownItems, cuts, layout.javImage, portrait]);
+  const sections = useMemo(() => splitSections(tiles, cuts), [tiles, cuts]);
+  useEffect(() => {
+    const ids = shownItems.map(item => item.id);
+    setLogicalCardOrder('catalog', ids);
+    return () => { setLogicalCardOrder('catalog', []) };
+  }, [shownItems]);
 
   /* 读数排到微任务里报：壳画读数会顺带重排页头与选中态，那一路可能走到批量条的 `flushSync`，
      提交阶段里它画不出来。微任务在浏览器绘制前跑完；这一代已卸下就不报。 */
@@ -221,21 +353,180 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     if (next.isFetchNextPageError) throw next.error;
   }, [result.fetchNextPage]);
 
-  const card = (tile: Tile) => tile.kind === 'mix'
+  const useStoreSelection = props.selected === SELECTION_STORE_SET;
+  const card = useCallback((tile: Tile, globalIndex: number) => tile.kind === 'mix'
     ? <HomeMix key={`mix:${tile.seed.id}`} seed={tile.seed} layout={layout} helpers={helpers} actions={actions} />
     : (
       <MediaCard key={tile.item.id} item={tile.item} grouped={props.groupCollapse !== false}
         variant={trash && tile.item.medium && tile.item.medium !== 'video' ? 'resource' : 'grid'} layout={layout}
-        selected={props.selected.has(tile.item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
-        helpers={helpers} actions={actions} onOpen={trash ? openResource : open} />
-    );
+        selected={useStoreSelection ? undefined : props.selected.has(tile.item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
+        helpers={helpers} actions={actions} onOpen={trash ? openResource : open} cardIndex={globalIndex} />
+    ), [actions, helpers, layout, open, openResource, props.groupCollapse, props.selectMode, props.selected, props.seekSeconds, trash, useStoreSelection]);
+
+  /* 网格级右键菜单、悬停预览与图片 error 捕获委托：整面网格只挂一份菜单 hook、一条悬停监听与一条捕获监听。 */
+  const gridMenu = useMediaContextMenu();
+  const gridDelegation = useMemo<MediaGridDelegation>(() => ({
+    delegatedHover: true,
+    onContextMenu: (event, item, selected, onOpen, onLaterChange) =>
+      gridMenu.onContextMenu(event, { item, actions, selected, onOpen, onLaterChange }),
+    onKeyDown: (event, item, selected, onOpen, onLaterChange) =>
+      gridMenu.onKeyDown(event, { item, actions, selected, onOpen, onLaterChange }),
+  }), [actions, gridMenu.onContextMenu, gridMenu.onKeyDown]);
+
+  const itemByIdRef = useRef(new Map<number, MediaItem>());
+  useEffect(() => {
+    const map = new Map<number, MediaItem>();
+    for (const item of shownItems) map.set(item.id, item);
+    for (const cut of cuts) {
+      for (const item of cut.items) map.set(item.id, item);
+    }
+    itemByIdRef.current = map;
+  }, [shownItems, cuts]);
+
+  const [sectionsHost, setSectionsHost] = useState<HTMLDivElement | null>(null);
+  const [artRegistry, setArtRegistry] = useState<ArtErrorRegistry | null>(null);
+  useEffect(() => {
+    if (!sectionsHost) { setArtRegistry(null); return }
+    const created = createArtErrorRegistry(sectionsHost);
+    const stopHover = wireHoverContainer(sectionsHost, el => {
+      const id = Number(el.dataset.id);
+      const item = itemByIdRef.current.get(id);
+      return item && (!item.medium || item.medium === 'video') ? item : null;
+    });
+    setArtRegistry(created.registry);
+    return () => { stopHover(); created.dispose(); setArtRegistry(null) };
+  }, [sectionsHost]);
+
+  const [sharedMetrics, setSharedMetrics] = useState<VirtualGridMetrics | null>(null);
+  const sectionResolvers = useRef(new Map<number, SectionHitResolver>());
+  const registerResolver = useCallback((key: number, resolver: SectionHitResolver | null) => {
+    if (resolver) sectionResolvers.current.set(key, resolver);
+    else sectionResolvers.current.delete(key);
+  }, []);
+
+  // 登记视口内的可见页范围，供 result-updates 仅重取可见 1-2 页；滚动回曾标脏的离屏页时按需补刷单页。
+  const dirtyPagesRef = useRef<Set<number>>(new Set());
+  const visiblePageRangeRef = useRef<{ firstPage: number; lastPage: number }>({ firstPage: 0, lastPage: 0 });
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const pageStartsRef = useRef(pageStarts);
+  pageStartsRef.current = pageStarts;
+
+  const pageForTileIndex = useCallback((tileIndex: number): number => {
+    const starts = pageStartsRef.current;
+    if (!starts.length) return 0;
+    let page = 0;
+    for (let i = 0; i < starts.length; i++) {
+      if (starts[i]! <= tileIndex) page = i;
+      else break;
+    }
+    return page;
+  }, []);
+
+  const handleVisibleRange = useCallback((startTile: number, endTile: number) => {
+    const firstPage = pageForTileIndex(startTile);
+    const lastPage = pageForTileIndex(Math.max(startTile, endTile - 1));
+    visiblePageRangeRef.current = { firstPage, lastPage };
+    if (!dirtyPagesRef.current.size) return;
+    const toRefresh: number[] = [];
+    for (let p = firstPage; p <= lastPage; p++) {
+      if (dirtyPagesRef.current.delete(p)) toRefresh.push(p);
+    }
+    if (!toRefresh.length) return;
+    const current = queryRef.current;
+    const cached = queryClient.getQueryData<InfiniteData<GridPage, number>>(current.queryKey);
+    if (!cached) return;
+    void Promise.all(toRefresh.map(async pageIdx => {
+      const param = cached.pageParams[pageIdx];
+      if (param === undefined) return null;
+      try {
+        return { pageIdx, page: await current.queryFn({ pageParam: param, signal: new AbortController().signal }) };
+      } catch {
+        return null;
+      }
+    })).then(entries => {
+      queryClient.setQueryData<InfiniteData<GridPage, number>>(current.queryKey, data => {
+        if (!data) return data;
+        const nextPages = [...data.pages];
+        let changed = false;
+        for (const entry of entries) {
+          if (entry && entry.pageIdx < nextPages.length) {
+            nextPages[entry.pageIdx] = entry.page;
+            changed = true;
+          }
+        }
+        return changed ? { ...data, pages: nextPages } : data;
+      });
+    });
+  }, [pageForTileIndex]);
+
+  useEffect(() => registerVisiblePages(query.queryKey, {
+    get firstPage() { return visiblePageRangeRef.current.firstPage },
+    get lastPage() { return visiblePageRangeRef.current.lastPage },
+    refetchPage: (pageParam) => queryRef.current.queryFn({ pageParam: Number(pageParam ?? 0), signal: new AbortController().signal }),
+    onPagesDirty: dirty => { dirtyPagesRef.current = new Set(dirty) },
+  }), [queryIdentity]);
+
+  // 指针按下时提前预取条目详情/舞台 chunk 或实体资料/路由 chunk（比 click 提前 ~80-120ms），命中后舞台零等待即开。
+  const onPointerDownCapture = useCallback((event: PointerEvent<HTMLDivElement>) => {
+    if (props.selectMode || event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const entityEl = target.closest<HTMLElement>('[data-entity-kind]');
+    if (entityEl?.dataset.entityKind && entityEl.dataset.entityName) {
+      prefetchEntityIntent(entityEl.dataset.entityKind, entityEl.dataset.entityName);
+      preloadRouteByPath('/performers/*');
+      return;
+    }
+    const cardEl = target.closest<HTMLElement>('[data-media-card][data-id]');
+    if (!cardEl || cardEl.dataset.variant === 'resource') return;
+    const id = Number(cardEl.dataset.id);
+    const item = itemByIdRef.current.get(id);
+    if (item && item.location !== 'online' && item.disposal !== 'trash') {
+      prefetchItemIntent(id);
+      preloadStageChunk();
+    }
+  }, [props.selectMode]);
+
+  const virtualHits = useCallback((box: { left: number; right: number; top: number; bottom: number; host: DOMRect }): string[] | null => {
+    if (!sharedMetrics || sharedMetrics.rowHeight <= 0) return null;
+    const keys: string[] = [];
+    for (const resolver of sectionResolvers.current.values()) {
+      const el = resolver.node();
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      const dx = rect.left - box.host.left;
+      const dy = rect.top - box.host.top;
+      const localBox = {
+        left: box.left - dx,
+        right: box.right - dx,
+        top: box.top - dy,
+        bottom: box.bottom - dy,
+      };
+      if (localBox.right <= 0 || localBox.bottom <= 0) continue;
+      keys.push(...resolver.hitKeys(localBox));
+    }
+    return keys;
+  }, [sharedMetrics]);
 
   const rectangle = useRectangleSelection(!result.isPlaceholderData && actions.selectCardRectangle
     ? (keys, add) => actions.selectCardRectangle?.(keys.map(Number), add) : undefined,
     { selecting: props.selectMode, cacheGeometry: true,
+      virtualHits: sharedMetrics && sharedMetrics.rowHeight > 0 ? virtualHits : undefined,
       items: ':scope > [data-media-grid] > [data-media-card][data-id]', start: '[data-media-grid]' });
+  // 空态引导文案在惰性命名空间 `onboarding` 中：仅在网格无条目且未装入时按需补载并刷新空态。
+  const needsOnboardingLocale = Boolean(result.data && !tiles.length && !hasLoadedNamespace('onboarding'));
+  const onboardingLocaleVersion = useSyncExternalStore(
+    needsOnboardingLocale ? subscribeLocales : () => () => {},
+    needsOnboardingLocale ? localeVersion : () => 0,
+  );
+  void onboardingLocaleVersion;
+  useEffect(() => {
+    if (needsOnboardingLocale) void ensureNamespaces(['onboarding']).catch(() => {});
+  }, [needsOnboardingLocale]);
+
   const content = () => {
-    if (wallAvailable && props.wall) return <VideoWall
+    if (wallAvailable && props.wall) return <VideoWallHost
       key={finiteWall ? 'finite' : 'explore'}
       sessionKey={entity ? `entity:${props.entityKey || ''}` : `catalog:${catalogParams(props.filters || {}, !!props.excludeVertical)}`}
       items={wallPool} finite={finiteWall} hasMore={!!result.hasNextPage} busy={result.isFetchingNextPage}
@@ -255,16 +546,35 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
       const empty = props.empty?.({ trash, libraryEmpty: !!result.data.pages[0]?.libraryEmpty });
       return <div data-media-empty="">{empty ? <EmptyStateView content={empty} /> : null}</div>;
     }
+    const sectionsEvents = mergeProps(
+      { onPointerDownCapture },
+      props.selectMode ? undefined : gridMenu.touchProps,
+      rectangle,
+    );
     return (
       <>
-        <div data-media-sections="" data-select-mode={props.selectMode ? '' : undefined} {...rectangle}>
-          {splitSections(tiles, cuts).map((section) => (
-            <Fragment key={section.start}>
-              <MediaGrid>{section.tiles.map(card)}</MediaGrid>
-              {section.strip ? <ShortsStrip cut={section.strip} props={props} onOpen={openShort} /> : null}
-            </Fragment>
-          ))}
-        </div>
+        {gridMenu.menu}
+        <MediaGridDelegationContext.Provider value={gridDelegation}>
+          <ArtErrorDelegationContext.Provider value={artRegistry}>
+            <div ref={setSectionsHost} data-media-sections="" data-select-mode={props.selectMode ? '' : undefined}
+              {...sectionsEvents}>
+              {sections.map((section) => (
+                <Fragment key={section.start}>
+                  <VirtualizedMediaGrid
+                    tiles={section.tiles}
+                    startOffset={section.start}
+                    renderTile={card}
+                    sharedMetrics={sharedMetrics}
+                    onMetrics={setSharedMetrics}
+                    registerResolver={registerResolver}
+                    onVisibleRange={handleVisibleRange}
+                  />
+                  {section.strip ? <ShortsStrip cut={section.strip} props={props} onOpen={openShort} /> : null}
+                </Fragment>
+              ))}
+            </div>
+          </ArtErrorDelegationContext.Provider>
+        </MediaGridDelegationContext.Provider>
         {result.hasNextPage
           ? <LoadMore key={result.data.pages.length} entity={entity} load={loadNext}
             enabled={() => !result.isPlaceholderData && props.canLoadMore?.() !== false} />
@@ -419,6 +729,7 @@ function ShortsStrip({ cut, props, onOpen }: {
 }) {
   const row = useRef<HTMLDivElement | null>(null);
   const { wireDrag } = props;
+  const useStoreSelection = props.selected === SELECTION_STORE_SET;
   useEffect(() => { if (row.current) wireDrag(row.current) }, [wireDrag]);
   return (
     <section data-shorts-strip="">
@@ -431,7 +742,7 @@ function ShortsStrip({ cut, props, onOpen }: {
       <div ref={row} data-shorts-row="">
         {cut.items.map((item) => (
           <MediaCard key={item.id} item={item} variant="short" layout={props.layout} grouped={props.groupCollapse !== false}
-            selected={props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
+            selected={useStoreSelection ? undefined : props.selected.has(item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
             helpers={props.helpers} actions={props.actions} onOpen={onOpen} />
         ))}
       </div>

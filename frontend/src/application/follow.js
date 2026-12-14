@@ -11,7 +11,8 @@ import { managedEntry, releaseManagedRoute, updateManagedRoute } from './../hist
 import { $, entityPath } from '../core';
 import { navigationState, openRoutedPage, requestOverlay } from './navigation.js';
 import { entityState, syncPhotoWalls } from './entity.js';
-import { followDetailReturnPath, followDiscoverySeed, followRevision, followSelected, pageOpens, selectMode, writeShell } from './../shell/index';
+import { followDetailReturnPath, followDiscoverySeed, followRevision, followSelected, pageOpens, selectMode, selected, writeShell } from './../shell/index';
+import { SELECTION_STORE_SET, syncSelectionSets } from './selection-store';
 import { censorOn, preferencesState, wireDrag } from './preferences.js';
 import { revealSkeleton, wireHorizontalScroller } from '../ui-kit';
 import { followJobProgress } from './../jobs';
@@ -107,8 +108,8 @@ export async function closeFollowDetail(){
   readFollowView();pushFollowFeed({view:followView()});
 }
 
-export function revealRoutedPage(container){
-  const host=document.createElement('div');host.className='peach-react';
+export function revealRoutedPage(container, reusedHost){
+  const host = reusedHost || Object.assign(document.createElement('div'), { className: 'peach-react' });
   revealSkeleton(container,()=>{container.textContent='';container.append(host)});
   return host;
 }
@@ -160,7 +161,10 @@ export function connectFollowController(){
       session:()=>({discoverySeed:followDiscoverySeed,revision:followRevision,scrollY:followScrollY}),
       writeSession:patch=>writeShell({...(patch.discoverySeed===undefined?{}:{followDiscoverySeed:patch.discoverySeed}),
         ...(patch.revision===undefined?{}:{followRevision:patch.revision}),...(patch.scrollY===undefined?{}:{followScrollY:patch.scrollY})}),
-      preferences:()=>({selectMode,selected:followSelected,photoSize:photoSize(),photoLayout:photoLayout(),imagesOnly:!!preferencesState.appSettings.followImagesOnly}),
+      preferences:()=>{
+        syncSelectionSets({selected,followSelected,selectMode});
+        return {selectMode,selected:SELECTION_STORE_SET,photoSize:photoSize(),photoLayout:photoLayout(),imagesOnly:!!preferencesState.appSettings.followImagesOnly};
+      },
       live:followFeedLive,push:pushFollowFeed,route:path=>{
         navigationState.route(path);
         rememberPageState('follow',{view:followView(),seed:followDiscoverySeed,revision:followRevision});

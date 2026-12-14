@@ -8,6 +8,7 @@ import { CheckboxCard } from '@/components/base/checkbox/checkbox-card';
 import { Select, SelectItem } from '../components/select';
 import { useQuery } from '@tanstack/react-query';
 import { apiGet, apiSend } from '../../api';
+import { invalidateTagQueries } from '../result-updates';
 import { queryClient } from '../query';
 import { showToast } from '../toaster';
 import { runBulkAction, type BulkAction, type BulkHost, type BulkReversal } from '../components/bulk-action';
@@ -108,7 +109,7 @@ async function restoreBlockScopes(tags: readonly ManagedTag[], cleared: boolean,
   try {
     for (const command of commands.values()) await applyTagOperation(command, await previewTagOperation(command));
   } finally {
-    await queryClient.invalidateQueries();
+    await invalidateTagQueries();
   }
 }
 
@@ -140,7 +141,7 @@ export function tagOperation(command: Omit<Command, 'ids'>, label = TAG_ACTION_L
     },
     run: async (ids) => {
       await applyTagOperation(body(ids), plan!);
-      await queryClient.invalidateQueries();
+      await invalidateTagQueries();
       if (op === 'block' || op === 'unblock') {
         const tags = plan!.tags;
         return () => restoreBlockScopes(tags, op === 'unblock', command.tag_hidden !== undefined);
@@ -157,7 +158,7 @@ export function tagOperation(command: Omit<Command, 'ids'>, label = TAG_ACTION_L
         try {
           for (const back of commands) await applyTagOperation(back, await previewTagOperation(back));
         } finally {
-          await queryClient.invalidateQueries();
+          await invalidateTagQueries();
         }
       };
     },

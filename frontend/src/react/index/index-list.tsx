@@ -59,6 +59,7 @@ export function IndexTablePanel({ list, label, search, children }: {
 export function IndexList({ preferenceId, label, summary, rows, actions = false, onRectangle, selecting = false, sorting }:
   { preferenceId: string; label: string; summary: 'columnCount' | 'columnDetails'; rows: IndexListRow[];
     actions?: boolean; onRectangle?: RectangleCommit | undefined; selecting?: boolean; sorting?: IndexListSorting | undefined }) {
+  'use no memo';
   const columnHost = useContext(IndexColumnHost);
   const [localSort, setLocalSort] = useState<SortingState>([]);
   const sort = sorting?.value ?? localSort;

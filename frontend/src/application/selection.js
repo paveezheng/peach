@@ -25,17 +25,40 @@ import { t } from '../i18n';
 import { queryClient } from '../react/query';
 import { batchAction } from '../react/batch-dock/batch-dock-api';
 import { confirmBody } from '../react/components/bulk-action';
+import { SELECTION_STORE_SET, getLogicalCardOrder, syncSelectionSnapshot } from './selection-store';
 export const selectionState = { batchDockProps: undefined, trashCount: undefined, currentSelectSurface: undefined, REGION_CHOICES: undefined, BATCH_RUNNERS: undefined, coverRecheck: undefined };
 
+let lastDockVisible = false;
+let lastPushedSelectMode = null;
+let lastPushedRoute = '';
+
 export function paintSelection(){
-  // 卡片网格、垃圾队列与关注页的选中态归 React：每次推一份新的集合，卡片按引用比较才看得出变了。
-  pushGridPage({selected:new Set(selected),selectMode});
-  pushEntityPage({selected:new Set(selected),followSelected:new Set(followSelected),selectMode});
-  pushFollowFeed({selected:new Set(followSelected),selectMode});
   /* 底部浮条归常驻组件 `batch-dock`（`react/batch-dock/`）：壳推计数与语境，每种语境列哪几颗键由它按语境定。 */
   selectionState.batchDockProps=selectionDockProps();
-  /* 浮条宿主在 `#main` 外面，玻璃贴图的观察器看不到它长出来，画完补扫一遍。 */
-  if(batchDockApi()){batchDockApi().render(selectionState.batchDockProps);preferencesState.syncGlassOptics()}
+  const dockCount = Number(selectionState.batchDockProps?.count || 0);
+  const dockVisible = dockCount > 0;
+  document.documentElement.toggleAttribute('data-selection-dock-open', dockVisible);
+  syncSelectionSnapshot({ selected, followSelected, selectMode, dockCount });
+  // 多选模式或路由切换时将哨兵集合推入页面，之后每次勾选只唤醒目标单卡，不重画整面网格。
+  const routeKey = `${location.pathname}${location.search}`;
+  if (lastPushedSelectMode !== selectMode || lastPushedRoute !== routeKey) {
+    lastPushedSelectMode = selectMode;
+    lastPushedRoute = routeKey;
+    pushGridPage({selected:SELECTION_STORE_SET,selectMode});
+    pushEntityPage({selected:SELECTION_STORE_SET,followSelected:SELECTION_STORE_SET,selectMode});
+    pushFollowFeed({selected:SELECTION_STORE_SET,selectMode});
+  }
+  /* 浮条宿主在 `#main` 外面，只在浮条显隐切换（0 ↔ >0）时补扫玻璃贴图，不在每次增减计数时整树重扫。 */
+  if(batchDockApi()){
+    batchDockApi().render(selectionState.batchDockProps);
+    if (dockVisible !== lastDockVisible) {
+      lastDockVisible = dockVisible;
+      preferencesState.syncGlassOptics();
+    }
+  } else {
+    lastDockVisible = false;
+    if (selectMode || dockVisible) mountBatchDock();
+  }
 }
 
 export function setSelectMode(on,clear=false) {
@@ -45,7 +68,11 @@ export function setSelectMode(on,clear=false) {
     $('#selectMode').setAttribute('aria-pressed',String(selectMode));paintSelection();
   }
 
-export function visibleCardIds(){return [...loadingState.gridCards()].map(card=>+card.dataset.id)}
+export function visibleCardIds(){
+  const logical = getLogicalCardOrder('catalog');
+  if (logical) return [...logical];
+  return [...loadingState.gridCards()].map(card=>+card.dataset.id);
+}
 
 export function toggleSelection(id,range=false) {
     writeShell(toggleSelected({selected,followSelected},selectionSnapshot(),selectionSurface(location.pathname,location.search),visibleCardIds(),id,range));
@@ -64,8 +91,12 @@ export function selectCardRectangle(ids,add) {
   else setSelectMode(true);
 }
 
-export function visibleFollowIds(){return [...document.querySelectorAll('[data-follow-list] > [data-follow-item]')]
-  .map(card=>+card.dataset.followItem)}
+export function visibleFollowIds(){
+  const logical = getLogicalCardOrder('follow');
+  if (logical) return [...logical];
+  return [...document.querySelectorAll('[data-follow-list] [data-follow-item]')]
+    .map(card=>+card.dataset.followItem);
+}
 
 export function toggleFollowSelection(id,range=false) {
     writeShell(toggleSelected({selected,followSelected},selectionSnapshot(),'follow',visibleFollowIds(),id,range));

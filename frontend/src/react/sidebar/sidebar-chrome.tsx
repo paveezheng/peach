@@ -112,6 +112,7 @@ const currentLibrary = () => sessionStorage.getItem('peach.library') || ALL_LIBR
 /** 媒体库切换弹层里的内容：标题、一列媒体库与「管理媒体库」。取回媒体库后顺手把品牌键的名字与记号换成
  *  当前那一个；会话里记的媒体库已经不在了就按同名的那个改记、或回到全部，然后整页重载。 */
 export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: SidebarHost['store'] }) {
+  'use no memo';
   const [libraries, setLibraries] = useState<readonly LibraryRow[] | null>(null);
   const version = useSyncExternalStore(store.subscribe, store.version);
   const rows = useRef<HTMLDivElement | null>(null);

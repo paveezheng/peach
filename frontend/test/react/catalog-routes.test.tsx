@@ -350,6 +350,7 @@ it('就地推分类、刷新代次与选择态：垃圾队列不重挂，只按�
 
 it('目录网格与垃圾队列：壳那一整份 props 原样交给页面，助手与动作身份不变', async () => {
   const r = await load();
+  await (await import('../../src/react/router/route-chunk')).loadRouteChunks();
   const open = catalogOpen({ revision: 4 });
   const props = (r.CATALOG_ROUTES['/'].page(open, shellActions(), vi.fn()) as ReactElement<CatalogGridProps>).props;
   expect(props).toEqual(open);

@@ -9,6 +9,7 @@ import { ImageWithFallback } from './image-with-fallback';
 export function SourceAvatar({ code, person, detail = false }: {
   code: string; person: { name: string; source_actor_id?: string }; detail?: boolean;
 }) {
+  'use no memo';
   useEntityNames();
   const node = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(detail || typeof IntersectionObserver === 'undefined');
