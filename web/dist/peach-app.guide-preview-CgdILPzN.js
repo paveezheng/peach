@@ -1,0 +1,2 @@
+(function(){try{var e=typeof globalThis<`u`?globalThis:typeof window<`u`?window:typeof global<`u`?global:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`c4891a75-33bb-4b1d-9f79-65210431b768`,e._sentryDebugIdIdentifier=`sentry-dbid-c4891a75-33bb-4b1d-9f79-65210431b768`)}catch{}})();var e=!1,t=()=>e;function n(){return e=!0,()=>{e=!1}}export{n as beginPlayerGuidePreview,t as isPlayerGuidePreview};
+//# debugId=c4891a75-33bb-4b1d-9f79-65210431b768

@@ -1,0 +1,4 @@
+(function(){try{var e=typeof globalThis<`u`?globalThis:typeof window<`u`?window:typeof global<`u`?global:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`0fd9e0e1-d7cd-4307-b492-01b7ddb92ac7`,e._sentryDebugIdIdentifier=`sentry-dbid-0fd9e0e1-d7cd-4307-b492-01b7ddb92ac7`)}catch{}})();
+import{require_compiler_runtime as e,require_jsx_runtime as t}from"./peach-app.main-0Lclc8uI.js";
+var n=e(),r=t();function i(e){let t=(0,n.c)(9),{avatar:i,cast:a,children:o,onClick:s}=e,c;t[0]===o?c=t[1]:(c=(0,r.jsx)(`div`,{"data-list-person-line":``,children:o}),t[0]=o,t[1]=c);let l;t[2]!==a||t[3]!==c?(l=(0,r.jsxs)(`div`,{"data-list-credits":``,children:[c,a]}),t[2]=a,t[3]=c,t[4]=l):l=t[4];let u;return t[5]!==i||t[6]!==s||t[7]!==l?(u=(0,r.jsxs)(`div`,{"data-list-people":``,onClick:s,children:[i,l]}),t[5]=i,t[6]=s,t[7]=l,t[8]=u):u=t[8],u}export{i as ListCredits};
+//# debugId=0fd9e0e1-d7cd-4307-b492-01b7ddb92ac7

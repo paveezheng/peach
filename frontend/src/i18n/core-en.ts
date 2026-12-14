@@ -4,6 +4,7 @@ import cleanup from '../../../resources/locales/en/cleanup.json' with { type: 'j
 import follow from '../../../resources/locales/en/follow.json' with { type: 'json' };
 import manage from '../../../resources/locales/en/manage.json' with { type: 'json' };
 import navigation from '../../../resources/locales/en/navigation.json' with { type: 'json' };
+import serverCoreRaw from '../../../resources/locales/en/server.json?server-core' with { type: 'json' };
 import settings from '../../../resources/locales/en/settings.json' with { type: 'json' };
 import shell from '../../../resources/locales/en/shell.json' with { type: 'json' };
 
@@ -15,4 +16,12 @@ export const coreBundles = {
   manage,
   follow,
   cleanup,
+} as const;
+
+/** 首屏卡片与筛选必需的极小服务端标签子集（约 200 B），其余 `server` 词典保持惰性加载。 */
+export const serverCore = {
+  labels: {
+    catalogEdition: serverCoreRaw.labels.catalogEdition,
+    regions: serverCoreRaw.labels.regions,
+  },
 } as const;

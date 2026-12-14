@@ -175,7 +175,7 @@ class ReactBundleTests(unittest.TestCase):
             self.assertNotIn("process.env", bundle, f"{name}：库模式没替换 NODE_ENV，浏览器里没有 process")
 
     def test_shipped_bundles_have_independent_module_graphs(self):
-        """主包入口与页面包首屏不静态导入任何文件；主包的 chunk 只从入口与别的 chunk 导入，同一模块只有一份。
+        """主包入口只静态导入内容哈希化的主 chunk，页面包首屏不静态导入任何文件；主包的 chunk 只从入口与别的 chunk 导入，同一模块只有一份。
         开发标注工具由本机开关单独加载。"""
         def chunk(name):
             return name.startswith("./") and BUNDLE_CHUNK_NAME.fullmatch(name[2:]) is not None
@@ -187,11 +187,12 @@ class ReactBundleTests(unittest.TestCase):
                 if path == PAGES_BUNDLE:
                     self.assertEqual((static, dynamic), ([], set()))
                 elif path == BUNDLE:
-                    self.assertEqual(static, [])
+                    self.assertEqual([name for name in static if not chunk(name)], [])
                     self.assertEqual({name for name in dynamic if not chunk(name)} - {"/dev/agentation.js"}, set())
                 else:
                     self.assertEqual([name for name in static if name != "./peach-app.js" and not chunk(name)], [])
-                    self.assertEqual({name for name in dynamic if not chunk(name)}, set())
+                    allowed_dynamic = {"/dev/agentation.js"} if path.name.startswith("peach-app.main-") else set()
+                    self.assertEqual({name for name in dynamic if not chunk(name)} - allowed_dynamic, set())
 
     def test_utilities_stay_outside_cascade_layers(self):
         """旧样式表不分层。工具类放进层里，`button,input,textarea{color:inherit}` 这类标签规则就会压过它。"""

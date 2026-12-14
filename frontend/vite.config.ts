@@ -27,8 +27,28 @@ compilerPreset.rolldown = {
   },
 };
 
+function serverCoreLocalePlugin() {
+  return {
+    name: 'peach-server-core-locale',
+    load(id: string) {
+      if (!id.endsWith('/server.json?server-core') && !id.endsWith('\\server.json?server-core')) return null;
+      const filePath = id.slice(0, id.indexOf('?'));
+      const raw = JSON.parse(readFileSync(filePath, 'utf8')) as {
+        labels?: { catalogEdition?: Record<string, string>; regions?: Record<string, string> };
+      };
+      const subset = {
+        labels: {
+          catalogEdition: raw.labels?.catalogEdition ?? {},
+          regions: raw.labels?.regions ?? {},
+        },
+      };
+      return `export default ${JSON.stringify(subset)};`;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), babel({ presets: [compilerPreset] }), tailwindcss(), ...browserSymbols('peach-app')],
+  plugins: [serverCoreLocalePlugin(), react(), babel({ presets: [compilerPreset] }), tailwindcss(), ...browserSymbols('peach-app')],
   resolve: { alias: {
     'next/link': source('react/components/board-navigation-link.tsx'),
     '@peach/legacy/core': source('core/index.ts'), '@peach/legacy/ui': source('ui-kit/index.ts'),

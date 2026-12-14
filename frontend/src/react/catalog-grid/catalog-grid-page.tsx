@@ -190,8 +190,7 @@ function VirtualizedMediaGrid({
 
   return (
     <div ref={virtual.ref} data-media-grid="" data-catalog-view-mode="cards"
-      data-single-column={virtual.singleColumn ? '' : undefined}
-      style={virtual.style}>
+      data-single-column={virtual.singleColumn ? '' : undefined}>
       {visibleTiles.map((tile, i) => renderTile(tile, startOffset + virtual.startIndex + i))}
     </div>
   );

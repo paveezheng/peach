@@ -13,7 +13,6 @@ import { Disclosure } from '../settings/section';
 import { Note } from '../components/note';
 import { Select, SelectItem } from '../components/select';
 import { invalidateEntityProfileQueries } from '../result-updates';
-import { queryClient } from '../query';
 import { busyProps, useAction } from '../settings/use-action';
 import { entityDisplayName, nameScript } from '../../core/entity-names';
 import { nameChoices, type EntityHeroActions, type EntityHeroData, type EntityHeroHelpers } from './entity-hero';

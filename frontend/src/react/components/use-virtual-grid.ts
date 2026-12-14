@@ -244,6 +244,22 @@ export function useVirtualGrid(options: VirtualGridOptions): VirtualGridResult {
     }
   }
 
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    if (disabled || (!paddingTop && !paddingBottom)) {
+      node.style.paddingTop = '';
+      node.style.paddingBottom = '';
+      return;
+    }
+    node.style.paddingTop = paddingTop ? `${paddingTop}px` : '';
+    node.style.paddingBottom = paddingBottom ? `${paddingBottom}px` : '';
+    return () => {
+      node.style.paddingTop = '';
+      node.style.paddingBottom = '';
+    };
+  }, [disabled, paddingTop, paddingBottom]);
+
   useEffect(() => {
     if (endIndex > startIndex) onVisibleRef.current?.(startIndex, endIndex);
   }, [startIndex, endIndex]);

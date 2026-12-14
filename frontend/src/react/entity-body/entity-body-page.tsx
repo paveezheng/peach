@@ -174,7 +174,7 @@ function PhotoSection({ photos, props }: { photos: EntityPhotos; props: EntityBo
         </Fragment>
       ))}
       {groups.length && photos.total ? <GroupHead label={t('catalog:entityPhotos.localImages')} meta={t('catalog:entityPhotos.imageCount', { count: photos.total })} /> : null}
-      <div ref={localVirtual.ref} {...wallAttrs} style={localVirtual.style} data-local-wall="" {...rectangle}>
+      <div ref={localVirtual.ref} {...wallAttrs} data-local-wall="" {...rectangle}>
         {localSlice.map(({ item, wallIndex }) => cell(item, wallIndex))}
       </div>
       {photos.hasMore ? (

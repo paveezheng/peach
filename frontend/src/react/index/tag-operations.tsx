@@ -9,7 +9,6 @@ import { Select, SelectItem } from '../components/select';
 import { useQuery } from '@tanstack/react-query';
 import { apiGet, apiSend } from '../../api';
 import { invalidateTagQueries } from '../result-updates';
-import { queryClient } from '../query';
 import { showToast } from '../toaster';
 import { runBulkAction, type BulkAction, type BulkHost, type BulkReversal } from '../components/bulk-action';
 import { joinList, quoted, t } from '../../i18n';

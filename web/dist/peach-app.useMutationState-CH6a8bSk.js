@@ -1,0 +1,5 @@
+(function(){try{var e=typeof globalThis<`u`?globalThis:typeof window<`u`?window:typeof global<`u`?global:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`f792ce40-4772-4234-b437-ebec35d97cf3`,e._sentryDebugIdIdentifier=`sentry-dbid-f792ce40-4772-4234-b437-ebec35d97cf3`)}catch{}})();
+import{__toESM as e}from"./peach-app.rolldown-runtime-DU-LPNfX.js";
+import{replaceEqualDeep as t,require_react as n,subscribeToSnapshot as r,useQueryClient as i}from"./peach-app.main-0Lclc8uI.js";
+var a=e(n(),1);function o(){let e;return(n,r)=>{let i=[],a;return()=>{let o=n.findAll(r.filters),s=o.flatMap(e=>[e,e.state]);return(!a||s.length!==i.length||s.some((e,t)=>!Object.is(e,i[t])))&&(i=s,a=t(e,o.map(e=>r.select?r.select(e):e.state)),e=a),a}}}function s(e={},t){let n=i(t).getMutationCache(),[s]=a.useState(()=>o()),c=s(n,e);return a.useSyncExternalStore(a.useCallback(e=>r(e=>n.subscribe(e),e),[n]),c,c)}export{s as useMutationState};
+//# debugId=f792ce40-4772-4234-b437-ebec35d97cf3

@@ -8,7 +8,7 @@
  * 地址栏归壳：点筛选、排序、换媒体都只调 `actions.route`，壳写好地址再把新的 `view` 推回来。
  * 这一页唯一联网的动作是「检查更新」与「抓更早的一页」，两者起的是同一趟后台任务，进度由
  * `helpers.jobProgress` 盯着，跑完失效这一页的查询重取。 */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { icon, leadingGraphemes, requestErrorMessage } from '@peach/legacy/core';
 import { tagLabel } from '@peach/legacy/tags';
@@ -48,7 +48,7 @@ import {
   FOLLOW_AUTO_LOAD_LIMIT, FOLLOW_CREDENTIALS_KEY, FOLLOW_FEED_SORTS, FOLLOW_FILTERS, FOLLOW_TAGS_FIRST,
   FOLLOW_WORKS_FIRST,
   collectionItems, dropCondition, fetchFollowCredentials, followConditions, followFeedQuery, groupMediaKinds, itemForMedia,
-  mergedPage, randomOrder, sortAriaLabel, backfillState, withStatus, beginFollowItemWrite, finishFollowItemWrite,
+  mergedPage, randomOrder, sortAriaLabel, backfillState,
   type FollowCondition, type FollowConditionKind, type FollowContext, type FollowDrawer, type FollowFeedProps, type FollowGroup, type FollowPage, type FollowSource,
   type FollowJobState, type FollowView, type FollowWorkRow,
 } from './follow-feed';
@@ -619,7 +619,7 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
       const buckets: FollowGroup[][] = Array.from({ length: cols }, () => []);
       facets.visible.forEach((group, index) => buckets[index % cols]!.push(group));
       body = buckets.map((bucket, col) => (
-        <div key={col} data-masonry-col="" style={{ display: 'flex', flexDirection: 'column', gap: masonryGap, minWidth: 0 }}>
+        <div key={col} data-masonry-col="" style={{ '--masonry-gap': masonryGap } as CSSProperties}>
           {bucket.map(renderCard)}
         </div>
       ));
@@ -636,7 +636,7 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
   }
   return (
     <div ref={setWallRef} data-follow-list="" data-follow-wall={images ? '' : undefined}
-      style={masonry ? undefined : virtual.style} {...wall} {...rectangle}>
+      {...wall} {...rectangle}>
       {body}
     </div>
   );

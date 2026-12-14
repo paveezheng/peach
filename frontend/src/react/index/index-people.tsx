@@ -171,7 +171,7 @@ export function PeopleGrid(
     ? cells.slice(virtual.startIndex, virtual.endIndex)
     : cells;
   return (
-    <div ref={list ? undefined : virtual.ref} style={list ? undefined : virtual.style}
+    <div ref={list ? undefined : virtual.ref}
       data-index-grid="" data-layout={layout} data-cells={company ? 'company' : 'people'}
       data-select-mode={picks ? '' : undefined} {...rectangle}
       className={list ? undefined : `${company ? 'index-grid-company' : 'index-grid-person'} gap-3`}>
@@ -222,7 +222,7 @@ export function OnlineAuthors(
     ? cells.slice(virtual.startIndex, virtual.endIndex)
     : cells;
   return (
-    <div ref={list ? undefined : virtual.ref} style={list ? undefined : virtual.style}
+    <div ref={list ? undefined : virtual.ref}
       data-index-grid="" data-layout={layout} data-cells="people" className={list ? undefined : 'index-grid-person gap-3'}>
       {list ? <IndexList preferenceId="index-online-authors" label={t('catalog:peopleIndex.nounOnlineCreators')} summary="columnDetails"
         rows={cells.map(({ key, count, cell }) => personRow(key, count, cell))} sorting={sorting} />

@@ -1,0 +1,4 @@
+(function(){try{var e=typeof globalThis<`u`?globalThis:typeof window<`u`?window:typeof global<`u`?global:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`c3765045-eb49-4275-af8c-88c70c330489`,e._sentryDebugIdIdentifier=`sentry-dbid-c3765045-eb49-4275-af8c-88c70c330489`)}catch{}})();
+import{iconGeometry as e,require_compiler_runtime as t,require_jsx_runtime as n}from"./peach-app.main-0Lclc8uI.js";
+var r=t(),i=n();function a(t){let n=(0,r.c)(8),{name:a}=t,o;n[0]===a?o=n[1]:(o=e(a),n[0]=a,n[1]=o);let{wide:s,viewBox:c}=o,l=s?`wide`:void 0,u=`#i-${a}`,d;n[2]===u?d=n[3]:(d=(0,i.jsx)(`use`,{href:u}),n[2]=u,n[3]=d);let f;return n[4]!==l||n[5]!==d||n[6]!==c?(f=(0,i.jsx)(`svg`,{viewBox:c,"aria-hidden":`true`,"data-glyph":l,children:d}),n[4]=l,n[5]=d,n[6]=c,n[7]=f):f=n[7],f}export{a as Glyph};
+//# debugId=c3765045-eb49-4275-af8c-88c70c330489

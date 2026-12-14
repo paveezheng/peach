@@ -283,6 +283,12 @@
 .peach-react [data-follow-wall][data-layout="masonry"]:has(> [data-media-card]) {
   row-gap: 0;
 }
+.peach-react [data-follow-wall] > [data-masonry-col] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--masonry-gap, 16px);
+  min-width: 0;
+}
 .peach-react [data-follow-wall][data-images-only="true"] [data-follow-item] :is([data-media-meta], [data-media-badge], [data-follow-collection], [data-follow-state]) { display: none; }
 
 /* ── 卡片 ──

@@ -167,7 +167,7 @@ if(/Chrome|Chromium|Edg\//.test(navigator.userAgent)){
   const svg=document.createElementNS(ns,'svg');svg.setAttribute('width','0');svg.setAttribute('height','0');svg.setAttribute('aria-hidden','true');svg.style.position='fixed';svg.style.pointerEvents='none';
   const defs=document.createElementNS(ns,'defs');svg.append(defs);document.body.append(svg);
   const panes='.board-filter-frame,.top>.ib,[data-sidebar-drawer],.reviewcontrols,.reviewgroupbar,[data-glass-pane]';
-  const inlineOptics='[data-settings-nav],[data-shortcuts-categories]';
+  const inlineOptics='[data-settings-nav]:not([data-shortcuts-sidebar]),[data-shortcuts-categories]';
   const singleOptics='.top>.ib';
   const driftAutoPanes='[data-shortcuts-sidebar],.reviewcontrols,.reviewgroupbar';
   const BLEED_STRIPS='[data-catalog-tier],[data-shorts-strip],[data-shorts-row],.feednewrow';

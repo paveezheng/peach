@@ -7,14 +7,35 @@
  *
  * `npm run build` 里排在第一段之后（第一段会清空 web/dist）。不拆分、不加内容哈希：免登录只放行这两个固定名字。
  * Tailwind、`@` 别名、NODE_ENV 替换与 CSS 目标同 `vite.config.ts`。 */
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 import { browserArtifacts, browserSymbols } from './scripts/sentry-build.ts';
 
+function serverCoreLocalePlugin() {
+  return {
+    name: 'peach-server-core-locale',
+    load(id: string) {
+      if (!id.endsWith('/server.json?server-core') && !id.endsWith('\\server.json?server-core')) return null;
+      const filePath = id.slice(0, id.indexOf('?'));
+      const raw = JSON.parse(readFileSync(filePath, 'utf8')) as {
+        labels?: { catalogEdition?: Record<string, string>; regions?: Record<string, string> };
+      };
+      const subset = {
+        labels: {
+          catalogEdition: raw.labels?.catalogEdition ?? {},
+          regions: raw.labels?.regions ?? {},
+        },
+      };
+      return `export default ${JSON.stringify(subset)};`;
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [tailwindcss(), ...browserSymbols('peach-pages')],
+  plugins: [serverCoreLocalePlugin(), tailwindcss(), ...browserSymbols('peach-pages')],
   resolve: {
     alias: {
       '@peach/legacy/core': fileURLToPath(new URL('./src/core/index.ts', import.meta.url)),

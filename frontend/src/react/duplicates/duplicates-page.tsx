@@ -417,7 +417,7 @@ export function DuplicatesPage({ openItem, toast, failure }: DuplicatesProps) {
         ? <div className="mb-5"><Note tone="error" title={t('cleanup:duplicates.trashFailed')}>{errorMessage(dispose.error)}</Note></div>
         : null}
       {groups.length
-        ? <div ref={groupVirtual.ref} style={groupVirtual.style} data-rectangle-gutter="" className="flow-root" {...groupRectangle}>{visibleGroups.map((group, offset) => {
+        ? <div ref={groupVirtual.ref} data-rectangle-gutter="" className="flow-root" {...groupRectangle}>{visibleGroups.map((group, offset) => {
             const index = groupVirtual.startIndex + offset;
             const one = [group];
             const key = (rule: string) => `${index}:${rule}`;

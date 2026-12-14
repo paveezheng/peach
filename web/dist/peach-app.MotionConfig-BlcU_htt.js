@@ -1,0 +1,5 @@
+(function(){try{var e=typeof globalThis<`u`?globalThis:typeof window<`u`?window:typeof global<`u`?global:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`46c9f4e0-8b14-4a4d-89d3-d38a08b1ad1d`,e._sentryDebugIdIdentifier=`sentry-dbid-46c9f4e0-8b14-4a4d-89d3-d38a08b1ad1d`)}catch{}})();
+import{__toESM as e}from"./peach-app.rolldown-runtime-DU-LPNfX.js";
+import{MotionConfigContext as t,require_jsx_runtime as n,require_react as r,resolveTransition as i,useConstant as a}from"./peach-app.main-0Lclc8uI.js";
+var o=n(),s=e(r(),1);function c({children:e,...n}){let r=(0,s.useContext)(t);n={...r,...n},n.transition=i(n.transition,r.transition),n.isStatic=a(()=>n.isStatic);let c=(0,s.useMemo)(()=>n,[JSON.stringify(n.transition),n.transformPagePoint,n.reducedMotion,n.skipAnimations,n.isValidProp]);return(0,o.jsx)(t.Provider,{value:c,children:e})}export{c as MotionConfig};
+//# debugId=46c9f4e0-8b14-4a4d-89d3-d38a08b1ad1d

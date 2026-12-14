@@ -1,0 +1,4 @@
+(function(){try{var e=typeof globalThis<`u`?globalThis:typeof window<`u`?window:typeof global<`u`?global:typeof self<`u`?self:{},t=new e.Error().stack;t&&(e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[t]=`09cda6ad-83f7-49d3-bee7-177ae2c871ec`,e._sentryDebugIdIdentifier=`sentry-dbid-09cda6ad-83f7-49d3-bee7-177ae2c871ec`)}catch{}})();
+import{require_compiler_runtime as e,require_jsx_runtime as t}from"./peach-app.main-0Lclc8uI.js";
+var n=e(),r=t();function i(e){let t=(0,n.c)(2),{children:i}=e,a;return t[0]===i?a=t[1]:(a=(0,r.jsx)(`div`,{className:`mx-auto flex w-full max-w-board flex-col gap-8`,children:i}),t[0]=i,t[1]=a),a}export{i as Page};
+//# debugId=09cda6ad-83f7-49d3-bee7-177ae2c871ec

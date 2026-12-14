@@ -25,7 +25,10 @@ export type LocaleNamespace = typeof LOCALE_NAMESPACES[number];
 type LocaleBundle = Record<string, unknown>;
 type LocaleLoader = () => Promise<{ default: LocaleBundle }>;
 
-const CORE_LOADERS: Record<InterfaceLanguage, () => Promise<{ coreBundles: Record<CoreNamespace, LocaleBundle> }>> = {
+const CORE_LOADERS: Record<InterfaceLanguage, () => Promise<{
+  coreBundles: Record<CoreNamespace, LocaleBundle>;
+  serverCore: LocaleBundle;
+}>> = {
   'zh-CN': () => import('./core-zh-CN'),
   en: () => import('./core-en'),
 };
@@ -96,7 +99,10 @@ export const resources: Record<InterfaceLanguage, Partial<Record<LocaleNamespace
   en: {},
 };
 
-if (import.meta.env.VITEST) {
+/** 已完整装入内存的 `lang:ns` 集合；`server` 的首屏微型子集不计为完整装载，以确保按需补全仍触发。 */
+const loadedNamespaces = new Set<string>();
+
+if (typeof import.meta.env !== 'undefined' && import.meta.env.VITEST) {
   // 单测环境全量预装两种语言的全部命名空间，并经动态导入保留 `vi.doMock('.../server.json')` 拦截。
   const testLoaders: Record<InterfaceLanguage, Record<LocaleNamespace, LocaleLoader>> = {
     'zh-CN': {
@@ -126,10 +132,13 @@ if (import.meta.env.VITEST) {
     LOCALE_NAMESPACES.map(async (ns) => {
       const mod = await testLoaders[lang][ns]();
       resources[lang][ns] = mod.default;
+      loadedNamespaces.add(`${lang}:${ns}`);
     })));
 } else {
-  const { coreBundles } = await CORE_LOADERS[interfaceLanguage]();
+  const { coreBundles, serverCore } = await CORE_LOADERS[interfaceLanguage]();
   Object.assign(resources[interfaceLanguage], coreBundles);
+  resources[interfaceLanguage].server = serverCore;
+  for (const ns of CORE_NAMESPACES) loadedNamespaces.add(`${interfaceLanguage}:${ns}`);
 }
 
 /** 按给定语言建一份同步就绪的实例；页面用模块级那一份，测试用它比对各语言。 */
@@ -167,7 +176,7 @@ export function localeVersion(): number {
 }
 
 export function hasLoadedNamespace(ns: LocaleNamespace, language: InterfaceLanguage = interfaceLanguage): boolean {
-  return Boolean(resources[language][ns]) && translator.hasResourceBundle(language, ns);
+  return loadedNamespaces.has(`${language}:${ns}`) && translator.hasResourceBundle(language, ns);
 }
 
 function loadLazyNamespace(language: InterfaceLanguage, ns: LocaleNamespace): Promise<void> {
@@ -182,6 +191,7 @@ function loadLazyNamespace(language: InterfaceLanguage, ns: LocaleNamespace): Pr
     const bundle = mod.default;
     resources[language][ns] = bundle;
     translator.addResourceBundle(language, ns, bundle, true, true);
+    loadedNamespaces.add(key);
     notifyLocaleLoaded();
   }).finally(() => {
     pendingBundles.delete(key);
@@ -201,7 +211,7 @@ export function ensureNamespaces(
 }
 
 // 英文界面在首屏稳定后空闲预热服务端错误词典，避免首屏阻塞同时确保偶发报错直接显示英文译文。
-if (!import.meta.env.VITEST && interfaceLanguage !== SOURCE_LANGUAGE && typeof window !== 'undefined') {
+if (!(typeof import.meta.env !== 'undefined' && import.meta.env.VITEST) && interfaceLanguage !== SOURCE_LANGUAGE && typeof window !== 'undefined') {
   const warmServer = () => { void ensureNamespaces(['server']).catch(() => {}) };
   if (typeof globalThis.requestIdleCallback === 'function') {
     globalThis.requestIdleCallback(warmServer, { timeout: 4_000 });
