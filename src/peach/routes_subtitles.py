@@ -183,6 +183,6 @@ def online_subtitle(request: Request, subtitle_id: str, index: int, language: st
         return _error(error)
     etag = f'"{hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]}"'
     headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
-    if _STATIC_VALIDATOR.is_not_modified(headers, request.headers):
+    if _STATIC_VALIDATOR.is_not_modified({"etag": etag}, request.headers):
         return Response(status_code=304, headers=headers)
     return PlainTextResponse(text, media_type="text/vtt", headers=headers)

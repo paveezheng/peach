@@ -834,7 +834,7 @@ def asset_subtitle_track(request: Request, id: int, index: int,
         return JSONResponse({"error": "subtitle unavailable"}, status_code=404)
     etag = subtitle_etag(data)
     headers = {"Cache-Control": "private, no-cache", "ETag": etag}
-    if _STATIC_VALIDATOR.is_not_modified(headers, request.headers):
+    if _STATIC_VALIDATOR.is_not_modified({"etag": etag}, request.headers):
         return Response(status_code=304, headers=headers)
     try:
         text = subtitles.to_webvtt(data, row["format"])
@@ -1002,7 +1002,8 @@ def _schedule_hover_preview_build(state, asset_id: int, destination: Path) -> bo
     if isinstance(source, SmbResource):
         return False
     duration = float(getattr(asset, "duration", 0) or 0)
-    resolver = FFmpegResolver(config.directory("tools") / "ffmpeg")
+    preview_service = getattr(state, "preview_service", None)
+    resolver = getattr(preview_service, "ffmpeg", None) or FFmpegResolver(config.directory("tools") / "ffmpeg")
     choice = resolver.ffmpeg()
     if choice is None:
         return False

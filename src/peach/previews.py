@@ -18,6 +18,8 @@ try:
     # 禁用 libvips 按路径字符串缓存解码结果，防止同名文件原地替换（换封面/换头像/重抽印相）时读到旧图；
     # Peach 已有按 `(path, mtime_ns, size, ino)` 校验的磁盘与热字节缓存。
     _pyvips.cache_set_max(0)
+    # 媒体缩图已在 `MEDIA_CPU_POOL`（4-8 线程）并发执行，限制单图内部线程为 1 以避免线程超额订阅与 RSS 膨胀。
+    _pyvips.concurrency_set(1)
 except Exception:  # noqa: BLE001 - 未安装 libvips 或平台不兼容时自动回退 Pillow
     _pyvips = None
 
