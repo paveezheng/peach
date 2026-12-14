@@ -306,7 +306,7 @@ export async function mountDetailPlayer(
   return player;
 }
 
-const AMBIENT_CANVAS = '<canvas data-ambient-canvas="" width="32" height="18"></canvas>';
+const AMBIENT_CANVAS = '<canvas data-ambient-canvas="" width="64" height="36"></canvas>';
 
 /** 氛围光放在媒体框首部；作品详情的统计键与速率挂到 React 留出的工具栏插槽，统计面板留在框内。
  *  关注详情没有工具栏，读数插在 `before` 前面。已有读数时保留当前节点与事件。 */

@@ -5,6 +5,7 @@
 import { api, esc, fmtClock, icon, realDuration } from '@peach/legacy/core';
 
 import { playerHost } from './host';
+import { bakeBlurRgba } from '../card-art/framing';
 import { detailPlayer, resizeSoon } from './registry';
 import { PLAYER_PANEL_EVENT } from './stats';
 import type { PlayerItem, SourceQuality, VjsPlayer } from './types';
@@ -68,7 +69,68 @@ export function applyTheaterMode(enabled: boolean, save = true): void {
   resizeSoon(detailPlayer());
 }
 
-/** 氛围光：按画面平均色给舞台写 `--video-glow`。
+const AMBIENT_SAMPLE_WIDTH = 16;
+const AMBIENT_SAMPLE_HEIGHT = 9;
+const AMBIENT_GLOW_CONSUMERS = '[data-stage-side],[data-detail-continuation],[data-mix-queue],[data-follow-detail-media="image"]';
+const ambientMaskAlphaCache = new Map<string, Uint8ClampedArray>();
+const ambientMaskCanvasCache = new Map<string, HTMLCanvasElement>();
+
+/** 按 CSS `radial-gradient(ellipse at center, #000 28%, rgba(0,0,0,.72) 55%, transparent 86%)` 解析生成椭圆渐晕通道。 */
+export function buildAmbientMaskAlpha(width: number, height: number): Uint8ClampedArray {
+  const key = `${width}x${height}`;
+  const cached = ambientMaskAlphaCache.get(key);
+  if (cached) return cached;
+  const out = new Uint8ClampedArray(width * height);
+  const cx = width / 2, cy = height / 2;
+  const rx = cx * Math.SQRT2, ry = cy * Math.SQRT2;
+  for (let y = 0; y < height; y++) {
+    const dy = (y + 0.5 - cy) / ry;
+    for (let x = 0; x < width; x++) {
+      const dx = (x + 0.5 - cx) / rx;
+      const t = Math.hypot(dx, dy);
+      let alpha = 0;
+      if (t <= 0.28) alpha = 1;
+      else if (t <= 0.55) alpha = 1 - ((t - 0.28) / 0.27) * 0.28;
+      else if (t < 0.86) alpha = 0.72 * (1 - (t - 0.55) / 0.31);
+      out[y * width + x] = Math.round(alpha * 255);
+    }
+  }
+  ambientMaskAlphaCache.set(key, out);
+  return out;
+}
+
+/** 离线或无 `ctx.filter` 回退路径：在 64×36 像素缓冲区内预烘焙模糊、1.45× 饱和度与椭圆渐晕遮罩。 */
+export function bakeAmbientFrameRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  sigma = 2.2,
+): Uint8ClampedArray {
+  bakeBlurRgba(rgba, width, height, sigma, { brightness: 1, saturate: 1.45 });
+  const mask = buildAmbientMaskAlpha(width, height);
+  for (let i = 0; i < mask.length; i++) rgba[i * 4 + 3] = mask[i]!;
+  return rgba;
+}
+
+function getAmbientMaskCanvas(width: number, height: number): HTMLCanvasElement | null {
+  const key = `${width}x${height}`;
+  const cached = ambientMaskCanvasCache.get(key);
+  if (cached) return cached;
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx || typeof ctx.createImageData !== 'function' || typeof ctx.putImageData !== 'function') return null;
+  const alpha = buildAmbientMaskAlpha(width, height);
+  const imageData = ctx.createImageData(width, height);
+  for (let i = 0; i < alpha.length; i++) imageData.data[i * 4 + 3] = alpha[i]!;
+  ctx.putImageData(imageData, 0, 0);
+  ambientMaskCanvasCache.set(key, canvas);
+  return canvas;
+}
+
+/** 氛围光：在 64×36 画布内预烘焙模糊与渐晕，并由独立 16×9 CPU 采样画布提取平均色写入局部消费节点。
  *
  *  取样有两条入口：播放中跟着帧回调走，`start` 则立刻取一帧。暂停的画面同样是一帧可画的图，
  *  只跟着帧回调走的话，暂停时关掉氛围模式就再也开不回来——关掉抹掉了光，而帧回调只在有新
@@ -77,22 +139,84 @@ export function applyTheaterMode(enabled: boolean, save = true): void {
 export function mountPlayerAmbient(video: HTMLVideoElement): () => void {
   const stage = playerHost().stage(), canvas = stage?.querySelector<HTMLCanvasElement>('[data-ambient-canvas]');
   if (!stage || !canvas) return () => {};
-  const ctx = canvas.getContext('2d', { alpha: false });
+  const ctx = canvas.getContext('2d');
   if (!ctx) return () => {};
+  const sampleCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+  if (sampleCanvas) {
+    sampleCanvas.width = AMBIENT_SAMPLE_WIDTH;
+    sampleCanvas.height = AMBIENT_SAMPLE_HEIGHT;
+  }
+  const sampleCtx = sampleCanvas?.getContext('2d', { alpha: false, willReadFrequently: true }) ?? ctx;
+  const sampleW = sampleCanvas ? AMBIENT_SAMPLE_WIDTH : canvas.width;
+  const sampleH = sampleCanvas ? AMBIENT_SAMPLE_HEIGHT : canvas.height;
+  // 真实舞台把 `--video-glow` 写到无子节点的背景层与直接消费容器，避免改写根 `<dialog>` 触发整树（含 Video.js）样式重算。
+  const hasScopedStage = Boolean(stage.querySelector('[data-stage-scroll]') || stage.querySelector(AMBIENT_GLOW_CONSUMERS));
+  let glowBackdrop: HTMLElement | null = null;
+  let ownedBackdrop = false;
+  if (hasScopedStage) {
+    glowBackdrop = stage.querySelector<HTMLElement>(':scope > [data-stage-glow]');
+    if (!glowBackdrop) {
+      glowBackdrop = document.createElement('span');
+      glowBackdrop.dataset.stageGlow = '';
+      glowBackdrop.setAttribute('aria-hidden', 'true');
+      stage.prepend(glowBackdrop);
+      ownedBackdrop = true;
+    }
+  }
+  const writeGlow = (value: string | null) => {
+    if (!hasScopedStage) {
+      if (value) stage.style.setProperty('--video-glow', value);
+      else stage.style.removeProperty('--video-glow');
+      return;
+    }
+    const targets: HTMLElement[] = [];
+    if (glowBackdrop) targets.push(glowBackdrop);
+    stage.querySelectorAll<HTMLElement>(AMBIENT_GLOW_CONSUMERS).forEach(el => targets.push(el));
+    for (const el of targets) {
+      if (value) el.style.setProperty('--video-glow', value);
+      else el.style.removeProperty('--video-glow');
+    }
+  };
   let stopped = false, last = 0, run = 0;
   let glow: number[] | null = null;
-  const clear = () => { glow = null; ctx.clearRect(0, 0, canvas.width, canvas.height); stage.style.removeProperty('--video-glow') };
+  const clear = () => { glow = null; ctx.clearRect(0, 0, canvas.width, canvas.height); writeGlow(null) };
+  const paintAmbientCanvas = () => {
+    const w = canvas.width || 64, h = canvas.height || 36;
+    ctx.clearRect(0, 0, w, h);
+    if (typeof (ctx as { filter?: unknown }).filter === 'string') {
+      ctx.save?.();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.filter = 'blur(2.2px) saturate(1.45)';
+      ctx.drawImage(video, -2, -2, w + 4, h + 4);
+      ctx.filter = 'none';
+      const mask = getAmbientMaskCanvas(w, h);
+      if (mask) {
+        ctx.globalCompositeOperation = 'destination-in';
+        ctx.drawImage(mask, 0, 0, w, h);
+      }
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.restore?.();
+      return;
+    }
+    ctx.drawImage(video, 0, 0, w, h);
+    if (typeof ctx.getImageData === 'function' && typeof ctx.putImageData === 'function') {
+      const frame = ctx.getImageData(0, 0, w, h);
+      bakeAmbientFrameRgba(frame.data, w, h, 2.2);
+      ctx.putImageData(frame, 0, 0);
+    }
+  };
   const sample = () => {
     if (video.readyState < 2) return;
     try {
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data; let r = 0, g = 0, b = 0, n = 0;
-      for (let i = 0; i < px.length; i += 16) { r += px[i]!; g += px[i + 1]!; b += px[i + 2]!; n++ }
+      paintAmbientCanvas();
+      sampleCtx.drawImage(video, 0, 0, sampleW, sampleH);
+      const px = sampleCtx.getImageData(0, 0, sampleW, sampleH).data; let r = 0, g = 0, b = 0, n = 0;
+      for (let i = 0; i < px.length; i += 4) { r += px[i]!; g += px[i + 1]!; b += px[i + 2]!; n++ }
       if (n) {
         const next = [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
-        // 平均色的微小抖动保持稳定，继承色只在可见变化时刷新整座详情。
+        // 平均色的微小抖动保持稳定，继承色只在可见变化时刷新局部氛围消费容器。
         if (!glow || next.some((value, index) => Math.abs(value - glow![index]!) >= 6)) {
-          glow = next; stage.style.setProperty('--video-glow', `rgb(${next.join(' ')})`);
+          glow = next; writeGlow(`rgb(${next.join(' ')})`);
         }
       }
     } catch { /* 跨源画面取不到像素 */ }
@@ -119,6 +243,7 @@ export function mountPlayerAmbient(video: HTMLVideoElement): () => void {
   return () => {
     stopped = true; run++; document.removeEventListener('peachambientchange', onChange);
     video.removeEventListener('play', start); video.removeEventListener('loadeddata', start); clear();
+    if (ownedBackdrop && glowBackdrop) glowBackdrop.remove();
   };
 }
 

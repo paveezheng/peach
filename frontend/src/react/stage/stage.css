@@ -76,6 +76,10 @@
 body[data-detail-open]{overflow:hidden;--glow-drift-play:paused}
 body[data-detail-open] [class~=glowlayer]::before{animation-play-state:paused,paused,running}
 [data-stage]:not([data-ambient]){background:color-mix(in srgb,var(--surface) 88%,transparent)}
+/* 氛围径向底光改由无子节点兄弟层承载，避免每 480ms 写 `--video-glow` 到根 `<dialog>` 触发全树样式重算。 */
+[data-stage]>[data-stage-glow]{position:absolute;inset:0;z-index:-1;border-radius:inherit;pointer-events:none;
+  background:radial-gradient(circle at 28% 24%,color-mix(in srgb,var(--video-glow,#15202a) 40%,transparent),transparent 58%)}
+[data-stage]:not([data-ambient])>[data-stage-glow]{display:none}
 [data-stage-grid]{display:grid;grid-template-columns:minmax(0,1fr) minmax(350px,390px)}
 /* 媒体在左、信息在右；分集队列与推荐属于独立的底部区域。 */
 [data-stage-grid][data-with-queue]{grid-template-columns:minmax(0,1fr) minmax(350px,390px);
@@ -333,6 +337,7 @@ body[data-detail-open] [class~=glowlayer]::before{animation-play-state:paused,pa
 [data-stage-reveal]>:not([data-stage-fade]){animation:skel-reveal-in var(--motion-reveal) backwards}
 /* ── Board 外观 ── */
 [data-stage]{overflow:clip;background:var(--ground);box-shadow:0 2px 8px var(--stage-shadow);--detail-surface:var(--ground)}
+[data-stage]>[data-stage-glow]{display:none}
 [data-stage]:not([data-ambient]){background:var(--ground)}
 [data-stage] [data-stage-side]{background:var(--ground);backdrop-filter:none;border-color:var(--line-soft)}
 [data-stage-side-content]{padding:20px;gap:4px}
