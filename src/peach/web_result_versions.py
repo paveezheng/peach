@@ -25,13 +25,20 @@ def result_versions(contract):
     后台任务写账本后，按表缓存的那几页先回旧值、另起重算（ADR-0146）；重算写回时版本已经
     不会再变，所以每个账本键带上自己那几张表的写回次数，页面看到它变了再取一次新值。
     写回按表记：一份只读关注表的结果写回，不让馆藏那一组页面也跟着重取。
+
+    图片版本按实际读取范围拆分：封面（`covers`）、实体图（`avatars`）、厂牌标识（`logos`）
+    与配套本地海报（`posters`）各自只刷新消费它的页面组。时间轴预览（`timeline_root`）仅由
+    播放器按片现读 `/api/timeline`，按需裁帧（`/poster`）与按需裁头像（`{id}.jpg`）是只读派生
+    缓存，均不推动结果版本失效。
     """
     with contract.cache_lock:
         landed = dict(contract.cache_landed)
+        local_posters = contract.local_poster_version
     result = {key: f"{contract.ledger_revision(tables)}:{sum(landed.get(table, 0) for table in tables)}"
               for key, tables in RESULT_TABLES.items()}
     result['review'] += ':' + str(candidate_root_version(contract.candidate_root))
-    result['artwork'] = ':'.join(str(path_version(root)) for root in (
-        contract.cover_root, contract.avatar_root, contract.logo_root, contract.poster_root,
-        contract.timeline_root))
+    result['covers'] = str(path_version(contract.cover_root))
+    result['avatars'] = contract.avatar_entity_version()
+    result['logos'] = str(path_version(contract.logo_root))
+    result['posters'] = str(local_posters)
     return result

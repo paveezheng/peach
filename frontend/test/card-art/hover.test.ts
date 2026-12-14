@@ -351,4 +351,12 @@ describe('收掉预览', () => {
     releaseHoverPreviews();
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
   });
+
+  it('无活动预览时滚动收尾走 O(1) 快速路径，不执行全树 querySelectorAll', () => {
+    for (let i = 0; i < 12; i++) wireHover(card(), { id: 100 + i, location: 'local' });
+    const spy = vi.spyOn(document, 'querySelectorAll');
+    releaseHoverPreviews();
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
 });

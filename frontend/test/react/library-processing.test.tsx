@@ -46,12 +46,30 @@ notifyManager.setScheduler((notify) => notify());
 
 const LOG = 'C:\\peach-data\\state\\library-processing-one.issues.jsonl';
 
-it('运行时待补全数量仍可见，同步菜单等待当前任务结束',async()=>{
-  const {posts}=await open({status:'running',job_id:'one',new_asset_count:12});
+it('运行时待补全数量仍可见，同步菜单等待当前任务结束并在聚焦时说明原因',async()=>{
+  const {posts}=await open({status:'running',job_id:'one',new_asset_count:12,trigger:'scheduled'});
   const host=await mount(card({toast:vi.fn()}));
   expect(host.textContent).toContain('12 部待补全');
+  const primary=buttonNamed('同步新增文件',host)!;
   const menu=host.querySelector<HTMLButtonElement>('[data-split-button] [aria-haspopup="true"]')!;
+  expect(primary.getAttribute('aria-disabled')).toBe('true');
+  expect(primary.getAttribute('aria-busy')).toBeNull();
   expect(menu.getAttribute('aria-disabled')).toBe('true');
+  expect(menu.getAttribute('aria-busy')).toBeNull();
+  for (const button of [primary, menu]) {
+    await act(async()=>{
+      document.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true}));
+      button.focus();
+    });
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('定时发起');
+    await act(async()=>{ button.blur() });
+    await act(async()=>{
+      document.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerType:'mouse'}));
+      button.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,pointerType:'mouse'}));
+    });
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('定时发起');
+    await act(async()=>{ button.dispatchEvent(new PointerEvent('pointerout',{bubbles:true,pointerType:'mouse'})) });
+  }
   await click(menu);
   expect(document.querySelector('[role="menu"][aria-label="同步方式"]')).toBeNull();
   expect(posts()).toEqual([]);

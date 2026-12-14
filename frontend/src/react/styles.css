@@ -326,7 +326,6 @@
   /* 与里面的键同心：键圆角 8px、离浮层上沿 8px，浮层圆角取 8 + 8。 */
   border-radius: 16px;
   backdrop-filter: var(--glass-optic, blur(22px)) saturate(160%) var(--glass-lume);
-  -webkit-backdrop-filter: var(--glass-optic, blur(22px)) saturate(160%) var(--glass-lume);
   isolation: isolate;
   color: var(--glass-text);
   overflow: visible;
@@ -342,9 +341,13 @@
   .peach-react :is([data-review-filter], [data-filter-glass], [data-selection-dock]) {
     background: var(--ground);
     backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     animation: none;
   }
+}
+html[class~=board-high-contrast] .peach-react :is([data-review-filter], [data-filter-glass], [data-selection-dock]) {
+  background: var(--ground);
+  backdrop-filter: none;
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -354,7 +357,7 @@
 .peach-react:has([data-selection-dock]) {
   padding-bottom: var(--selection-dock-space, 96px);
 }
-html:has([data-selection-dock]) {
+html[style*="--selection-dock-space"] {
   scroll-padding-bottom: max(var(--selection-dock-space, 96px), var(--feedback-toast-floor, 0px));
 }
 
@@ -490,6 +493,10 @@ html:has([data-selection-dock]) {
   background: rgb(12 8 8 / .72);
   backdrop-filter: blur(10px);
 }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .peach-react [data-mix-badge] { backdrop-filter: none; }
+}
+html[class~=board-high-contrast] .peach-react [data-mix-badge] { backdrop-filter: none; }
 
 /* 署名行的叠放头像：最多五枚，常态紧叠；上、左、下三边给放大与焦点环留出空间，头像本身
  * 仍与单人头像站在同一条左对齐线上。指到的一枚抬起并放大，右侧邻座逐枚朝标题方向让开，

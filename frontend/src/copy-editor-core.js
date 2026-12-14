@@ -4,6 +4,11 @@
   const SKIP = '[data-copy-editor],script,style,textarea,input,select,svg,[contenteditable]';
   const INTERACT = '[role="tab"],[role="switch"],[role="radio"],[role="radiogroup"],[role="slider"],[role="checkbox"],[role="combobox"],[data-platform-option],[aria-expanded],[aria-pressed],[aria-haspopup],summary,input,select,label,[data-copy-interact]';
   const spacing = new WeakMap();
+  const activeCopyBars = new Set();
+  function syncCopyBarOpen() {
+    for (const node of activeCopyBars) if (!node.isConnected) activeCopyBars.delete(node);
+    document.documentElement.toggleAttribute('data-copy-bar-open', activeCopyBars.size > 0);
+  }
 
   // 连续文字共用输入框，未改动的前后片段留在各自的行内元素里。
   function replaceTextParts(parts, text) {
@@ -229,6 +234,8 @@
     const observer = new MutationObserver(placeTools);
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open'] });
     placeTools();
+    activeCopyBars.add(bar);
+    syncCopyBarOpen();
     return {
       highlight, say,
       setBusy(value) { busy = value; if (value) bar.setAttribute('aria-busy', 'true'); else bar.removeAttribute('aria-busy'); },
@@ -265,7 +272,9 @@
         for (const observer of shadowObservers.values()) observer.disconnect();
         toolsParent?.removeEventListener('transitionend', measureTools);
         for (const style of localStyles.values()) style.remove();
+        activeCopyBars.delete(bar);
         highlight.remove(); host.remove(); css.remove();
+        syncCopyBarOpen();
       },
     };
   }

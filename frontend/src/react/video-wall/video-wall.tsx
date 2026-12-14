@@ -425,13 +425,16 @@ export function VideoWall({ items, finite, hasMore, busy, loading = false, error
       }
       lastWidth = node.clientWidth;
     };
+    let raf = 0;
     const observer = new ResizeObserver(entries => {
-      if (Math.round(entries[0]!.contentRect.width) !== lastWidth) fit();
+      if (Math.round(entries[0]!.contentRect.width) !== lastWidth && !raf) {
+        raf = requestAnimationFrame(() => { raf = 0; fit(); });
+      }
     });
     observer.observe(node); fit();
     void document.fonts.ready.then(fit);
     document.fonts.addEventListener('loadingdone', fit);
-    return () => { live = false; observer.disconnect(); document.fonts.removeEventListener('loadingdone', fit) };
+    return () => { live = false; cancelAnimationFrame(raf); observer.disconnect(); document.fonts.removeEventListener('loadingdone', fit) };
   }, [current?.code, selectedKey, playing, starting, covered]);
   const title = current ? label(current) : '';
   const detailTitle = current?.code && title.startsWith(current.code)

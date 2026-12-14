@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { cardArtwork, frameArtwork } from '@peach/card-art';
+import { esc } from '@peach/legacy/core';
 
 import { Button } from '@/components/base/buttons/button';
 import { LinkButton } from '@/components/base/buttons/link-button';
@@ -9,15 +10,17 @@ import { cx } from '@/utils/cx';
 
 import { apiSend, errorMessage } from '../../api';
 import type { MediaItem } from '../catalog-grid/types';
+import { DisabledReason } from '../components/disabled-reason';
 import { Note } from '../components/note';
 import { queryClient } from '../query';
+import { showToast } from '../toaster';
 import {
-  DISCONNECTED_TEXT, fetchLibraryProcessing, LIBRARY_PROCESSING_KEY, LIBRARY_PROCESSING_URL,
+  busyText, DISCONNECTED_TEXT, fetchLibraryProcessing, LIBRARY_PROCESSING_KEY, LIBRARY_PROCESSING_URL,
   processingActive, type LibraryProcessingCommand, type LibraryProcessingData,
 } from './library-processing';
 import { ProcessingActions } from './processing-actions';
 import { confirmMeteredPreviews, startPreviews } from './metered-previews';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps } from '../settings/use-action';
 import { jobText } from '../../core/server-text';
 import { t } from '../../i18n';
 import { appSettingsStore } from '../../appearance/settings';
@@ -90,10 +93,17 @@ function Completion({ assetIds, meteredIds, onComplete, className }: {
     onComplete?.();
   }, [state, started, onComplete]);
   // 运行时保留缺图数量；新范围等待当前任务结束，不隐式追加或替换。
-  const busy = start.isPending || processingActive(state);
+  // `aria-busy` 只留给本键在途的启动请求；已有后台任务在跑走 `occupied`（`aria-disabled` + 提示原因）。
+  const occupied = processingActive(state);
+  const startingMetered = start.isPending && start.variables === 'metered';
+  const startingSync = start.isPending && start.variables !== 'metered';
+  const occupiedReason = occupied && state ? busyText(state) : '';
+  const notifyOccupied = () => {
+    if (occupiedReason) showToast('library-processing-occupied', { html: esc(occupiedReason), alert: false, timeout: 6000, action: null });
+  };
   const problem = start.error ? errorMessage(start.error) : job.error ? DISCONNECTED_TEXT
     : started && state?.job_id === started && state.status === 'failed' ? jobText(state, 'error') || t('manage:completionPrompt.failed') : '';
-  const later = processingActive(state) ? t('manage:completionPrompt.afterCurrentTask') : '';
+  const later = occupied ? t('manage:completionPrompt.afterCurrentTask') : '';
   const total = new Set([...assetIds, ...meteredIds]).size;
   const metered = meteredIds.length;
   const summary = !assetIds.length
@@ -102,22 +112,31 @@ function Completion({ assetIds, meteredIds, onComplete, className }: {
       ? t('manage:completionPrompt.someMetered', { count: total, metered, tail: later || t('manage:completionPrompt.tailMetadata') })
       : t('manage:completionPrompt.noPreviews', { count: total, tail: later || t('manage:completionPrompt.tailMetadata') });
   const message = problem || (start.isPending ? t('manage:completionPrompt.starting') : outcome || summary);
+  const blocked = state?.metadata_only ? t('manage:completionPrompt.previewsDisabled') : '';
   const meteredRun = async () => {
-    if (busy || !await confirmMeteredPreviews(meteredIds.length)) return;
+    if (start.isPending || blocked) return;
+    if (occupied) { notifyOccupied(); return }
+    if (!await confirmMeteredPreviews(meteredIds.length)) return;
     setOutcome('');
     start.mutate('metered');
   };
-  const blocked = state?.metadata_only ? t('manage:completionPrompt.previewsDisabled') : '';
+  const meteredReason = blocked || occupiedReason;
   const dismiss = () => { const settings = appSettingsStore(); settings.value.completionPrompt = false; settings.save() };
   const actions = <div className="flex flex-wrap items-center gap-2">
-      {meteredIds.length ? <Button variant={assetIds.length ? 'secondary' : 'primary'} size="medium" disabled={!!blocked}
-        title={blocked || undefined} {...busyProps(busy)} onClick={() => { void meteredRun() }}>
-        {assetIds.length ? t('manage:completionPrompt.fillMetered', { count: metered }) : t('manage:completionPrompt.fillThese', { count: metered })}</Button> : null}
-      {assetIds.length ? <ProcessingActions busy={busy} metadataOnly={state?.metadata_only} onRun={command => {
-        if (busy) return;
-        setOutcome('');
-        start.mutate(command);
-      }} /> : null}
+      {meteredIds.length ? <DisabledReason reason={!startingMetered && meteredReason ? meteredReason : undefined}>
+        <Button variant={assetIds.length ? 'secondary' : 'primary'} size="medium"
+          {...actionStateProps(startingMetered, Boolean(meteredReason) || startingSync)}
+          onClick={() => { void meteredRun() }}>
+          {assetIds.length ? t('manage:completionPrompt.fillMetered', { count: metered }) : t('manage:completionPrompt.fillThese', { count: metered })}
+        </Button>
+      </DisabledReason> : null}
+      {assetIds.length ? <ProcessingActions busy={startingSync} occupied={occupied || startingMetered}
+        occupiedReason={occupied ? occupiedReason : undefined} metadataOnly={state?.metadata_only}
+        onOccupied={occupied ? notifyOccupied : undefined} onRun={command => {
+          if (start.isPending || occupied) return;
+          setOutcome('');
+          start.mutate(command);
+        }} /> : null}
       <Button variant="ghost" size="small" iconOnly leadingIcon={RiCloseLine} data-completion-dismiss=""
         aria-label={t('manage:completionPrompt.dismiss')} title={t('manage:completionPrompt.dismiss')} onClick={dismiss} />
     </div>;

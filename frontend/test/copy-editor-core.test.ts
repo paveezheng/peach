@@ -5,6 +5,7 @@ const core = (globalThis as unknown as { PeachCopyEditorCore: {
   readJson(response: Response): Promise<unknown>;
   resolveDraft(edits: Record<string, string> | null, original: string): string;
   applyDrafts(root: Node, edits: Record<string, string>, originals: WeakMap<Node, string>, skip?: string): void;
+  createTools(options?: Record<string, unknown>): { destroy(): void };
 } }).PeachCopyEditorCore;
 
 describe('原位改字核心', () => {
@@ -36,5 +37,24 @@ describe('原位改字核心', () => {
     expect(node.textContent).toBe('    ');
     core.applyDrafts(root, { 说明: '恢复' }, originals);
     expect(node.textContent).toBe('  恢复  ');
+  });
+  it('文案工具条挂载与销毁同步根元素属性，不依赖全局 :has()', () => {
+    const proto = HTMLElement.prototype as unknown as { showPopover?: () => void };
+    const originalShow = proto.showPopover;
+    proto.showPopover = () => {};
+    try {
+      expect(document.documentElement.hasAttribute('data-copy-bar-open')).toBe(false);
+      const first = core.createTools();
+      expect(document.documentElement.hasAttribute('data-copy-bar-open')).toBe(true);
+      const second = core.createTools();
+      first.destroy();
+      expect(document.documentElement.hasAttribute('data-copy-bar-open')).toBe(true);
+      second.destroy();
+      expect(document.documentElement.hasAttribute('data-copy-bar-open')).toBe(false);
+    } finally {
+      if (originalShow) proto.showPopover = originalShow;
+      else delete proto.showPopover;
+      document.documentElement.removeAttribute('data-copy-bar-open');
+    }
   });
 });

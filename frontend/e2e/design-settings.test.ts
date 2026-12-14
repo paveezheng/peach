@@ -998,10 +998,18 @@ describe('设计决定：设置、口味、统计与筛选玻璃', () => {
           const style = await page.evaluate(value => {
             document.documentElement.dataset.theme = value;
             const filter = document.querySelector('[data-filter-glass]')!;
-            return { content: getComputedStyle(filter, '::before').content, shadow: getComputedStyle(filter).boxShadow };
+            const rimSurface = filter.hasAttribute('data-optic-surface')
+              ? (filter.querySelector(':scope > [data-glass-refract]') ?? filter)
+              : filter;
+            return {
+              content: getComputedStyle(filter, '::before').content,
+              shadow: getComputedStyle(filter).boxShadow,
+              rimShadow: getComputedStyle(rimSurface).boxShadow,
+            };
           }, theme);
           assert.equal(style.content, 'none');
-          assert.match(style.shadow, /inset/);
+          assert.notEqual(style.shadow, 'none');
+          assert.match(style.rimShadow, /inset/);
           await page.locator('[data-filter-glass]').screenshot({ path: `../build/sticky-${viewport.name}-${theme}.png` });
         }
         assert.deepEqual(opened.problems, []);
@@ -1015,10 +1023,14 @@ describe('设计决定：设置、口味、统计与筛选玻璃', () => {
       const page = opened.page;
       const read = () => page.evaluate(() => {
         const glass = document.querySelector('[data-filter-glass]')!;
+        const rimSurface = glass.hasAttribute('data-optic-surface')
+          ? (glass.querySelector(':scope > [data-glass-refract]') ?? glass)
+          : glass;
         const root = getComputedStyle(document.documentElement);
         return {
           stuck: glass.hasAttribute('data-stuck'),
           shadow: getComputedStyle(glass).boxShadow,
+          rimShadow: getComputedStyle(rimSurface).boxShadow,
           strip: getComputedStyle(glass, '::before'),
           lift: root.getPropertyValue('--glass-lift'),
           rest: root.getPropertyValue('--glass-shadow'),
@@ -1041,7 +1053,7 @@ describe('设计决定：设置、口味、统计与筛选玻璃', () => {
       const strip = await readStrip();
       assert.equal(farthestShadow(stuck.shadow), farthestShadow(stuck.lift), '吸顶后的影不是 --glass-lift');
       assert.ok(farthestShadow(stuck.shadow) > farthestShadow(resting.shadow), '吸顶后影没有抬起来');
-      assert.match(stuck.shadow, /inset/, '吸顶后四条内嵌 rim 线丢了');
+      assert.match(stuck.rimShadow, /inset/, '吸顶后四条内嵌 rim 线丢了');
       assert.equal(strip.content, 'none');
       for (const theme of ['light', 'dark']) {
         await page.evaluate(value => { document.documentElement.dataset.theme = value }, theme);
@@ -1158,6 +1170,52 @@ describe('设计决定：设置、口味、统计与筛选玻璃', () => {
       assert.deepEqual(narrow.problems, []);
     } finally {
       await narrow.close();
+    }
+  });
+
+  it('高对比与 prefers-contrast: more 关闭菜单、筛选条、侧栏与折射层的 backdrop-filter', { timeout: 60_000 }, async () => {
+    const opened = await openHome(browser);
+    try {
+      const { page } = opened;
+      const readFilters = () => page.evaluate(() => {
+        const selectors = ['#drawer', '[data-filter-glass]', '#boardLibraryMenu', '#boardGlowMenu', '.top .search', '#immerseBtn'];
+        return {
+          backdrops: Object.fromEntries(selectors.map(selector => {
+            const el = document.querySelector<HTMLElement>(selector);
+            return [selector, el ? getComputedStyle(el).backdropFilter : 'missing'];
+          })),
+          backgrounds: Object.fromEntries(selectors.map(selector => {
+            const el = document.querySelector<HTMLElement>(selector);
+            return [selector, el ? getComputedStyle(el).backgroundColor : 'missing'];
+          })),
+          layerVisible: [...document.querySelectorAll<HTMLElement>('[data-glass-backdrop],[data-glass-refract]')]
+            .some(node => getComputedStyle(node).display !== 'none'),
+        };
+      });
+
+      await page.evaluate(() => document.documentElement.classList.add('board-high-contrast'));
+      const highContrast = await readFilters();
+      for (const [selector, value] of Object.entries(highContrast.backdrops)) {
+        assert.equal(value, 'none', `board-high-contrast 下 ${selector} 仍保留 backdrop-filter: ${value}`);
+      }
+      for (const [selector, value] of Object.entries(highContrast.backgrounds)) {
+        assert.notEqual(value, 'rgba(0, 0, 0, 0)', `board-high-contrast 下 ${selector} 背景变透明`);
+      }
+      assert.equal(highContrast.layerVisible, false, 'board-high-contrast 下玻璃子层未隐藏');
+
+      await page.evaluate(() => document.documentElement.classList.remove('board-high-contrast'));
+      await page.emulateMedia({ contrast: 'more' });
+      const moreContrast = await readFilters();
+      for (const [selector, value] of Object.entries(moreContrast.backdrops)) {
+        assert.equal(value, 'none', `prefers-contrast: more 下 ${selector} 仍保留 backdrop-filter: ${value}`);
+      }
+      for (const [selector, value] of Object.entries(moreContrast.backgrounds)) {
+        assert.notEqual(value, 'rgba(0, 0, 0, 0)', `prefers-contrast: more 下 ${selector} 背景变透明`);
+      }
+      assert.equal(moreContrast.layerVisible, false, 'prefers-contrast: more 下玻璃子层未隐藏');
+      assert.deepEqual(opened.problems, []);
+    } finally {
+      await opened.close();
     }
   });
 });

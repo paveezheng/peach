@@ -48,11 +48,17 @@ export function DataTableFrame({ children, follow = false, onRowClick, onRectang
   useLayoutEffect(() => {
     const node = host.current;
     if (!resizable || !node || !setViewportWidth) return;
-    const measure = () => setViewportWidth(node.clientWidth);
+    let lastWidth = -1;
+    const measure = () => {
+      const width = node.clientWidth;
+      if (width !== lastWidth) { lastWidth = width; setViewportWidth(width); }
+    };
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
     measure();
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(schedule);
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect() };
   }, [resizable, setViewportWidth]);
   const reorder = useSidebarReorder(header, preferences?.columnOrder ?? [], preferences?.changeOrder ?? noop, noop, 'x', 'key', FIXED_COLUMNS, 'column');
   const reorderEvents = reorder.bindings('');

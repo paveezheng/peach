@@ -10,21 +10,30 @@ export function useStuck(ref: RefObject<HTMLElement | null>): void {
     const element = ref.current;
     if (!element) return;
     let frame = 0;
+    let stickyTop = NaN;
+    let wasStuck = element.hasAttribute('data-stuck');
+    const readStickyTop = () => {
+      stickyTop = parseFloat(getComputedStyle(element).top);
+    };
     const measure = () => {
       frame = 0;
-      const top = parseFloat(getComputedStyle(element).top);
-      const stuck = window.scrollY > 0 && Number.isFinite(top)
-        && element.getBoundingClientRect().top <= top + 1;
-      element.toggleAttribute('data-stuck', stuck);
+      const stuck = window.scrollY > 0 && Number.isFinite(stickyTop)
+        && element.getBoundingClientRect().top <= stickyTop + 1;
+      if (stuck !== wasStuck) {
+        wasStuck = stuck;
+        element.toggleAttribute('data-stuck', stuck);
+      }
     };
     const schedule = () => { if (!frame) frame = requestAnimationFrame(measure); };
+    const onResize = () => { readStickyTop(); schedule(); };
+    readStickyTop();
     measure();
     addEventListener('scroll', schedule, { passive: true });
-    addEventListener('resize', schedule);
+    addEventListener('resize', onResize, { passive: true });
     return () => {
       cancelAnimationFrame(frame);
       removeEventListener('scroll', schedule);
-      removeEventListener('resize', schedule);
+      removeEventListener('resize', onResize);
     };
   }, [ref]);
 }

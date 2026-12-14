@@ -1,6 +1,11 @@
-/* 玻璃面上漂移的那两团反光。画法与轨迹在 `web/board.css` 的 `[data-glass-drift]`：两倍大的画布靠
- * `transform` 走，宿主自己那两层背景光斑随之收起。只在带 `[data-glass-pane]` 等玻璃材质的宿主里
- * 显示；放在宿主子元素的最后，不改动前面那些子元素的 `:first-child` 之类的匹配。 */
+/* 玻璃面的兄弟合成三层：`[data-glass-backdrop]`（纯 CSS 降采样模糊）、`[data-glass-refract]`（边缘折射与填充）、
+ * `[data-glass-drift]`（GPU `transform` 反光漂移）。宿主不设 Backdrop Root，保证采样与亮度一致且无 Blink 重分层。 */
 export function GlassDrift() {
-  return <span data-glass-drift="" aria-hidden="true"><span data-drift="b"><span /></span><span data-drift="a"><span /></span></span>;
+  return (
+    <>
+      <span data-glass-backdrop="" aria-hidden="true" />
+      <span data-glass-refract="" aria-hidden="true" />
+      <span data-glass-drift="" aria-hidden="true"><span data-drift="b"><span /></span><span data-drift="a"><span /></span></span>
+    </>
+  );
 }

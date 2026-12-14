@@ -1,6 +1,6 @@
 /* loading 域控制器：本域状态与动作，启动由 Application 的生命周期统一安装。 */
 import { followState } from './follow.js';
-import { managementSkeletonHtml, pageSkeletonHtml, skeletonKeyOf } from './../management-placeholder';
+import { managementSkeletonHtml, pageSkeletonHtml, skeletonKeyOf, syncAiSearchWorkspaceOpen } from './../management-placeholder';
 import { photoSize } from './../appearance/layout';
 import { $, ROUTE_ENTITIES } from '../core';
 import { activityStatusHtml, fitSkeleton, LOAD_MORE_STATUS, revealSkeleton } from '../ui-kit';
@@ -111,6 +111,7 @@ export function renderInitialSurfaceLoading(){
       ?followState.followSkeletonHtml(t('shell:skeleton.loadingFollowing'))
       :loadingState.managementPlaceholder(path);
     fitSkeleton(stats);
+    syncAiSearchWorkspaceOpen(stats);
     return;
   }
   if(/^\/(performers|creators|studios|agencies|series|tags)$/.test(path)){

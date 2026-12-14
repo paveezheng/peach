@@ -230,8 +230,8 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
   aspect-ratio: var(--card-ratio, 16 / 9);
   background: var(--color-background-quaternary-default);
 }
-/* 传统正封的比例留白复用共享封面取景写入的同图补底。 */
-.peach-react [data-media-pic]::before {
+/* 传统正封的比例留白复用共享封面取景写入的同图补底；无补底图的卡片不生成 `filter: blur(26px)` 伪元素层。 */
+.peach-react [data-media-pic]:is([data-cover-blur], [style*="--cover-blur"])::before {
   content: "";
   position: absolute;
   inset: -8%;
@@ -311,9 +311,8 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
   min-height: 24px;
   padding: 4px;
   border-radius: var(--pic-inner-radius, var(--radius-lg));
-  background: var(--glass-media-fill);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--glass-sheen) 45%, transparent), transparent 60%), var(--glass-media-fill);
   box-shadow: inset 0 1px 0 var(--glass-rim), var(--glass-shadow);
-  backdrop-filter: blur(16px) saturate(145%);
   color: var(--glass-text);
   font: 400 var(--text-caption-1-regular)/var(--text-caption-1-regular--line-height) var(--font-sans);
 }
@@ -374,8 +373,14 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .peach-react [data-media-badge],
-  .peach-react [data-follow-sources] [data-follow-seealso] { background: var(--color-background-secondary-default); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .peach-react [data-follow-sources] [data-follow-seealso] { background: var(--color-background-secondary-default); backdrop-filter: none; }
+  .peach-react :is([data-media-group], [data-media-status] > span, [data-media-trash-mark], [data-shorts-enter]),
+  :is(.peach-react, [data-feed-selection]) :is([data-media-check], [data-media-overlay-action]) { backdrop-filter: none; }
 }
+html[class~=board-high-contrast] .peach-react [data-media-badge],
+html[class~=board-high-contrast] .peach-react [data-follow-sources] [data-follow-seealso] { background: var(--color-background-secondary-default); backdrop-filter: none; }
+html[class~=board-high-contrast] .peach-react :is([data-media-group], [data-media-status] > span, [data-media-trash-mark], [data-shorts-enter]),
+html[class~=board-high-contrast] :is(.peach-react, [data-feed-selection]) :is([data-media-check], [data-media-overlay-action]) { backdrop-filter: none; }
 .peach-react [data-media-group] {
   position: absolute;
   top: var(--pic-badge-inset, 6px);
@@ -519,12 +524,10 @@ body[data-density="dense"] .peach-react :is([data-media-trash-mark], [data-media
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
-  backdrop-filter: saturate(180%) blur(12px);
-  -webkit-backdrop-filter: saturate(180%) blur(12px);
   transition: transform .15s ease, opacity .15s;
 }
-.peach-react :is([data-previewing], [data-media-card]:has(:focus-visible)) [data-media-preview] { opacity: 1; pointer-events: auto; }
-.peach-react [data-longhover] [data-media-preview] { opacity: 0; pointer-events: none; }
+.peach-react :is([data-previewing], [data-media-card]:has(:focus-visible)) [data-media-preview] { opacity: 1; pointer-events: auto; backdrop-filter: saturate(180%) blur(12px); }
+.peach-react [data-longhover] [data-media-preview] { opacity: 0; pointer-events: none; backdrop-filter: none; }
 .peach-react [data-media-preview] > svg:first-child { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
 .peach-react [data-media-preview] circle { fill: none; stroke-width: 2; }
 .peach-react [data-media-preview] circle:first-child { stroke: rgb(255 255 255 / .18); }
@@ -572,11 +575,15 @@ body[data-density="dense"] .peach-react :is([data-media-trash-mark], [data-media
   color: #fff;
   cursor: pointer;
   pointer-events: none;
-  backdrop-filter: saturate(180%) blur(12px);
-  -webkit-backdrop-filter: saturate(180%) blur(12px);
   transition: transform .15s ease, background .15s ease;
 }
-.peach-react :is([data-longhover] [data-media-seek], [data-media-card]:is(:hover, :has(:focus-visible)) [data-media-later]) button { pointer-events: auto; }
+.peach-react :is([data-longhover] [data-media-seek], [data-media-card]:is(:hover, :has(:focus-visible)) [data-media-later]) button { pointer-events: auto; backdrop-filter: saturate(180%) blur(12px); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .peach-react :is([data-previewing], [data-media-card]:has(:focus-visible)) [data-media-preview],
+  .peach-react :is([data-longhover] [data-media-seek], [data-media-card]:is(:hover, :has(:focus-visible)) [data-media-later]) button { backdrop-filter: none; }
+}
+html[class~=board-high-contrast] .peach-react :is([data-previewing], [data-media-card]:has(:focus-visible)) [data-media-preview],
+html[class~=board-high-contrast] .peach-react :is([data-longhover] [data-media-seek], [data-media-card]:is(:hover, :has(:focus-visible)) [data-media-later]) button { backdrop-filter: none; }
 .peach-react :is([data-media-preview], :is([data-media-later], [data-media-seek]) button):hover { background: rgb(0 0 0 / .34); }
 .peach-react [data-media-seek] svg { width: 34px; height: 34px; }
 /* 稍后看是卡片悬浮动作，取紧凑档。 */

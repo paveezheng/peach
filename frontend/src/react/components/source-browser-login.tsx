@@ -65,7 +65,7 @@ export function SourceBrowserLoginButton({ login, disabled, onStart }: {
   return login.waiting
     ? <Button type="button" variant="secondary" {...busyProps(login.pending)}
         onClick={() => { if (!login.pending) login.send(true); }}>{t('settings:shared.cancel')}</Button>
-    : <Button type="button" variant="primary" {...busyProps(login.pending || Boolean(disabled))}
+    : <Button type="button" variant="primary" disabled={Boolean(disabled)} {...busyProps(login.pending)}
         onClick={() => {
           if (login.pending || disabled) return;
           onStart?.();

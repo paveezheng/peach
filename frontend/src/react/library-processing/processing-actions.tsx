@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { RiArrowRightLine } from '@remixicon/react';
 import { MenuChevron } from '../components/menu-chevron';
 import { Button } from '@/components/base/buttons/button';
 import { LinkButton } from '@/components/base/buttons/link-button';
+import { DisabledReason } from '../components/disabled-reason';
 import { FormModal } from '../components/form-modal';
 import { ActionMenu, ActionMenuItem, ActionMenuSection } from '../components/action-menu';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps } from '../settings/use-action';
 import { errorMessage } from '../../api';
 import { fetchProcessingEstimate, type LibraryProcessingCommand, type ProcessingSpeed, type ProcessingTraffic } from './library-processing';
 import { ProcessingEffort } from './processing-effort';
@@ -69,10 +70,11 @@ function ProcessingPrompt({ command, speed, onReady, onSpeed, busy, libraryName 
 /** 扫描和已有作品补全共用资料流水线，视频预览由媒体库设置决定。
  *
  * `busy` 是这次启动还在路上，按钮标 `aria-busy`，点击由共享的忙碌拦截吞掉。`occupied` 是已有
- * 任务在跑：按钮只标 `aria-disabled`，点击仍会到达，由 `onOccupied` 告诉人为什么没有开始。 */
-export function ProcessingActions({ busy, occupied = false, scan = false, metadataOnly = false, speedMode = 'standard', pendingCount = 0, libraryId, libraryName, onRun, onOccupied }: {
+ * 任务在跑：按钮只标 `aria-disabled`，悬停与聚焦由 `occupiedReason` 说明原因，点击仍会到达，
+ * 由 `onOccupied` 告诉人为什么没有开始。 */
+export function ProcessingActions({ busy, occupied = false, occupiedReason, scan = false, metadataOnly = false, speedMode = 'standard', pendingCount = 0, libraryId, libraryName, onRun, onOccupied }: {
   libraryId?: string; libraryName?: string;
-  busy: boolean; occupied?: boolean; scan?: boolean; metadataOnly?: boolean; speedMode?: ProcessingSpeed; pendingCount?: number;
+  busy: boolean; occupied?: boolean; occupiedReason?: ReactNode; scan?: boolean; metadataOnly?: boolean; speedMode?: ProcessingSpeed; pendingCount?: number;
   onRun(command: LibraryProcessingCommand): void | Promise<unknown>;
   onOccupied?(): void;
 }) {
@@ -101,7 +103,8 @@ export function ProcessingActions({ busy, occupied = false, scan = false, metada
     { label: t('manage:syncMenu.previewsOnly'), description: t('manage:syncMenu.previewsOnlyHint'), command: { stage: 'previews' as const } },
   ];
   const blocked = busy || occupied;
-  const blockedProps = busy ? busyProps(true) : occupied ? { 'aria-disabled': true } as const : {};
+  const blockedProps = actionStateProps(busy, occupied);
+  const occupiedTip = occupied && !busy ? occupiedReason : undefined;
   const run = (command: LibraryProcessingCommand) => {
     if (busy) return;
     if (occupied) { onOccupied?.(); return }
@@ -162,8 +165,11 @@ export function ProcessingActions({ busy, occupied = false, scan = false, metada
           speed={speedMode} busy={blocked} onSpeed={value => { selectedSpeed.current = value }} />}
     </FormModal> : null}
     <span data-button-group data-split-button data-variant="primary">
-      <Button {...blockedProps} onClick={() => run(primary.command)}>{primary.label}</Button>
-      <ActionMenu label={t('manage:syncMenu.optionsLabel')} className="w-80" surface={false} isOpen={open} onOpenChange={next => {
+      <DisabledReason reason={occupiedTip}>
+        <Button {...blockedProps} onClick={() => run(primary.command)}>{primary.label}</Button>
+      </DisabledReason>
+      <ActionMenu label={t('manage:syncMenu.optionsLabel')} className="w-80" surface={false} isOpen={open}
+        triggerTooltip={occupiedTip} onOpenChange={next => {
         if (!next) { setOpen(false); return }
         if (busy) return;
         if (occupied) onOccupied?.(); else setOpen(true);

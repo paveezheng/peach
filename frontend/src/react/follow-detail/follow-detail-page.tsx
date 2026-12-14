@@ -471,10 +471,12 @@ function Summary({ text }: { text: string }) {
     const box = node.current;
     if (!box || open) return undefined;
     const measure = () => setOverflows(box.scrollHeight > box.clientHeight + 1);
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
     measure();
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(schedule);
     observer.observe(box);
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect() };
   }, [text, open]);
   return (
     <>

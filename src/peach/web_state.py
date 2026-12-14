@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -226,8 +227,15 @@ class WebContract:
         #: 后台重算写回新值的次数，按那份结果读到的表各记一次，随结果版本下发，页面据此再取一次
         #: （ADR-0146）。按表记而不是一个总数：写回一份封面统计不该让关注、发现几组页面也跟着重取。
         self.cache_landed: dict[str, int] = {}
-        #: `/api/result-updates` 上一次下发的结果版本，见 `web_tasks.q_result_updates` 的节流。
-        self.published_versions: tuple[float, dict, int] | None = None
+        #: `/api/result-updates` 上一次下发的结果版本，按版本键分别记时刻与值，见 `web_tasks._throttled_versions`。
+        self.published_versions: tuple[dict[str, tuple[float, str]], int] | None = None
+        #: 配套本地海报（`LOCAL_POSTERS`）安装或清理的递增版本；按需裁帧（`/poster`）不推它。
+        self.local_poster_version = 0
+        #: 空闲批处理队列是否仍有待处理项；供 `/api/result-updates` 节流，不改变 API `busy` 语义。
+        self.idle_batch_active = False
+        self.idle_batch_until = 0.0
+        #: 实体图与 `.face.json` 边车的稳定版本缓存：(目录路径, mtime_ns, 扫描时刻, 写入稳定中, 摘要)。
+        self._avatar_entity_sig: tuple[Path, int, float, bool, str] | None = None
         self.stale_refreshing: set[str] = set()
         self._stale_refresher = None
         self.follow_check_lock = threading.Lock()
@@ -625,13 +633,26 @@ class WebContract:
         return self._directory_index("poster-index", self.poster_root, self._scan_poster_root,
                                      ttl=math.inf)
 
+    def note_local_poster(self) -> None:
+        """配套本地海报安装或清理后递增版本号，通知馆藏页按需重取。"""
+        with self.cache_lock:
+            self.local_poster_version += 1
+
+    def is_idle_batch_active(self, now: float | None = None) -> bool:
+        """空闲批处理当前仍在执行，或处于连续两项之间的短暂衔接窗口内。"""
+        if self.idle_batch_active:
+            return True
+        current = time.monotonic() if now is None else now
+        return self.idle_batch_until > current
+
     def _scan_poster_root(self) -> frozenset[str]:
         found: set[str] = set()
         try:
             with os.scandir(self.poster_root) as entries:
                 for entry in entries:
-                    if entry.is_file():
-                        found.add(entry.name.casefold())
+                    lower = entry.name.casefold()
+                    if lower.endswith("_4.jpg") and entry.is_file():
+                        found.add(lower)
         except OSError:
             return frozenset()
         return frozenset(found)
@@ -1036,6 +1057,52 @@ class WebContract:
         except OSError:
             return AvatarRootIndex({}, frozenset(), frozenset(), True)
         return AvatarRootIndex(entity_images, frozenset(generated), frozenset(face_files), settling)
+
+    def avatar_entity_version(self) -> str:
+        """实体图（`*.img`）与取景边车（`*.face.json`）的版本摘要。
+
+        `avatar_root` 同时存放实体图与 `/avatar` 按需裁出的 `{asset_id}.jpg`；后者不改变
+        实体图或 `has_avatar` 判定。目录未变时单次 `stat()` 即命中缓存；目录变更后仅对
+        `*.img` 与 `*.face.json` 计算摘要，按需裁图不会推动结果版本或相关缓存失效。
+        """
+        root = self.avatar_root
+        mtime = path_version(root)
+        if mtime is None:
+            return "0"
+        now = time.monotonic()
+        with self.cache_lock:
+            cached = self._avatar_entity_sig
+        if cached is not None and cached[0] == root and cached[1] == mtime:
+            if not cached[3] or now - cached[2] < SETTLE_TTL:
+                return cached[4]
+        settling = time.time_ns() - mtime < SETTLE_SECONDS * 1_000_000_000
+        entries: list[tuple[str, int, int]] = []
+        try:
+            with os.scandir(root) as listing:
+                for entry in listing:
+                    lower = entry.name.casefold()
+                    if not (lower.endswith(".img") or lower.endswith(".face.json")):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    entries.append((lower, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            return "0"
+        if not entries:
+            digest = "0"
+        else:
+            entries.sort()
+            hasher = hashlib.blake2b(digest_size=8)
+            for name, mtime_ns, size in entries:
+                hasher.update(f"{name}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+            digest = hasher.hexdigest()
+        with self.cache_lock:
+            self._avatar_entity_sig = (root, mtime, now, settling, digest)
+        return digest
 
     def entity_image_version(self, kind: str, entity_id) -> str:
         """这个实体那张图的版本，页面拼进 `/entity-image` 的 `v=`；没有图是空串。

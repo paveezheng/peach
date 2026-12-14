@@ -5,7 +5,7 @@
    层级回到站内的 popover 档：Sonner 自带的九位数会连 tooltip 一起盖住。 */
 #toasts [data-sonner-toaster]{z-index:var(--layer-popover);font:var(--board-body)}
 /* 确认框与表单弹层开着时提示栈退到弹层下面：手机上处理进度浮窗会盖住弹层底栏的按键。 */
-body:has(:is([data-confirm-modal],[data-form-modal])) #toasts [data-sonner-toaster]{z-index:calc(var(--layer-dialog) - 1)}
+body[data-dialog-modal-open] #toasts [data-sonner-toaster]{z-index:calc(var(--layer-dialog) - 1)}
 #toasts .processing-task-toast{width:100%;right:0}
 .peach-guiding .processing-task-toast{visibility:hidden}
 [data-processing-dock]{width:100%}

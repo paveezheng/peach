@@ -20,4 +20,4 @@ body.peach-react {
   background: var(--color-background-secondary-default);
   box-shadow: var(--elevation-card, var(--elevation-dropdown));
 }
-body.peach-react:has([data-copy-bar]) { padding-bottom: 108px; }
+:root[data-copy-bar-open] body.peach-react { padding-bottom: 108px; }

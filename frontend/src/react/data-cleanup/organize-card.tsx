@@ -16,6 +16,7 @@ import { Select, SelectItem } from '../components/select';
 import { errorMessage } from '../../api';
 import { ORGANIZE_PARAMETER_HINT, ORGANIZE_SCOPE_HINT, ORGANIZE_TEXT } from '../../cleanup-tool-skeletons';
 import { useBackgroundJob } from '../background-job';
+import { DisabledReason } from '../components/disabled-reason';
 import { Fieldset, FieldsetTitle } from '../components/fieldset';
 import { Note } from '../components/note';
 import { TaskProgress } from '../components/task-progress';
@@ -23,7 +24,7 @@ import { activityKind } from '../../activity-kinds';
 import { queryClient } from '../query';
 import { SourceMark } from '../settings/section';
 import { FolderSearchIcon } from '../settings/folder-rows';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps, busyProps } from '../settings/use-action';
 import {
   baseName, DIRECTORY_TEMPLATE_ERROR, fetchOrganize, fetchOrganizeExample, ORGANIZE_KEY, organizeOutcome, planSummary,
   pickOrganizeFolder, previewOrganize, rememberTemplates, startOrganize, withOrganizeJob,
@@ -134,7 +135,9 @@ export function OrganizeCard(
     },
   });
 
-  const running = job.running || job.start.isPending;
+  const starting = job.start.isPending;
+  const occupied = job.running;
+  const running = occupied || starting;
   const statusError = job.query.error;
   const previewMatches = JSON.stringify(preview.variables) === JSON.stringify(request());
   const plan = previewMatches ? preview.data : undefined;
@@ -214,7 +217,10 @@ export function OrganizeCard(
       footer={
         <>
           {data?.last_batch
-            ? <Button variant="secondary" disabled={Boolean(statusError)} {...busyProps(running)} onClick={runRollback}>{t('cleanup:organize.rollbackLastBatch')}</Button>
+            ? <DisabledReason reason={occupied && !starting ? t('shell:shared.taskRunning') : undefined}>
+                <Button variant="secondary" disabled={Boolean(statusError)} {...actionStateProps(starting, occupied)}
+                  onClick={() => { if (!running) runRollback() }}>{t('cleanup:organize.rollbackLastBatch')}</Button>
+              </DisabledReason>
             : null}
           <Button variant={applicable ? 'secondary' : 'primary'} disabled={!locations.length || running || Boolean(statusError)}
             {...busyProps(preview.isPending)} onClick={runPreview}>{t('cleanup:organize.preview')}</Button>

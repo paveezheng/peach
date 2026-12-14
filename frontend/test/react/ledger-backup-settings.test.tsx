@@ -89,7 +89,9 @@ it('确认后发出恢复，恢复中禁用全部按钮并显示进度，完成�
   const bar = host.querySelector('[role="progressbar"]')!;
   expect([bar.getAttribute('aria-label'), bar.getAttribute('aria-valuenow')]).toEqual(['恢复进度 · 复制备份', '3']);
   expect(host.textContent).toContain('复制备份');
-  expect(buttonNamed('立即备份', host)!.disabled).toBe(true);
+  expect(buttonNamed('立即备份', host)!.getAttribute('aria-disabled')).toBe('true');
+  expect(buttonNamed('立即备份', host)!.getAttribute('aria-busy')).toBeNull();
+  expect(buttonNamed('立即备份', host)!.disabled).toBe(false);
   expect([...host.querySelectorAll('button')].filter((button) => button.textContent === '恢复')
     .every((button) => button.disabled)).toBe(true);
 

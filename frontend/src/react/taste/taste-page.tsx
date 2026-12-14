@@ -38,6 +38,7 @@ import { errorMessage } from '../../api';
 import { useBackgroundJob } from '../background-job';
 import type { TasteProps } from '../bundle';
 import { cardClass } from '../components/card';
+import { DisabledReason } from '../components/disabled-reason';
 import { EmptyState } from '../components/empty-state';
 import { BarList } from '../components/bar-list';
 import { LEGACY_AVATAR_IMG } from '../components/legacy-avatar';
@@ -50,7 +51,7 @@ import { SEGMENT, SEGMENTED_TRACK, SegmentedTabList as TabList } from '../compon
 import { STAT_STRIP, StatButton } from '../components/stat-card';
 import { queryClient } from '../query';
 import { Disclosure } from '../settings/section';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps, busyProps } from '../settings/use-action';
 import { ActivityHeat } from '../charts/heat-card';
 import { CreatorSankey, RankedBars, TasteRadar } from './charts';
 import { BrowserSources, SOURCE_TILE } from './browser-sources';
@@ -339,25 +340,27 @@ function HistoryGuide({ onboarding, done }: { onboarding: boolean; done: boolean
  *
  *  菜单第一项和左边那颗同名同事——键盘和读屏用户只走菜单这一条路，少列一项就是少一个动作。 */
 function HistoryActions(
-  { busy, onRefresh, onImport, onImportBookmarks }:
-  { busy: boolean; onRefresh(): void; onImport(): void; onImportBookmarks(): void },
+  { busy, occupied = false, occupiedReason, onRefresh, onImport, onImportBookmarks }:
+  { busy: boolean; occupied?: boolean; occupiedReason?: ReactNode; onRefresh(): void; onImport(): void; onImportBookmarks(): void },
 ) {
   const [open, setOpen] = useState(false);
+  const blockedProps = actionStateProps(busy, occupied);
+  const tip = occupied && !busy ? occupiedReason : undefined;
   return (
     <>
       <span data-guide-target="history-import" data-split-size="small" data-button-group data-split-button data-variant="primary">
         <TooltipTrigger>
           <Focusable>
-            <Button size="small" leadingIcon={RiCompassLine} onClick={onRefresh} {...busyProps(busy)}>
+            <Button size="small" leadingIcon={RiCompassLine} onClick={onRefresh} {...blockedProps}>
               {t('manage:taste.readBrowserHistory')}
             </Button>
           </Focusable>
-          <Tooltip size="md">{REFRESH_TITLE}</Tooltip>
+          <Tooltip size="md">{tip || REFRESH_TITLE}</Tooltip>
         </TooltipTrigger>
         <ActionMenu label={t('manage:taste.moreHistoryOptions')} className="w-52" isOpen={open}
-          onOpenChange={next => setOpen(next && !busy)} trigger={
+          triggerTooltip={tip} onOpenChange={next => setOpen(next && !busy && !occupied)} trigger={
             <Button size="small" iconOnly leadingIcon={RiArrowDownSLine}
-              aria-label={t('manage:taste.moreHistoryOptions')} {...busyProps(busy)} />}>
+              aria-label={t('manage:taste.moreHistoryOptions')} {...blockedProps} />}>
           <ActionMenuItem id="refresh" icon={<RiCompassLine aria-hidden className="size-4 shrink-0" />} onAction={onRefresh}>
             {t('manage:taste.readBrowserHistory')}
           </ActionMenuItem>
@@ -515,8 +518,12 @@ export function TastePage(props: TasteProps) {
     : outcome?.status === 'failed' ? (jobText(outcome, 'error') || t('manage:taste.readNotFound'))
     : '';
 
+  const historyBusy = refresh.isPending || load.isPending;
+  const occupiedReason = running ? t('shell:shared.taskRunning') : undefined;
   const browserActions = <div className="flex flex-wrap justify-center gap-2">
-            <Button variant="secondary" {...busyProps(running || refresh.isPending || load.isPending)} onClick={startRefresh}>{t('manage:taste.readBrowserHistory')}</Button>
+            <DisabledReason reason={!historyBusy ? occupiedReason : undefined}>
+              <Button variant="secondary" {...actionStateProps(historyBusy, running)} onClick={startRefresh}>{t('manage:taste.readBrowserHistory')}</Button>
+            </DisabledReason>
             <Button variant="secondary" {...busyProps(load.isPending)} onClick={() => file.current?.click()}>{t('manage:taste.importHistoryFile')}</Button>
           </div>;
   return (
@@ -539,7 +546,7 @@ export function TastePage(props: TasteProps) {
             </Select>
             <FileDropArea label={t('manage:taste.importHistoryFile')} disabled={load.isPending || running || refresh.isPending}
               compact onFile={importFile}>
-              <HistoryActions busy={running || refresh.isPending || load.isPending}
+              <HistoryActions busy={historyBusy} occupied={running} occupiedReason={occupiedReason}
                 onRefresh={startRefresh} onImport={() => file.current?.click()}
                 onImportBookmarks={() => bookmarkFile.current?.click()} />
               <input ref={file} type="file" tabIndex={-1} aria-hidden className="hidden" onChange={pickFile} />

@@ -185,9 +185,9 @@ export function attachOverlayScrollbar(
       if(range<=1){track.hidden=true;return}
       track.hidden=false;
       place(lane,g);
-      /* 局部轨道的长度就是上面写进去的那个数，不必回读；整页那一条由样式表钉在视口上，
-         先显再量：藏起来的轨道长度是 0，拿它当「量不到」会把自己永久锁在隐藏态。 */
-      const trackSize=root?(vertical?track.clientHeight:track.clientWidth):Math.max(0,size-16);
+      /* 局部轨道的长度就是上面写进去的那个数，不必回读；整页那一条固定铺满视口，
+         直接取视口尺寸，避免写入 `hidden` 后立刻回读 `clientHeight` 触发强制重排。 */
+      const trackSize=root?size:Math.max(0,size-16);
       if(!trackSize)return;
       // 短到抓不住的滑块等于没有滑块：内容特别长时给它一个下限，代价是滑块位置与
       // 滚动进度不再严格线性，但可拖动比可换算重要。
@@ -197,14 +197,14 @@ export function attachOverlayScrollbar(
     });
     paintPosition(g.scrollTop,g.scrollLeft);
   };
-  /* 尺寸观察器的回调落在本帧布局之后，量的时候不必提前重排；内容增删、图片到手
-     这些零散的触发合到下一帧算一次。挂上时不当场量：第一次回调就在同一帧
-     绘制之前，轨道在那之前藏着。 */
+  /* 尺寸观察器、内容增删与图片到手都合并到下一帧统一重算：不在 ResizeObserver 回调里
+     同步改动宿主定位或轨道／边缘节点，避免同帧触发外层观察器的循环报错。挂上时不当场量：
+     第一次回调排到下一帧绘制前，轨道在那之前藏着。 */
   let pendingSync:number|null=null;
   const scheduleSync=()=>{if(pendingSync===null)pendingSync=requestAnimationFrame(()=>{pendingSync=null;sync()})};
   const scroller:EventTarget=root?document:container;
   scroller.addEventListener('scroll',schedulePosition,{passive:true,signal:events.signal});
-  const resize=new ResizeObserver(sync);
+  const resize=new ResizeObserver(scheduleSync);
   resize.observe(container);
   if(!root)container.addEventListener('load',scheduleSync,{capture:true,signal:events.signal});
   let contents:MutationObserver|undefined;
@@ -214,8 +214,9 @@ export function attachOverlayScrollbar(
   if(root)resize.observe(document.body);
   else{
     const observed=new Set<Element>();
+    const decorative='.ovtrack,.ui-ov-edges,[data-glass-drift],[data-glass-backdrop],[data-glass-refract],[data-view-glide],[data-sidebar-glide]';
     const contentChanged=()=>{
-      const children=new Set([...container.children].filter(child=>!child.matches('.ovtrack,.ui-ov-edges')));
+      const children=new Set([...container.children].filter(child=>!child.matches(decorative)));
       observed.forEach(child=>{if(!children.has(child)){resize.unobserve(child);observed.delete(child)}});
       children.forEach(child=>{if(!observed.has(child)){resize.observe(child);observed.add(child)}});
     };

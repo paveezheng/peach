@@ -169,7 +169,7 @@ html{text-autospace:normal}
 /* 这段内边距给的是跳到锚点、键盘移焦时的落点，免得目标钻到粘性顶栏底下。焦点就在顶栏
    里时它反而帮倒忙：搜索框本来就钉在视口上沿，却落在这段「被盖住」的区域里，浏览器每敲
    一个字都要把光标往下滚，而顶栏跟着一起走，页面就一路往回退。 */
-html:has(.top :focus){scroll-padding-top:0}
+html[data-top-focus]{scroll-padding-top:0}
 html::-webkit-scrollbar{display:none}
 /* 换筛选那一路上关掉滚动锚定：卡片换成骨架、骨架再换成新卡片，锚定每一步都要照新内容
    把位置推一次，而这一路正有一段回到顶部的滚动在走，两边会互相顶。 */
@@ -208,9 +208,36 @@ body{background:var(--page);color:var(--ink);
    溢出由抽屉的 overflow:hidden 连圆角一起裁掉，这一层不必自己再写一遍圆角。
    首屏 ambient-in 那一下淡入留着：这一层一直在动，开页时从 0 亮起来读成「灯亮了」，
    直接带着满强度出现反而像一张贴图突然贴上去。 */
-html[data-home-glow-idle]{--glow-idle-play:paused}
+[data-drift-idle]{--glow-idle-play:paused}
 .glowlayer{--ambient-opacity:calc(var(--glow-strength) * var(--glow-theme-scale));
   position:absolute;inset:0;z-index:-2;pointer-events:none}
+.glowlayer:has(>[data-glow-spots])::before{display:none}
+.glowlayer[data-glow-off]>[data-glow-spots]{display:none}
+.glowlayer>[data-glow-spots]{position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none;
+  opacity:var(--ambient-opacity);animation:ambient-in .8s ease .5s both}
+.glowlayer>[data-glow-spots]>[data-glow-spot]{position:absolute;left:0;top:0;width:200%;height:200%;
+  animation:calc(41s * var(--glow-drift-scale)) linear infinite;
+  animation-play-state:var(--glow-idle-play,var(--glow-drift-play))}
+.glowlayer>[data-glow-spots]>[data-glow-spot]>span{position:absolute;inset:0;
+  animation:calc(67s * var(--glow-drift-scale)) linear infinite;
+  animation-play-state:var(--glow-idle-play,var(--glow-drift-play))}
+.glowlayer>[data-glow-spots]>[data-glow-spot="1"]{transform:translateX(-25%);animation-name:glow-drift-1x}
+.glowlayer>[data-glow-spots]>[data-glow-spot="1"]>span{transform:translateY(-10%);animation-name:glow-drift-1y;
+  background:radial-gradient(var(--glow-lerp) var(--glow-spot-1-w) var(--glow-spot-1-h) at 50% 50%,var(--glow-spot-1-color),transparent var(--glow-spot-1-fade))}
+.glowlayer>[data-glow-spots]>[data-glow-spot="2"]{transform:translateX(-40%);animation-name:glow-drift-2x}
+.glowlayer>[data-glow-spots]>[data-glow-spot="2"]>span{transform:translateY(-35%);animation-name:glow-drift-2y;
+  background:radial-gradient(var(--glow-lerp) var(--glow-spot-2-w) var(--glow-spot-2-h) at 50% 50%,var(--glow-spot-2-color),transparent var(--glow-spot-2-fade))}
+.glowlayer>[data-glow-spots]>[data-glow-spot="3"]{transform:translateX(-10%);animation-name:glow-drift-3x}
+.glowlayer>[data-glow-spots]>[data-glow-spot="3"]>span{transform:translateY(-40%);animation-name:glow-drift-3y;
+  background:radial-gradient(var(--glow-lerp) var(--glow-spot-3-w) var(--glow-spot-3-h) at 50% 50%,var(--glow-spot-3-color),transparent var(--glow-spot-3-fade))}
+html.board-high-contrast .glowlayer>[data-glow-spots]{display:none!important}
+@media (prefers-reduced-transparency:reduce),(prefers-contrast:more){.glowlayer>[data-glow-spots]{display:none!important}}
+@keyframes glow-drift-1x{0%{transform:translateX(-25%)}12.5%{transform:translateX(-3.8%)}25%{transform:translateX(5%)}37.5%{transform:translateX(-3.8%)}50%{transform:translateX(-25%)}62.5%{transform:translateX(-46.2%)}75%{transform:translateX(-55%)}87.5%{transform:translateX(-46.2%)}100%{transform:translateX(-25%)}}
+@keyframes glow-drift-1y{0%{transform:translateY(5%)}12.5%{transform:translateY(-3.8%)}25%{transform:translateY(-25%)}37.5%{transform:translateY(-46.2%)}50%{transform:translateY(-55%)}62.5%{transform:translateY(-46.2%)}75%{transform:translateY(-25%)}87.5%{transform:translateY(-3.8%)}100%{transform:translateY(5%)}}
+@keyframes glow-drift-2x{0%{transform:translateX(-25%)}12.5%{transform:translateX(-46.2%)}25%{transform:translateX(-55%)}37.5%{transform:translateX(-46.2%)}50%{transform:translateX(-25%)}62.5%{transform:translateX(-3.8%)}75%{transform:translateX(5%)}87.5%{transform:translateX(-3.8%)}100%{transform:translateX(-25%)}}
+@keyframes glow-drift-2y{0%{transform:translateY(-25%)}12.5%{transform:translateY(-3.8%)}25%{transform:translateY(5%)}37.5%{transform:translateY(-3.8%)}50%{transform:translateY(-25%)}62.5%{transform:translateY(-46.2%)}75%{transform:translateY(-55%)}87.5%{transform:translateY(-46.2%)}100%{transform:translateY(-25%)}}
+@keyframes glow-drift-3x{0%{transform:translateX(-55%)}12.5%{transform:translateX(-46.2%)}25%{transform:translateX(-25%)}37.5%{transform:translateX(-3.8%)}50%{transform:translateX(5%)}62.5%{transform:translateX(-3.8%)}75%{transform:translateX(-25%)}87.5%{transform:translateX(-46.2%)}100%{transform:translateX(-55%)}}
+@keyframes glow-drift-3y{0%{transform:translateY(-3.8%)}12.5%{transform:translateY(-25%)}25%{transform:translateY(-46.2%)}37.5%{transform:translateY(-55%)}50%{transform:translateY(-46.2%)}62.5%{transform:translateY(-25%)}75%{transform:translateY(-3.8%)}87.5%{transform:translateY(5%)}100%{transform:translateY(-3.8%)}}
 .glowlayer::before{content:"";position:absolute;z-index:0;pointer-events:none;inset:0;
   opacity:var(--ambient-opacity);background:
     radial-gradient(var(--glow-lerp) var(--glow-spot-1-w) var(--glow-spot-1-h) at 50% 50%,var(--glow-spot-1-color),transparent var(--glow-spot-1-fade)),
@@ -255,7 +282,7 @@ html[data-home-glow-idle]{--glow-idle-play:paused}
 @keyframes ambient-in{from{opacity:0}to{opacity:var(--ambient-opacity)}}
 /* 跟着动效偏好走：一屋子的光一直在挪是这块玻璃读成实物的理由，但 prefers-reduced-motion
    的人要的正是「别再动了」。停在当前那一帧，光还在，只是不动——整层关掉等于换了个配色。 */
-@media (prefers-reduced-motion:reduce){.glowlayer::before{animation:ambient-in .8s ease .5s both}}
+@media (prefers-reduced-motion:reduce){.glowlayer::before,.glowlayer>[data-glow-spots]{animation:ambient-in .8s ease .5s both}.glowlayer>[data-glow-spots]>[data-glow-spot],.glowlayer>[data-glow-spots]>[data-glow-spot]>span{animation:none}}
 .disp{font-family:Bahnschrift,"Segoe UI Variable Display","Microsoft YaHei UI",sans-serif;
   font-weight:600}
 .mono{font-family:"Cascadia Mono",Consolas,ui-monospace,"Microsoft YaHei UI","PingFang SC",monospace;

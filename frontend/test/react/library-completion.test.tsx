@@ -6,6 +6,7 @@ import { LibraryCompletionPrompt, meteredPreviewIds, missingPreviewIds } from '.
 import { LIBRARY_PROCESSING_KEY } from '../../src/react/library-processing/library-processing';
 import type { MediaItem } from '../../src/react/catalog-grid/types';
 import { queryClient } from '../../src/react/query';
+import * as toaster from '../../src/react/toaster';
 import { appSettingsStore } from '../../src/appearance/settings';
 import { buttonNamed, click, mount, pending } from './render';
 
@@ -140,6 +141,9 @@ it('启动等待期间不重复提交，结束后刷新馆藏并给出封面与�
   await response.release({ status: 'running', job_id: 'complete-one' });
   expect(host.textContent).toContain('当前任务结束后可单独补全');
   expect(primary.getAttribute('aria-disabled')).toBe('true');
+  expect(primary.getAttribute('aria-busy')).toBeNull();
+  expect(more.getAttribute('aria-disabled')).toBe('true');
+  expect(more.getAttribute('aria-busy')).toBeNull();
   await click(more);
   expect(more.getAttribute('aria-expanded')).toBe('false');
   await act(async () => queryClient.setQueryData(LIBRARY_PROCESSING_KEY,
@@ -162,4 +166,99 @@ it('启动失败保留入口与处理详情，不显示完成回执', async () =
   expect(host.textContent).not.toContain('补全完成');
   expect(host.querySelector('a[href="/data-cleanup#libraryProcessing"]')?.textContent).toBe('打开扫描与采集');
   expect(buttonNamed('同步这些影片', host)?.disabled).toBe(false);
+});
+
+it('已有后台任务占用时不挂 aria-busy，悬停与聚焦提示原因、点击发回执且不重发请求', async () => {
+  const posts: unknown[] = [];
+  const toast = vi.spyOn(toaster, 'showToast').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts.push(JSON.parse(String(init.body)));
+    return { ok: true, json: async () => ({ status: 'running', job_id: 'bg-1', trigger: 'cli' }) };
+  }));
+  queryClient.setQueryData(LIBRARY_PROCESSING_KEY, { status: 'running', job_id: 'bg-1', trigger: 'cli' });
+  const host = await mount(<QueryClientProvider client={queryClient}>
+    <LibraryCompletionPrompt assetIds={[7, 8]} meteredIds={[9]} /></QueryClientProvider>);
+
+  const primary = buttonNamed('同步这些影片', host)!;
+  const more = host.querySelector<HTMLButtonElement>('[aria-haspopup="true"]')!;
+  const metered = buttonNamed('补全流量保护的 1 部', host)!;
+  for (const button of [primary, more, metered]) {
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.getAttribute('aria-busy')).toBeNull();
+    expect(button.disabled).toBe(false);
+  }
+
+  for (const button of [primary, more, metered]) {
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+      button.focus();
+    });
+    expect(document.querySelector('[role="tooltip"]')?.textContent)
+      .toContain('当前的扫描与采集任务（由命令行或托盘发起）还没结束');
+    await act(async () => { button.blur() });
+  }
+  for (const button of [primary, more]) {
+    await act(async () => {
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' }));
+      button.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    });
+    expect(document.querySelector('[role="tooltip"]')?.textContent)
+      .toContain('当前的扫描与采集任务（由命令行或托盘发起）还没结束');
+    await act(async () => {
+      button.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse' }));
+    });
+  }
+
+  await click(primary);
+  await click(more);
+  await click(metered);
+  expect(posts).toEqual([]);
+  expect(toast).toHaveBeenCalledTimes(3);
+  expect(toast.mock.calls[0]![1].html).toContain('由命令行或托盘发起');
+});
+
+it('关闭视频预览生成时流量保护按钮保持可聚焦的 aria-disabled，并在提示里写明原因', async () => {
+  const posts: unknown[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts.push(JSON.parse(String(init.body)));
+    return { ok: true, json: async () => ({ status: 'idle', metadata_only: true }) };
+  }));
+  queryClient.setQueryData(LIBRARY_PROCESSING_KEY, { status: 'idle', metadata_only: true });
+  const host = await mount(<QueryClientProvider client={queryClient}>
+    <LibraryCompletionPrompt assetIds={[]} meteredIds={[9]} /></QueryClientProvider>);
+
+  const metered = buttonNamed('补全这 1 部的预览', host)!;
+  expect(metered.disabled).toBe(false);
+  expect(metered.getAttribute('aria-disabled')).toBe('true');
+  expect(metered.getAttribute('aria-busy')).toBeNull();
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    metered.focus();
+  });
+  expect(document.querySelector('[role="tooltip"]')?.textContent)
+    .toContain('请先在媒体库设置中开启视频预览生成');
+  await click(metered);
+  expect(posts).toEqual([]);
+});
+
+it('请求在途时只给触发的那颗按钮标 aria-busy，相邻按钮不落等待光标', async () => {
+  const response = pending<{ status: string; job_id: string }>();
+  let running = false;
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => init?.method === 'POST'
+    ? { ok: true, json: () => response.answer }
+    : { ok: true, json: async () => (running ? { status: 'running', job_id: 'sync-1' } : { status: 'idle' }) }));
+  queryClient.setQueryData(LIBRARY_PROCESSING_KEY, { status: 'idle' });
+  const host = await mount(<QueryClientProvider client={queryClient}>
+    <LibraryCompletionPrompt assetIds={[7]} meteredIds={[9]} /></QueryClientProvider>);
+
+  const primary = buttonNamed('同步这些影片', host)!;
+  const metered = buttonNamed('补全流量保护的 1 部', host)!;
+  await click(primary);
+  expect(primary.getAttribute('aria-busy')).toBe('true');
+  expect(metered.getAttribute('aria-disabled')).toBe('true');
+  expect(metered.getAttribute('aria-busy')).toBeNull();
+  running = true;
+  await response.release({ status: 'running', job_id: 'sync-1' });
+  expect(primary.getAttribute('aria-busy')).toBeNull();
+  expect(primary.getAttribute('aria-disabled')).toBe('true');
 });

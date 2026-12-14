@@ -8,7 +8,7 @@ import { $, ROUTE_ENTITIES, STATE_LABELS, STATE_ROUTES, api, isCatalogPath } fro
 import { buildBars, catalogHeadProps, catalogLayoutProp, catalogState, clearCatalogGrid, commitContextFilter, goHome, homePath, loadCatalog, paintCatalogFilter, repaintCatalogGrid, syncCatalogFilterScreen } from './catalog.js';
 import { rememberedSidebarPath, requestPageTop } from '../history/page-navigation';
 import { navigationState, openRoutedPage, paintSidebar, syncNavigation } from './navigation.js';
-import { paintManagementPlaceholder } from './../management-placeholder';
+import { paintManagementPlaceholder, syncAiSearchWorkspaceOpen } from './../management-placeholder';
 import { hideDiscoveryBars } from './loading.js';
 import { releaseManagedRoute } from './../history/managed';
 import { clearHomeFeed, isFeedNewPath } from './feed.js';
@@ -48,6 +48,7 @@ export function showManagementBody({manage=true,placeholder=''}={}){
   else{paintManageHeader('');syncNavigation()}
   // 屏幕上已经是同一张骨架就不重画（`paintManagementPlaceholder`）。
   if(placeholder)paintManagementPlaceholder($('#stats'),placeholder);
+  else syncAiSearchWorkspaceOpen($('#stats'));
 }
 
 export function enterManagementSurface(){
@@ -67,7 +68,7 @@ export function showHomeSurfaces(){
      React 子树就没人卸，留着一棵管着已经不在页面上的节点的根。这里只收 `#index` 那一页，管理区
      `#stats` 那一页不动（资料页压在它上面时它藏着继续活）。 */
   releaseManagedRoute($('#index'));
-  $('#stats').hidden=true;$('#index').hidden=true;
+  $('#stats').hidden=true;$('#index').hidden=true;syncAiSearchWorkspaceOpen($('#stats'));
   if(!isFeedNewPath(location.pathname))clearHomeFeed();
   $('#catalogFilter').style.display='';syncCatalogFilterScreen();
   buildManageBar();paintListTitle();   // 放在最后：管理区要盖掉上面刚恢复的首页横条
@@ -260,34 +261,50 @@ export function paintCatalogPageTitle(heading,query){
   const words=String(query||'').trim();
   const next=words?t('shell:searchTitle.results', { query: words }):t('shell:shared.home');
   if(title.title===next||(!words&&title.textContent===next))return;
-  if(!words){title.textContent=next;title.removeAttribute('title');return}
+  if(!words){titleFitCache.delete(title);title.textContent=next;title.removeAttribute('title');return}
   const part=(text,full)=>{const span=document.createElement('span');span.textContent=text;if(full!==undefined)span.dataset.titleWords=full;return span};
   // 搜索词那一段要单独截断：整句按语言取，在词的位置切开，前后两段照原样放。
   const [before='',after='']=t('shell:searchTitle.results', { query: '\u0000' }).split('\u0000');
   title.replaceChildren(part(before),part(words,words),part(after));
   title.title=next;
+  titleFitCache.delete(title);
   fitTitleWords(title);
-  // 框宽变了由观察者重截；字体晚到时框不变、字变宽，等字体就绪再截一次。
-  titleWidth??=new ResizeObserver(entries=>entries.forEach(entry=>fitTitleWords(entry.target)));
+  // 框宽变了合并到下一帧重截，不在 ResizeObserver 回调里同步改动标题文本触发循环；字体就绪后再截一次。
+  titleWidth??=new ResizeObserver(entries=>entries.forEach(entry=>scheduleTitleWords(entry.target)));
   titleWidth.observe(title);
-  void document.fonts?.ready.then(()=>fitTitleWords(title));
+  void document.fonts?.ready.then(()=>{titleFitCache.delete(title);fitTitleWords(title)});
 }
 
 /* 长词只截搜索词那一段的末尾，省略号紧贴收尾的「」」。CSS 的末尾省略做不到：引号要在词外头，
    词那一格截断后剩下的空白会留在省略号和引号之间。按标题此刻的宽度二分出放得下的最长前缀。 */
-let titleWidth=null;
+let titleWidth=null,titleFrame=0;
+const pendingTitles=new Set();
+const titleFitCache=new WeakMap();
+function flushTitleWords(){
+  titleFrame=0;
+  for(const title of pendingTitles)if(title.isConnected)fitTitleWords(title);
+  pendingTitles.clear();
+}
+function scheduleTitleWords(title){
+  pendingTitles.add(title);
+  if(!titleFrame)titleFrame=requestAnimationFrame(flushTitleWords);
+}
 function fitTitleWords(title){
-  const span=title.querySelector('[data-title-words]');if(!span||!title.clientWidth)return;
+  const span=title.querySelector('[data-title-words]');if(!span)return;
+  const width=title.clientWidth;if(!width)return;
   const full=span.dataset.titleWords;
+  const key=`${width}:${full}`;
+  if(titleFitCache.get(title)===key)return;
+  titleFitCache.set(title,key);
   span.textContent=full;
-  if(title.scrollWidth<=title.clientWidth)return;
+  if(title.scrollWidth<=width)return;
   const parts=typeof Intl.Segmenter==='function'
     ?[...new Intl.Segmenter(undefined,{granularity:'grapheme'}).segment(full)].map(part=>part.segment):Array.from(full);
   let low=0,high=parts.length-1,best=0;
   while(low<=high){
     const kept=(low+high)>>1;
     span.textContent=parts.slice(0,kept).join('')+'…';
-    if(title.scrollWidth<=title.clientWidth){best=kept;low=kept+1}else high=kept-1;
+    if(title.scrollWidth<=width){best=kept;low=kept+1}else high=kept-1;
   }
   span.textContent=parts.slice(0,best).join('')+'…';
 }
@@ -458,13 +475,24 @@ export function syncHeaderActions(){
 }
 
 export function updateMobileFilterScroll(){
+  const narrow=innerWidth<=760;
+  // 桌面视口不触发窄屏筛选条让位；若刚从窄屏切宽则摘掉残留标记，滚动期间零 DOM/布局读取。
+  if(!narrow){
+    if(layoutState.mobileFilterScroll?.free){
+      document.querySelectorAll('[data-filter-frame][data-filter-free]').forEach(frame=>frame.removeAttribute('data-filter-free'));
+    }
+    layoutState.mobileFilterScroll=null;
+    layoutState.mobileFilterHost=null;
+    layoutState.mobileFilterPath=location.pathname;
+    return;
+  }
   const frames=[...document.querySelectorAll('[data-filter-frame]')];
   const active=frames.find(frame=>frame.offsetParent!==null);
   if(active!==layoutState.mobileFilterHost||location.pathname!==layoutState.mobileFilterPath)layoutState.mobileFilterScroll=null;
   layoutState.mobileFilterHost=active;layoutState.mobileFilterPath=location.pathname;
   const y=Math.max(0,Math.min(scrollY,document.documentElement.scrollHeight-innerHeight));
   const hold=!!active?.querySelector(':focus-visible,input:focus,select:focus,textarea:focus,[aria-expanded="true"]');
-  layoutState.mobileFilterScroll=filterScrollState(layoutState.mobileFilterScroll,y,innerWidth<=760,hold);
+  layoutState.mobileFilterScroll=filterScrollState(layoutState.mobileFilterScroll,y,narrow,hold);
   for(const frame of frames){
     const free=frame===active&&layoutState.mobileFilterScroll.free;
     if(free)frame.style.setProperty('--filter-free-top',`${-frame.offsetHeight-12}px`);
@@ -485,11 +513,23 @@ export function updateMobileFilterScroll(){
 export function updateStickySurfaces(){
   updateMobileFilterScroll();
   ['.board-filter-frame','#count'].forEach(selector=>{
-    const el=$(selector),css=el&&getComputedStyle(el),top=css?parseFloat(css.top):NaN;
-    const stuck=!!el&&css.position==='sticky'&&el.offsetParent!==null&&window.scrollY>0&&
+    const el=$(selector);
+    if(!el)return;
+    // 首页 React 筛选条不走 `.board-filter-frame`，空 `#count`（`:empty { display:none }`）无布局盒，跳过重算。
+    if(el.hidden||(selector==='#count'&&!el.firstChild)){
+      if(el.classList.contains('is-stuck'))el.classList.remove('is-stuck');
+      return;
+    }
+    if(window.scrollY<=0){
+      el.classList.remove('is-stuck');
+      if(selector==='.board-filter-frame')el.classList.remove('board-is-stuck');
+      return;
+    }
+    const css=getComputedStyle(el),top=parseFloat(css.top);
+    const stuck=css.position==='sticky'&&el.offsetParent!==null&&
       Number.isFinite(top)&&el.getBoundingClientRect().top-(parseFloat(css.translate.split(' ')[1])||0)<=top+1;
-    if(el)el.classList.toggle('is-stuck',stuck);
-    if(el?.matches('.board-filter-frame'))el.classList.toggle('board-is-stuck',stuck);
+    el.classList.toggle('is-stuck',stuck);
+    if(selector==='.board-filter-frame')el.classList.toggle('board-is-stuck',stuck);
   });
 }
 

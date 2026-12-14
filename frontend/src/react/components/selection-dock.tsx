@@ -64,8 +64,12 @@ function DockActionButton({ entry }: { entry: DockAction }) {
 const dockSpaces = new Map<HTMLElement, number>();
 const publishDockSpace = () => {
   const root = document.documentElement;
-  if (dockSpaces.size) root.style.setProperty('--selection-dock-space', `${Math.max(...dockSpaces.values())}px`);
-  else root.style.removeProperty('--selection-dock-space');
+  if (dockSpaces.size) {
+    const next = `${Math.max(...dockSpaces.values())}px`;
+    if (root.style.getPropertyValue('--selection-dock-space') !== next) root.style.setProperty('--selection-dock-space', next);
+  } else {
+    root.style.removeProperty('--selection-dock-space');
+  }
 };
 
 function DockSurface({ actions, leading, children, count, label, placement = 'floating' }: Omit<SelectionDockProps, 'visible'>) {
@@ -82,18 +86,22 @@ function DockSurface({ actions, leading, children, count, label, placement = 'fl
     // 进入浏览器顶层，覆盖正文与侧栏各自的层叠上下文。
     node.showPopover?.();
     // 浮窗换行后会变高：按实测高度、底边距与 16px 间隔给页面留滚动余量；
-    // 写死的话，底部分页与下拉会被压在浮窗下点不到。
+    // 写死的话，底部分页与下拉会被压在浮窗下点不到。写回会改动 `#grid` 底部内边距与 `body` 高度，
+    // 尺寸观察回调合并到下一帧执行，避免与整页覆盖滚动条的 `body` 观察器形成循环。
     const measure = () => {
       dockSpaces.set(node, Math.ceil(node.offsetHeight + (parseFloat(getComputedStyle(node).bottom) || 0) + 16));
       publishDockSpace();
     };
-    const observer = new ResizeObserver(measure);
+    let frame = 0;
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; measure(); }) };
+    const observer = new ResizeObserver(schedule);
     observer.observe(node);
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', schedule, { passive: true });
     measure();
     return () => {
+      cancelAnimationFrame(frame);
       observer.disconnect();
-      window.removeEventListener('resize', measure);
+      window.removeEventListener('resize', schedule);
       dockSpaces.delete(node);
       publishDockSpace();
     };

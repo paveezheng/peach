@@ -19,6 +19,7 @@ import { browserNoticePermission, deliverBrowserNotices, type BrowserNotice } fr
 const CATALOG = ['catalog-grid', 'catalog-folders', 'item', 'item-related', 'item-queue',
   'entity', 'entity-items', 'entity-photos', 'entity-route', 'index', 'stats',
   'quality-goals', 'duplicates', 'orphan-records', 'trash-summary', 'junk-summary', 'immerse-list'];
+const CATALOG_POSTERS = ['catalog-grid', 'item', 'item-related', 'item-queue', 'entity-items'];
 const FOLLOW = ['follow-feed', 'follow-item', 'follow-manage', 'follow', 'entity', 'index'];
 const DISCOVERIES = ['feed-new', 'jav-discoveries', 'jav-releases', 'jav-detail', 'wants', 'index'];
 /* 每个版本键刷新的页面，要覆盖服务端按表缓存的那几页实际读到的表：统计页读关注条目与来源
@@ -30,7 +31,10 @@ const READINGS: Record<string, string[]> = {
   discoveries: DISCOVERIES,
   review: ['review'],
   library_processing: ['library-processing'],
-  artwork: [...CATALOG, ...FOLLOW, ...DISCOVERIES, 'avatar-choices'],
+  covers: [...CATALOG, ...DISCOVERIES, 'review', 'avatar-choices'],
+  avatars: [...CATALOG, ...FOLLOW, ...DISCOVERIES, 'review', 'taste', 'avatar-choices'],
+  logos: [...CATALOG, 'jav-discoveries', 'jav-releases', 'jav-detail'],
+  posters: CATALOG_POSTERS,
 };
 
 export function createResultRefresher() {
@@ -94,13 +98,12 @@ export function announceIngests(seen: { epoch: string; last: number } | null,
 export const resultUpdatesInterval = withBackoff<ResultUpdatesData>((data) =>
   (data?.busy ? RESULT_BUSY_POLL_MS : RESULT_IDLE_POLL_MS));
 
-export function ResultUpdates({ openItem, navigate, deferPolling = false }:
-  Pick<ShellActions, 'openItem'> & Partial<Pick<ShellActions, 'navigate'>> & { deferPolling?: boolean }) {
+export function ResultUpdates({ openItem, navigate }:
+  Pick<ShellActions, 'openItem'> & Partial<Pick<ShellActions, 'navigate'>>) {
   const preferences = appSettingsStore();
   useSyncExternalStore(preferences.subscribe, preferences.version);
   const browser = preferences.value.browserNotices && browserNoticePermission() === 'granted';
   const query = useQuery({ queryKey: RESULT_UPDATES_KEY, queryFn: ({ signal }) => fetchResultUpdates(signal, browser),
-    enabled: !deferPolling,
     refetchInterval: resultUpdatesInterval, refetchIntervalInBackground: browser });
   const previous = useRef<Record<string, string> | undefined>(undefined);
   const announced = useRef<{ epoch: string; last: number } | null>(null);

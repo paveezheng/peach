@@ -8,8 +8,9 @@ import { Tooltip, TooltipTrigger } from '@/components/base/tooltip/tooltip';
  *  所以有原因时调用方改用 `aria-disabled` 并自己忽略点击，键仍在 Tab 序列里。没有原因时提示关着；
  *  外层结构不随原因有无变化，键不会因此重新挂载、丢掉焦点。 */
 export function DisabledReason({ reason, children }: { reason?: ReactNode; children: ReactElement<DOMAttributes<HTMLButtonElement>, string> }) {
-  return <TooltipTrigger isDisabled={!reason}>
-    <Focusable>{children}</Focusable>
+  const inert = !reason || Boolean((children.props as { disabled?: boolean }).disabled);
+  return <TooltipTrigger isDisabled={inert}>
+    <Focusable isDisabled={inert}>{children}</Focusable>
     <Tooltip size="md">{reason}</Tooltip>
   </TooltipTrigger>;
 }

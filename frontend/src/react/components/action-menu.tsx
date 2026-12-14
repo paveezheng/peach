@@ -4,6 +4,7 @@ import {
   type MenuItemProps, type PopoverProps,
 } from 'react-aria-components';
 import { MENU_ITEM, MENU_ITEM_ACTIVE, MENU_ITEMS_CONTAINER, MENU_POPOVER_SURFACE } from '@/components/base/dropdown/menu-styles';
+import { Tooltip, TooltipTrigger } from '@/components/base/tooltip/tooltip';
 import { cx } from '@/utils/cx';
 import { useMovingSurface } from './use-moving-surface';
 
@@ -12,11 +13,14 @@ import { useMovingSurface } from './use-moving-surface';
  *  React Aria 的 `MenuTrigger` + `Menu` 给 menuitem 语义、方向键、首字母跳转、Esc 与焦点归还；
  *  面板与行取上游 `menu-styles`，与作品右键菜单同一套。触发键可以是 BoardUI `Button` 或原生按钮，
  *  经 `Pressable` 接上开合；`isOpen` 受控时由 `onOpenChange` 决定这次能不能打开。
+ *  `triggerTooltip` 给不可用等场景在触发键上挂悬停与聚焦提示，不增加外层 DOM 节点。
  *  指针悬停沿用短菜单的滑动面；分了组的菜单由每个 `ActionMenuSection` 各自带一块（`surface={false}`）。 */
 export function ActionMenu({
-  trigger, label, isOpen, onOpenChange, placement = 'bottom end', panelClassName, className, surface = true, children,
+  trigger, triggerTooltip, label, isOpen, onOpenChange, placement = 'bottom end', panelClassName, className, surface = true, children,
 }: {
   trigger: ReactElement<DOMAttributes<HTMLButtonElement>, string>;
+  /** 挂在触发键上的 BoardUI Tooltip，例如已有后台任务占用时说明原因。 */
+  triggerTooltip?: ReactNode;
   label: string;
   isOpen?: boolean;
   onOpenChange?(open: boolean): void;
@@ -30,7 +34,10 @@ export function ActionMenu({
 }) {
   const host = useMovingSurface('hover');
   return <MenuTrigger isOpen={isOpen} onOpenChange={onOpenChange}>
-    <Pressable>{trigger}</Pressable>
+    <TooltipTrigger isDisabled={!triggerTooltip || isOpen}>
+      <Pressable>{trigger}</Pressable>
+      <Tooltip size="md">{triggerTooltip}</Tooltip>
+    </TooltipTrigger>
     <Popover placement={placement} offset={4} className={cx(panelClassName, MENU_POPOVER_SURFACE)}>
       <Menu ref={surface ? host : undefined} aria-label={label} className={cx(MENU_ITEMS_CONTAINER, className)}>
         {children}

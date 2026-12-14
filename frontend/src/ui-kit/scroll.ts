@@ -82,16 +82,27 @@ export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,e
   let start:{x:number;left:number;origin:readonly [number,number]|undefined}|null=null,moved=0,heldUntil=0,target=0,kicked=false,glide=0,glideAt=0,pos=0,pending=0;
   /* 值没变就不写：自动滚动每一帧都触发一次 `scroll`，同值重写属性照样让样式重算一遍。 */
   const mark=(key:string,value:string)=>{if(el.dataset[key]!==value)el.dataset[key]=value};
-  /* `overflow-x` 只在尺寸观察器回调里重新读：那一刻样式和布局刚算完，读它不触发重算。
-     滚动、滚轮里每次现读，会把上一次写进 `data-overflow-*` 弄脏的整棵样式树当场重算一遍。 */
-  let overflowX='';
+  /* `overflow-x` 与可滚宽度只在尺寸或直接子元素变化时重新读：自动滚动每帧都会发 `scroll`，
+     滚帧里只读 `scrollLeft` 对照缓存上限，不反复读取 `scrollWidth`/`clientWidth` 触发整树重排。 */
+  let overflowX='',maxScroll=-1;
   const scrollable=()=>{if(!overflowX)overflowX=getComputedStyle(el).overflowX;return ['auto','scroll','hidden'].includes(overflowX)};
-  const update=()=>{if(options.fade){const active=scrollable();mark('overflowLeft',String(active&&el.scrollLeft>1));mark('overflowRight',String(active&&el.scrollLeft+el.clientWidth<el.scrollWidth-1))}};
-  /* 滚动事件一帧可能来好几次，渐隐标记合到下一帧写一次。 */
-  let marking=0;
-  const scheduleUpdate=()=>{if(!marking)marking=requestAnimationFrame(()=>{marking=0;update()})};
+  const update=(remeasure=false)=>{
+    if(remeasure){overflowX='';maxScroll=-1}
+    if(!options.fade)return;
+    const active=scrollable();
+    if(maxScroll<0)maxScroll=el.scrollWidth-el.clientWidth;
+    const left=el.scrollLeft;
+    mark('overflowLeft',String(active&&left>1));
+    mark('overflowRight',String(active&&left<maxScroll-1));
+  };
+  /* 滚动、尺寸与直接子元素变化合到下一帧写一次，不在 ResizeObserver 回调里同步读写布局。 */
+  let marking=0,dirty=false;
+  const scheduleUpdate=(remeasure=false)=>{
+    if(remeasure)dirty=true;
+    if(!marking)marking=requestAnimationFrame(()=>{const refresh=dirty;marking=0;dirty=false;update(refresh)});
+  };
   const listen=(target:EventTarget,event:string,handler:(event:any)=>void,extra={})=>target.addEventListener(event,handler,{...extra,signal:abort.signal});
-  listen(el,'scroll',scheduleUpdate,{passive:true});
+  listen(el,'scroll',()=>scheduleUpdate(false),{passive:true});
   const kick=(delta:number)=>{if(options.elastic&&!kicked){kicked=true;bounce.kick(delta)}};
   const stopGlide=()=>{cancelAnimationFrame(glide);glide=0;pending=0};
   /* 位置自己记一份小数：一帧只走零点几个像素时，`scrollLeft` 读回来是取整后的值。
@@ -161,17 +172,22 @@ export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,e
   listen(el,'dragstart',event=>{if(start)event.preventDefault()});
   listen(el,'keydown',()=>{moved=0});
   listen(el,'click',event=>{if(moved>6){event.stopPropagation();event.preventDefault();moved=0}},{capture:true});
-  /* 尺寸观察器第一次回调就在本帧布局之后，初次的渐隐标记也由它写：挂上的那一刻页面多半
-     刚插完一批节点，当场量会把整棵样式树提前重算一遍。内容增删时重挂观察器，新挂上的
-     子元素会再回调一次；只删不增的那种由下一帧补写。 */
-  const resize=new ResizeObserver(()=>{overflowX='';update()});
-  const observe=()=>{resize.observe(el);for(const child of el.children)resize.observe(child)};
-  const contents=new MutationObserver(()=>{resize.disconnect();observe();scheduleUpdate()});
-  contents.observe(el,{childList:true,characterData:true,subtree:true});observe();
-  // 外面手动叫的重算（换了版式、改了内容）连 `overflow-x` 一起重读。
-  const control={options,update(){overflowX='';update()},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;resize.disconnect();contents.disconnect();horizontalControls.delete(el);delete el.dataset.scrollGesture;delete el.dataset.rectanglePan;if(start)delete document.documentElement.dataset.dragScrolling;if(!horizontalControls.size){horizontalCleanup?.disconnect();horizontalCleanup=null}}};
+  /* 尺寸变化合到下一帧统一重算；直接子元素按增删增量绑定观察，不因内部文字跳动反复整批断开重挂。 */
+  const decorative='.ovtrack,.ui-ov-edges,[data-glass-drift],[data-glass-backdrop],[data-glass-refract],[data-view-glide],[data-sidebar-glide]';
+  const resize=new ResizeObserver(()=>scheduleUpdate(true));
+  const observed=new Set<Element>();
+  const syncObserved=()=>{
+    const next=new Set<Element>([...el.children].filter(child=>!child.matches(decorative)));
+    for(const child of observed)if(!next.has(child)){resize.unobserve(child);observed.delete(child)}
+    for(const child of next)if(!observed.has(child)){resize.observe(child);observed.add(child)}
+  };
+  resize.observe(el);syncObserved();
+  const contents=new MutationObserver(()=>{syncObserved();scheduleUpdate(true)});
+  contents.observe(el,{childList:true});
+  // 外面手动叫的重算（换了版式、改了内容）连 `overflow-x` 与宽度缓存一起重读。
+  const control={options,update(){update(true)},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;dirty=false;resize.disconnect();observed.clear();contents.disconnect();horizontalControls.delete(el);delete el.dataset.scrollGesture;delete el.dataset.rectanglePan;if(start)delete document.documentElement.dataset.dragScrolling;if(!horizontalControls.size){horizontalCleanup?.disconnect();horizontalCleanup=null}}};
   horizontalControls.set(el,control);
-  if(!horizontalCleanup){horizontalCleanup=new MutationObserver(()=>{for(const [node,item] of horizontalControls)if(!node.isConnected)item.destroy()});horizontalCleanup.observe(document.body,{childList:true,subtree:true})}
+  if(!horizontalCleanup){horizontalCleanup=new MutationObserver(records=>{if(!records.some(record=>record.removedNodes.length))return;for(const [node,item] of horizontalControls)if(!node.isConnected)item.destroy()});horizontalCleanup.observe(document.body,{childList:true,subtree:true})}
   return control;
 }
 
@@ -395,7 +411,7 @@ export function wireOverlayScrollbars(root:ParentNode=document,subtree=true):voi
   // 样式读取与轨道挂载分两段，避免每插入一条轨道就重新计算后面所有节点的样式。
   const candidates=nodes.flatMap<{el:HTMLElement;axes:readonly ('x'|'y')[];position?:string}>(el=>{
     if(!(el instanceof HTMLElement)||el===document.body||el===document.documentElement
-      ||el.closest('.ovtrack,.ui-ov-edges'))return [];
+      ||el.closest('.ovtrack,.ui-ov-edges,[data-glass-drift],[data-glass-backdrop],[data-glass-refract],[data-view-glide],[data-sidebar-glide]'))return [];
     if(el.closest('[data-skeleton],[data-skeleton-tier]')){detachOverlayScrollbar(el);return []}
     if(el.closest('[inert]'))return [];
     const horizontalGesture=gesture(el),axes=horizontalGesture?['y'] as const:['y','x'] as const;
@@ -412,7 +428,7 @@ export function wireOverlayScrollbars(root:ParentNode=document,subtree=true):voi
 export function observeScrollRegions(root:HTMLElement=document.body):()=>void{
   let frame=0;
   const pending=new Map<HTMLElement,boolean>();
-  const decorative=(node:Element)=>!!node.closest('.ovtrack,.ui-ov-edges');
+  const decorative=(node:Element)=>!!node.closest('.ovtrack,.ui-ov-edges,[data-glass-drift],[data-glass-backdrop],[data-glass-refract],[data-view-glide],[data-sidebar-glide]');
   const flush=()=>{
     frame=0;
     const trees=[...pending].filter(([node])=>node.isConnected);
@@ -430,6 +446,15 @@ export function observeScrollRegions(root:HTMLElement=document.body):()=>void{
       if(record.type==='attributes'){
         if(record.target instanceof HTMLElement){
           if(record.attributeName==='data-theater')refreshOverlayScrollbars(record.target);
+          /* `document.body` 的类名切换（例如滚动越过 8px 挂 `board-scrolled`、抽屉开合）不改变子孙 overflow，
+             跳过整树 `querySelectorAll('*') + getComputedStyle` 重扫。已接管的锚定菜单开合只需刷新自身轨道。 */
+          if(record.target===document.body&&record.attributeName==='class')continue;
+          if(record.attributeName==='hidden'&&record.target.hidden)continue;
+          if(record.attributeName==='class'&&record.target.classList.contains('leaving'))continue;
+          if(record.target.matches('.board-library-menu,.board-glow-menu')&&record.target.dataset.overlayScrollbar==='true'){
+            if(record.attributeName==='hidden')refreshOverlayScrollbars(record.target);
+            continue;
+          }
           queue(record.target,record.attributeName!=='style');
         }
       }else{

@@ -62,3 +62,140 @@ it('侧栏原生节点复位、自建节点清退，交给组件的头尾接口�
   expect(document.querySelectorAll('#boardLibraryMenu')).toHaveLength(1);
   effects.applicationEffects.dispose();
 });
+
+it('Chromium 光学玻璃走兄弟合成与单叶圆钮、共享滤镜池、响应高对比并防过渡尾帧回退竞态', async () => {
+  probes.menus.mockClear(); probes.paintGlow.mockClear(); probes.preferences.sidebarChrome = null;
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/134.0.0.0');
+  const fakeContext = {
+    createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: vi.fn(),
+  };
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(fakeContext as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,AA==');
+  const idleQueue: IdleRequestCallback[] = [];
+  vi.stubGlobal('requestIdleCallback', (cb: IdleRequestCallback) => idleQueue.push(cb));
+  vi.stubGlobal('cancelIdleCallback', () => { idleQueue.length = 0 });
+  const flushIdle = () => {
+    while (idleQueue.length) idleQueue.shift()!({ didTimeout: false, timeRemaining: () => 16 });
+  };
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  const flushFrames = () => {
+    while (frames.length) frames.shift()!(0);
+  };
+  const mediaListeners = new Set<() => void>();
+  let contrastMore = false;
+  vi.stubGlobal('matchMedia', () => ({
+    get matches() { return contrastMore; },
+    addEventListener: (_type: string, fn: () => void) => mediaListeners.add(fn),
+    removeEventListener: (_type: string, fn: () => void) => mediaListeners.delete(fn),
+  }));
+  const resizeCallbacks = new Map<Element, ResizeObserverCallback>();
+  class StubResizeObserver {
+    #cb: ResizeObserverCallback;
+    constructor(cb: ResizeObserverCallback) { this.#cb = cb; }
+    observe = vi.fn((el: Element) => { resizeCallbacks.set(el, this.#cb); });
+    unobserve = vi.fn((el: Element) => { resizeCallbacks.delete(el); });
+    disconnect = vi.fn();
+  }
+  vi.stubGlobal('ResizeObserver', StubResizeObserver);
+
+  document.body.innerHTML = [
+    '<header class="top">',
+    '<a id="brandHome"><span class="mark"></span><h1>原品牌</h1></a>',
+    '<button class="ib" id="filterBtn"></button>',
+    '<button class="ib" id="btnA"><span data-glass-refract></span></button>',
+    '<button class="ib" id="btnB"><span data-glass-refract></span></button>',
+    '<button class="ib" id="settingsBtn"></button>',
+    '</header>',
+    '<aside id="drawer" data-sidebar-drawer><div id="drawerScroll"><div data-sidebar-head></div></div></aside>',
+    '<nav data-settings-nav data-glass-pane></nav>',
+    '<main id="main"></main>',
+  ].join('');
+  const setBox = (el: HTMLElement, w: number, h: number) => {
+    Object.defineProperty(el, 'clientWidth', { configurable: true, value: w });
+    Object.defineProperty(el, 'clientHeight', { configurable: true, value: h });
+  };
+  const btnA = document.getElementById('btnA')!;
+  const btnB = document.getElementById('btnB')!;
+  const drawer = document.getElementById('drawer')!;
+  const settingsNav = document.querySelector<HTMLElement>('[data-settings-nav]')!;
+  setBox(btnA, 40, 40); setBox(btnB, 40, 40); setBox(drawer, 260, 800); setBox(settingsNav, 220, 500);
+
+  const effects = await import('../src/application/effects');
+  effects.renewApplicationEffects();
+  const chrome = await import('../src/application/chrome.js');
+  chrome.installChrome25();
+  flushIdle();
+
+  const refractA = btnA.querySelector<HTMLElement>(':scope > [data-glass-refract]')!;
+  const refractB = btnB.querySelector<HTMLElement>(':scope > [data-glass-refract]')!;
+  const drawerBackdrop = drawer.querySelector<HTMLElement>(':scope > [data-glass-backdrop]')!;
+  const drawerRefract = drawer.querySelector<HTMLElement>(':scope > [data-glass-refract]')!;
+
+  // 顶栏 40×40 圆钮走 single 单叶模式（无额外 backdrop 子层），两枚同尺寸共享一枚 <filter>。
+  expect(btnA.dataset.opticSurface).toBe('single');
+  expect(btnA.querySelector(':scope > [data-glass-backdrop]')).toBeNull();
+  expect(refractA.dataset.active).toBe('true');
+  expect(refractA.style.getPropertyValue('--glass-refract')).toMatch(/^blur\(14px\) url\("#peach-optic-\d+"\) saturate\(160%\) var\(--glass-lume\)$/);
+  expect(refractB.style.getPropertyValue('--glass-refract')).toBe(refractA.style.getPropertyValue('--glass-refract'));
+
+  // 大面积抽屉走 sibling 兄弟合成模式：backdrop 纯模糊 + refract 单次折射。
+  expect(drawer.dataset.opticSurface).toBe('sibling');
+  expect(drawer.style.getPropertyValue('--glass-optic')).toBe('blur(14px)');
+  expect(drawerBackdrop.dataset.active).toBe('true');
+  expect(drawerRefract.dataset.active).toBe('true');
+  expect(drawerRefract.style.getPropertyValue('--glass-refract')).toMatch(/^url\("#peach-optic-\d+"\)$/);
+
+  // 滚动导航宿主保留内联滤镜写法，确保弹层样式一致。
+  expect(settingsNav.style.getPropertyValue('--glass-optic')).toMatch(/^blur\(14px\) url\("#peach-optic-\d+"\)$/);
+  expect(document.querySelectorAll('defs > filter').length).toBe(3);
+
+  // 回归：侧栏收起过渡最后一帧 RO 排队的 fallback rAF 绝不能在 transitionend 补画后抹掉终态 60px 贴图。
+  const runEvent = new Event('transitionrun', { bubbles: true });
+  Object.defineProperty(runEvent, 'propertyName', { value: 'width' });
+  drawer.dispatchEvent(runEvent);
+  expect(drawerRefract.dataset.active).toBeUndefined();
+  // 模拟过渡尾帧 RO 回调在 transitionend 前触发。
+  setBox(drawer, 60, 800);
+  resizeCallbacks.get(drawer)?.([], {} as ResizeObserver);
+  const endEvent = new Event('transitionend', { bubbles: true });
+  Object.defineProperty(endEvent, 'propertyName', { value: 'width' });
+  drawer.dispatchEvent(endEvent);
+  flushFrames();
+  expect(drawerRefract.dataset.active).toBe('true');
+  const settledId = /#(peach-optic-\d+)/.exec(drawerRefract.style.getPropertyValue('--glass-refract'))?.[1];
+  expect(document.getElementById(settledId || '')?.querySelector('feImage')?.getAttribute('width')).toBe('60');
+
+  // 顶栏焦点属性替代 `html:has(.top :focus)`。
+  btnA.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+  expect(document.documentElement.hasAttribute('data-top-focus')).toBe(true);
+  btnA.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: document.getElementById('main') }));
+  expect(document.documentElement.hasAttribute('data-top-focus')).toBe(false);
+
+  // 开启 prefers-contrast: more 后停用折射、卸掉兄弟合成标记并释放池中滤镜；关闭后自动恢复。
+  contrastMore = true;
+  mediaListeners.forEach(fn => fn());
+  expect(drawer.dataset.opticSurface).toBeUndefined();
+  expect(drawerBackdrop.dataset.active).toBeUndefined();
+  expect(refractA.dataset.active).toBeUndefined();
+  expect(drawerRefract.dataset.active).toBeUndefined();
+  expect(document.querySelectorAll('defs > filter').length).toBe(0);
+
+  contrastMore = false;
+  mediaListeners.forEach(fn => fn());
+  flushIdle();
+  expect(drawer.dataset.opticSurface).toBe('sibling');
+  expect(drawerBackdrop.dataset.active).toBe('true');
+  expect(refractA.dataset.active).toBe('true');
+  expect(drawerRefract.dataset.active).toBe('true');
+  expect(document.querySelectorAll('defs > filter').length).toBe(3);
+
+  effects.applicationEffects.dispose();
+  expect(drawer.querySelector(':scope > [data-glass-backdrop]')).toBeNull();
+  expect(drawer.querySelector(':scope > [data-glass-refract]')).toBeNull();
+  expect(drawer.dataset.opticSurface).toBeUndefined();
+  expect(refractA.dataset.active).toBeUndefined();
+  expect(btnA.style.getPropertyValue('--glass-optic')).toBe('');
+});

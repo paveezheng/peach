@@ -122,16 +122,15 @@ function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: nu
   const { sync } = glide;
 
   /* 抽屉开合（桌面上宽度在 60 与 260 之间过渡）、滚动层改尺寸、标题行里品牌挪进来，都只重量、
-     不动画；开合之后悬停的那一格不算数，回到当前项。 */
+     不动画；开合之后悬停的那一格不算数，回到当前项。尺寸观察与开合事件共用同一帧合并入口，
+     不在 ResizeObserver 回调里同步改动玻璃节点尺寸。 */
   useEffect(() => {
     const scroll = at.scroll, drawer = scroll.parentElement;
     const head = scroll.querySelector<HTMLElement>(':scope > [data-sidebar-head]');
-    const resize = new ResizeObserver(() => sync());
-    [drawer, scroll, head].forEach((node) => { if (node) resize.observe(node) });
-    /* 开合事件在点击回调里同步发出，那一刻整页样式刚因开合类名变脏，当场量就是一次整树重算；
-       挪到下一帧和尺寸观察器一起量。 */
     let frame = 0;
     const later = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; sync() }) };
+    const resize = new ResizeObserver(later);
+    [drawer, scroll, head].forEach((node) => { if (node) resize.observe(node) });
     document.addEventListener('board:sidebar', later);
     return () => { resize.disconnect(); cancelAnimationFrame(frame); document.removeEventListener('board:sidebar', later) };
   }, [at, sync]);

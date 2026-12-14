@@ -48,7 +48,8 @@ def q_result_updates(contract, args):
     except sqlite3.OperationalError:
         running, library_revision = [], None
     busy = bool(running)
-    versions = _throttled_versions(contract, busy)
+    throttling = busy or contract.is_idle_batch_active(time.monotonic())
+    versions = _throttled_versions(contract, throttling)
     if library_revision is not None:
         versions = {**versions, 'library_processing': library_revision}
     result = {"ok": True, "result_versions": versions,
@@ -98,24 +99,40 @@ RESULT_UPDATE_INTERVAL = 30.0
 
 
 def _throttled_versions(contract, busy: bool) -> dict:
-    """后台批处理期间，结果版本至多每 `RESULT_UPDATE_INTERVAL` 秒变一次。
+    """后台批处理或空闲队列运行期间，每个结果版本键独立至多每 `RESULT_UPDATE_INTERVAL` 秒变一次。
 
-    页面每两秒轮询一次，版本一变就让网格、资料页、统计整组重取；批处理每几秒提交一次、
-    每写一张图就改一次目录版本，页面就背靠背地重取。有任务在跑时先按住上一次下发的版本，
-    满间隔再放出最新的。前台写入（用户自己点的）之后立即放出；空闲时不节流。
+    页面周期轮询，版本一变就让对应页面组重取；批处理或空闲预生成连续提交时按住已变动键的上一次
+    下发值，满间隔再放出最新值，避免背靠背重取与 ADR-0146 回写二次风暴。各版本键独立计时，互不
+    牵连；前台写入（用户操作）以及批处理/空闲队列结束后立即放出最新值。
     """
     current = result_versions(contract)
     now = time.monotonic()
-    foreground = contract.foreground_generation
-    published = contract.published_versions
-    if (busy and published is not None and current != published[1]
-            and now - published[0] < RESULT_UPDATE_INTERVAL and foreground == published[2]):
-        return published[1]
-    if published is None or current != published[1]:
-        contract.published_versions = (now, current, foreground)
-    elif foreground != published[2]:
-        contract.published_versions = (published[0], current, foreground)
-    return current
+    with contract.cache_lock:
+        foreground = contract.foreground_generation
+        published = contract.published_versions
+        if published is None:
+            contract.published_versions = ({key: (now, value) for key, value in current.items()}, foreground)
+            return dict(current)
+        prev_entries, prev_foreground = published
+        immediate = (not busy) or (foreground != prev_foreground)
+        next_entries: dict[str, tuple[float, str]] = {}
+        emitted: dict[str, str] = {}
+        for key, value in current.items():
+            prev = prev_entries.get(key)
+            if prev is None:
+                next_entries[key] = (now, value)
+                emitted[key] = value
+            elif prev[1] == value:
+                next_entries[key] = prev
+                emitted[key] = value
+            elif immediate or now - prev[0] >= RESULT_UPDATE_INTERVAL:
+                next_entries[key] = (now, value)
+                emitted[key] = value
+            else:
+                next_entries[key] = prev
+                emitted[key] = prev[1]
+        contract.published_versions = (next_entries, foreground)
+        return emitted
 
 
 def q_tasks(contract, args):

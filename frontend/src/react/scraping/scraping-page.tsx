@@ -25,6 +25,7 @@ import { momentText } from '../activity/tasks';
 import { useBackgroundJob } from '../background-job';
 import type { ScrapingProps } from '../bundle';
 import { ActionSpinner } from '../components/action-spinner';
+import { DisabledReason } from '../components/disabled-reason';
 import { IssueRow } from '../components/issue-row';
 import { TaskProgress } from '../components/task-progress';
 import { activityKind } from '../../activity-kinds';
@@ -42,7 +43,7 @@ import { queryClient } from '../query';
 import {
   Disclosure, ErrorText, ExternalLink, Fact, FactList, Footer, Help, Rows, Section, Stack,
 } from '../settings/section';
-import { busyProps } from '../settings/use-action';
+import { actionStateProps, busyProps } from '../settings/use-action';
 import { CustomSources } from './custom-sources';
 import {
   AMANE_BRIDGE_CHECK_URL, AMANE_BRIDGE_KEY, AMANE_BRIDGE_REBUILD_URL, CHECK_ALL_KEY,
@@ -416,10 +417,17 @@ function CheckAllCard({ toast }: ScrapingProps) {
           : null}
       </Stack>
       <Footer status={finished ? t('manage:connectionCheck.lastChecked', { time: finished }) : undefined}>
-        {retryable ? <Button variant="secondary" disabled={running || start.isPending} onClick={() => start.mutate(true)}>
-          {t('manage:connectionCheck.retryFailed')}
-        </Button> : null}
-        <Button type="submit" disabled={!taskQuery.data} {...busyProps(running || start.isPending)}>{t('manage:connectionCheck.checkAll')}</Button>
+        {retryable ? <DisabledReason reason={running && !start.isPending ? t('shell:shared.taskRunning') : undefined}>
+          <Button variant="secondary" {...actionStateProps(start.isPending && start.variables === true, running || start.isPending)}
+            onClick={() => { if (!running && !start.isPending) start.mutate(true) }}>
+            {t('manage:connectionCheck.retryFailed')}
+          </Button>
+        </DisabledReason> : null}
+        <DisabledReason reason={running && !start.isPending ? t('shell:shared.taskRunning') : undefined}>
+          <Button type="submit" disabled={!taskQuery.data} {...actionStateProps(start.isPending && start.variables === false, running || start.isPending)}>
+            {t('manage:connectionCheck.checkAll')}
+          </Button>
+        </DisabledReason>
       </Footer>
     </Section>
   );
@@ -462,10 +470,12 @@ function CoverCard({ toast }: ScrapingProps) {
             <Input aria-label={t('manage:hdCover.codeLabel')} isRequired isDisabled={running} value={code} onChange={setCode}
               placeholder={t('manage:hdCover.codePlaceholder')} />
           </div>
-          <Button type="submit" disabled={!taskQuery.data || !code.trim()} leadingIcon={start.isPending ? ActionSpinner : undefined}
-            {...busyProps(running || start.isPending)}>
-            {t('manage:hdCover.fetchCover')}
-          </Button>
+          <DisabledReason reason={running && !start.isPending ? t('shell:shared.taskRunning') : undefined}>
+            <Button type="submit" disabled={!taskQuery.data || !code.trim()} leadingIcon={start.isPending ? ActionSpinner : undefined}
+              {...actionStateProps(start.isPending, running)}>
+              {t('manage:hdCover.fetchCover')}
+            </Button>
+          </DisabledReason>
         </div>
         {/* 这一趟要挨个问几家站点、还可能走代理，没有可数的总量，也不能编一个百分比出来。
             关掉页面它照样在跑，回来能接上，所以状态得留在页面上，而不是只让按钮转一下。 */}
@@ -531,14 +541,18 @@ function AmaneBridgeCard({ toast }: ScrapingProps) {
         {outcome?.status === 'complete' ? <Note tone="success">{codedText(outcome, 'result') || t('manage:amaneRuntime.rebuilt')}</Note> : null}
       </Stack>
       <Footer>
-        <Button variant="secondary" onClick={() => { if (!busy) check.mutate() }} {...busyProps(check.isPending)}>
-          {t('manage:amaneRuntime.checkUpstream')}
-        </Button>
-        <Button disabled={Boolean(data.problem)} onClick={() => { if (!busy) rebuild.mutate() }}
-          leadingIcon={rebuild.isPending ? ActionSpinner : undefined}
-          {...busyProps(running || rebuild.isPending)}>
-          {data.installed ? t('manage:amaneRuntime.reinstall') : t('manage:amaneRuntime.install')}
-        </Button>
+        <DisabledReason reason={running && !check.isPending ? t('shell:shared.taskRunning') : undefined}>
+          <Button variant="secondary" onClick={() => { if (!busy) check.mutate() }} {...actionStateProps(check.isPending, running || rebuild.isPending)}>
+            {t('manage:amaneRuntime.checkUpstream')}
+          </Button>
+        </DisabledReason>
+        <DisabledReason reason={running && !rebuild.isPending ? t('shell:shared.taskRunning') : undefined}>
+          <Button disabled={Boolean(data.problem)} onClick={() => { if (!busy) rebuild.mutate() }}
+            leadingIcon={rebuild.isPending ? ActionSpinner : undefined}
+            {...actionStateProps(rebuild.isPending, running || check.isPending)}>
+            {data.installed ? t('manage:amaneRuntime.reinstall') : t('manage:amaneRuntime.install')}
+          </Button>
+        </DisabledReason>
       </Footer>
     </Section>
   );

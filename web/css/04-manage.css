@@ -1,8 +1,9 @@
 /* 统计页 */
 .stats{padding:0 0 42px}
-#stats:has([data-ai-search-workspace]){padding-bottom:0}
-html:has(#stats:not([hidden]) [data-ai-search-workspace]){overscroll-behavior:none}
-#main:has(#stats:not([hidden]) [data-ai-search-workspace]){padding-bottom:12px}
+/* AI 搜索工作区在 `#stats` 可见时由 JS 同步到 `<html>` 属性，避免 `html:has(#stats:not([hidden]) …)` 让每次 `[hidden]` 切换重算整棵文档样式。 */
+html[data-ai-search-workspace-open]{overscroll-behavior:none}
+html[data-ai-search-workspace-open] #stats{padding-bottom:0}
+html[data-ai-search-workspace-open] #main{padding-bottom:12px}
 [data-ai-search-layout]{display:flex;gap:16px;min-width:0;min-height:28rem;height:calc(100dvh - var(--ai-workspace-top, calc(var(--topH) + 14px)) - 12px);overflow:hidden}
 [data-ai-search-pane],[data-ai-search-rail]{background:var(--color-background-secondary-default)}
 [data-ai-search-pane]{display:flex;min-width:0;min-height:0;flex:1;flex-direction:column}

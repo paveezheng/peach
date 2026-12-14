@@ -437,11 +437,28 @@ describe('扫描与采集控制', () => {
         const completion = page.locator('[data-library-completion]');
         await completion.getByText(/1 部暂无预览，当前任务结束后可单独补全/).waitFor();
         const complete = completion.getByRole('button', { name: '同步这些影片', exact: true });
+        const completeMore = completion.getByRole('button', { name: '更多同步方式', exact: true });
         assert.equal(await complete.getAttribute('aria-disabled'), 'true');
+        assert.equal(await complete.getAttribute('aria-busy'), null);
+        assert.equal(await completeMore.getAttribute('aria-disabled'), 'true');
+        assert.equal(await completeMore.getAttribute('aria-busy'), null);
+        assert.equal(await complete.evaluate((node) => getComputedStyle(node).cursor), 'not-allowed');
+        assert.equal(await completeMore.evaluate((node) => getComputedStyle(node).cursor), 'not-allowed');
+        if (!viewport.mobile) {
+          const tip = page.locator('[role="tooltip"]:not(#board-control-tooltip)');
+          await page.mouse.move(1, 1);
+          for (const target of [complete, completeMore]) {
+            await target.hover();
+            await tip.filter({ hasText: '当前的扫描与采集任务（由命令行或托盘发起）还没结束' }).waitFor();
+            await page.mouse.move(1, 1);
+            await tip.waitFor({ state: 'hidden' });
+          }
+        }
         const writesBefore = writes.length;
         await complete.dispatchEvent('click');
-        await completion.getByRole('button', { name: '更多同步方式', exact: true }).dispatchEvent('click');
-        assert.equal(await completion.getByRole('button', { name: '更多同步方式', exact: true }).getAttribute('aria-expanded'), 'false');
+        await page.locator('#toasts [data-sonner-toast]').filter({ hasText: '当前的扫描与采集任务' }).waitFor();
+        await completeMore.dispatchEvent('click');
+        assert.equal(await completeMore.getAttribute('aria-expanded'), 'false');
         assert.equal(writes.length, writesBefore, '运行期间不能追加或替换补全任务');
         await dock.getByRole('button', { name: '暂停', exact: true }).waitFor();
         await page.emulateMedia({ reducedMotion: 'no-preference' });

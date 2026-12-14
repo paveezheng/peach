@@ -334,6 +334,8 @@ describe('侧栏岛', () => {
       assert.equal(await page.locator('#drawer').evaluate(node => node.getBoundingClientRect().width), 320);
       assert.equal(await page.locator('#drawer').evaluate(node => (node as HTMLElement).style.getPropertyValue('--glass-optic')), 'blur(14px)',
         '拖宽时须使用覆盖整个侧栏的模糊面');
+      assert.equal(await page.locator('#drawer > [data-glass-refract]').evaluate(node => (node as HTMLElement).dataset.active ?? ''), '',
+        '拖宽时折射子层须暂停避免旧尺寸拉伸');
       await page.mouse.move(x + 83, y);
       assert.equal(await page.locator('#drawer').evaluate(node => node.getBoundingClientRect().width), 343);
       await page.mouse.move(x + 71, y);
@@ -341,8 +343,9 @@ describe('侧栏岛', () => {
       await page.waitForFunction(() => document.querySelector('#drawer')!.getBoundingClientRect().width === 320);
       await page.waitForFunction(() => {
         const drawer = document.querySelector<HTMLElement>('#drawer')!;
-        const id = /#(peach-optic-\d+)/.exec(drawer.style.getPropertyValue('--glass-optic'))?.[1];
-        return !!id && Number(document.getElementById(id)?.getAttribute('width')) === drawer.clientWidth;
+        const refract = drawer.querySelector<HTMLElement>(':scope > [data-glass-refract]');
+        const id = /#(peach-optic-\d+)/.exec(refract?.style.getPropertyValue('--glass-refract') || '')?.[1];
+        return refract?.dataset.active === 'true' && !!id && Number(document.getElementById(id)?.getAttribute('width')) === drawer.clientWidth;
       });
       await page.reload({ waitUntil: 'load' });
       await handle.waitFor();

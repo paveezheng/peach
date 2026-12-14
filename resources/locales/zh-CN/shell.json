@@ -877,6 +877,7 @@
     "series": "系列",
     "sort": "排序",
     "studios": "厂牌",
+    "taskRunning": "当前任务还没结束，结束后可再次开始",
     "trash": "回收站",
     "undo": "撤销",
     "untitledLibrary": "未命名媒体库",

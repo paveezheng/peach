@@ -116,7 +116,6 @@ export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: S
   const version = useSyncExternalStore(store.subscribe, store.version);
   const rows = useRef<HTMLDivElement | null>(null);
   const pane = useRef<HTMLSpanElement | null>(null);
-  const [opened, setOpened] = useState(0);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -164,21 +163,23 @@ export function LibraryMenu({ chrome, store }: { chrome: SidebarChrome; store: S
     if (mark) mark.innerHTML = markHtml(shown.glyph);
   }, [chrome, shown?.name, shown?.glyph]);
 
-  /* 弹层打开时焦点落到第一行，玻璃按这一刻量得到的尺寸落位（收着时量不到，玻璃先收起来）。 */
+  /* 指到哪一行玻璃就滑到哪一行，离开这一列滑回当前那一个；`aria-pressed` 全程不动，移过去不是选中。
+     同侧栏导航与筛选条是同一块玻璃、同一段位移。 */
+  const glide = useViewGlide(pane, rows, 'button[aria-pressed="true"]', `${version}:${choices?.length ?? 0}`, { axis: 'y' });
+  const glideSyncRef = useRef(glide.sync);
+  glideSyncRef.current = glide.sync;
+
+  /* 弹层打开时焦点落到第一行，玻璃直接按当前量得的尺寸落位，不通过 state 触发弹层重渲染。 */
   useEffect(() => {
     const menu = chrome.libraryMenu;
     const toggled = (event: Event) => {
       if ((event as ToggleEvent).newState !== 'open') return;
-      menu.querySelector<HTMLElement>('button')?.focus();
-      setOpened(count => count + 1);
+      menu.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+      glideSyncRef.current();
     };
     menu.addEventListener('toggle', toggled);
     return () => menu.removeEventListener('toggle', toggled);
   }, [chrome]);
-
-  /* 指到哪一行玻璃就滑到哪一行，离开这一列滑回当前那一个；`aria-pressed` 全程不动，移过去不是选中。
-     同侧栏导航与筛选条是同一块玻璃、同一段位移。 */
-  const glide = useViewGlide(pane, rows, 'button[aria-pressed="true"]', `${opened}:${version}:${choices?.length ?? 0}`, { axis: 'y' });
 
   const pick = (choice: Choice) => {
     sessionStorage.setItem('peach.library', choice.id);

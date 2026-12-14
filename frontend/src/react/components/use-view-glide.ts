@@ -24,6 +24,10 @@ type Axis = 'x' | 'y';
 const sameBox = (first: Box, second: Box) =>
   (['x', 'y', 'w', 'h'] as const).every((side) => first[side] === second[side]);
 
+/* 装饰与覆盖层不参与落点布局；把它们绑进 ResizeObserver 会把覆盖滚动条／滑动玻璃自身的
+   尺寸写回卷进同帧观察循环。 */
+const GLIDE_DECORATIVE = '.ovtrack,.ui-ov-edges,[data-view-glide],[data-sidebar-glide],[data-glass-drift],[data-glass-backdrop],[data-glass-refract]';
+
 function geometry(pill: HTMLElement, host: HTMLElement, axis: Axis): Box | null {
   if (!host.contains(pill)) return null;
   let x = 0;
@@ -76,8 +80,11 @@ export function useViewGlide(
     const from = glass.hidden ? null : last.current;
     glass.hidden = false;
     last.current = box;
-    /* 同一落点在切页取数时可重复上报，保留它正在完成的位移。 */
-    if (animate && from && sameBox(from, box)) return;
+    /* 同一落点在切页取数或重测时可重复上报：保留正在完成的位移，避免无变化写回。 */
+    if (from && sameBox(from, box)) {
+      if (!animate) cancelGlide(glass);
+      return;
+    }
     moveGlidePane(glass, animate ? from : null, box, axis);
   }, [pane, row, pressed, axis]);
 
@@ -90,9 +97,11 @@ export function useViewGlide(
     placed.current = true;
   }, [place, key]);
 
-  /* 横滚、改尺寸只重量。滚动事件不冒泡，所以在浮层根上按捕获阶段接住这一排里任何一层的滚动。 */
+  /* 横滚、改尺寸只重量。观察器按组件生命周期保持一份，不随 `key` 每次拆建；
+     条件挂载的控件组在 `key` 变化时增量补齐观察目标。 */
+  const syncTargetsRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    const host = pane.current?.parentElement;
+    let listenedHost: HTMLElement | null = null;
     let frame = 0;
     /* 正在滑的那一段不撤：跑完再量一次，落到那一刻的位置上。 */
     const remeasure = () => {
@@ -105,37 +114,47 @@ export function useViewGlide(
       const line = row.current;
       if (!line || (event.target instanceof Node && event.target.contains(line))) remeasure();
     };
-    const resized = () => place(null, false);
-    host?.addEventListener('scroll', scrolled, { capture: true, passive: true });
-    addEventListener('resize', resized, { passive: true });
-    /* 浮层可以随页面收起，也可以在取数后补进另一组控件。尺寸恢复与相邻组变宽都会改变落点。 */
-    const observer = new ResizeObserver(() => {
+    /* 浮层可以随页面收起，也可以在取数后补进另一组控件。尺寸恢复与相邻组变宽都会改变落点；
+       观察回调只排一帧，不在 ResizeObserver 回调里同步读样式与布局。 */
+    const observer = new ResizeObserver(remeasure);
+    const observed = new Set<Element>();
+    const syncTargets = () => {
+      const currentPane = pane.current;
+      const host = currentPane?.parentElement ?? null;
+      if (host !== listenedHost) {
+        listenedHost?.removeEventListener('scroll', scrolled, { capture: true });
+        listenedHost = host;
+        listenedHost?.addEventListener('scroll', scrolled, { capture: true, passive: true });
+      }
+      const next = new Set<Element>();
       const line = row.current;
-      const active = line?.offsetWidth ? line.querySelector<HTMLElement>(pressed) : null;
-      const box = active && host ? geometry(active, host, axis) : null;
-      const previous = last.current;
-      if (!box || !previous || !sameBox(box, previous)) {
-        remeasure();
-      }
-    });
-    const line = row.current;
-    if (line && host) {
-      observer.observe(line);
-      for (let node = line.parentElement; node; node = node.parentElement) {
-        observer.observe(node);
-        for (const child of node.children) {
-          if (!child.hasAttribute('data-view-glide')) observer.observe(child);
+      if (line && host) {
+        next.add(line);
+        for (let node = line.parentElement; node; node = node.parentElement) {
+          next.add(node);
+          for (const child of node.children) {
+            if (child !== currentPane && !child.matches(GLIDE_DECORATIVE)) next.add(child);
+          }
+          if (node === host) break;
         }
-        if (node === host) break;
       }
-    }
-    return () => {
-      observer.disconnect();
-      cancelAnimationFrame(frame);
-      host?.removeEventListener('scroll', scrolled, { capture: true });
-      removeEventListener('resize', resized);
+      for (const node of observed) if (!next.has(node)) { observer.unobserve(node); observed.delete(node) }
+      for (const node of next) if (!observed.has(node)) { observer.observe(node); observed.add(node) }
     };
-  }, [pane, row, place, key]);
+    syncTargetsRef.current = syncTargets;
+    syncTargets();
+    addEventListener('resize', remeasure, { passive: true });
+    return () => {
+      syncTargetsRef.current = null;
+      observer.disconnect();
+      observed.clear();
+      cancelAnimationFrame(frame);
+      listenedHost?.removeEventListener('scroll', scrolled, { capture: true });
+      removeEventListener('resize', remeasure);
+    };
+  }, [pane, row, place]);
+
+  useEffect(() => { syncTargetsRef.current?.() }, [key]);
 
   const hover = useCallback((event: PointerEvent<HTMLElement>) => {
     if (event.pointerType !== 'touch') place(event.currentTarget, true);

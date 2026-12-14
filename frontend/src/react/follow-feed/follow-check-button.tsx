@@ -3,8 +3,9 @@ import { Button } from '@/components/base/buttons/button';
 import { errorMessage } from '../../api';
 import { useBackgroundJob } from '../background-job';
 import { queryClient } from '../query';
+import { DisabledReason } from '../components/disabled-reason';
 import { Note } from '../components/note';
-import { busyProps } from '../settings/busy-props';
+import { actionStateProps } from '../settings/busy-props';
 import { fetchCheckJob, FOLLOW_CHECK_KEY, reloadFollowManage, startCheck, type CheckJob } from '../follow-manage/follow-manage';
 import { validCheckSources } from './follow-check';
 import { jobText } from '../../core/server-text';
@@ -28,13 +29,16 @@ export function FollowCheckButton({ sources, report }: { sources: readonly numbe
       report(result);
     },
   });
-  const busy = running || start.isPending;
+  const starting = start.isPending;
+  const blocked = starting || running;
   return <div className="flex min-w-0 flex-col gap-2">
-    <Button size="small" disabled={!ids.length} {...busyProps(busy)} onClick={() => {
-      if (!ids.length || busy) return;
-      setFailure('');
-      start.mutate(ids);
-    }}>{t('follow:followCheck.checkUpdates')}</Button>
+    <DisabledReason reason={running && !starting ? t('shell:shared.taskRunning') : undefined}>
+      <Button size="small" disabled={!ids.length} {...actionStateProps(starting, running)} onClick={() => {
+        if (!ids.length || blocked) return;
+        setFailure('');
+        start.mutate(ids);
+      }}>{t('follow:followCheck.checkUpdates')}</Button>
+    </DisabledReason>
     {failure ? <Note tone="error">{failure}</Note> : null}
   </div>;
 }

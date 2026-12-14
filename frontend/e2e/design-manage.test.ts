@@ -790,13 +790,14 @@ describe('设计决定：数据管理、索引页与资料页头', () => {
       const faces = await opened.page.evaluate(() => {
         const frame = document.querySelector('#stats [data-duplicates-frame]')!;
         const glass = getComputedStyle(frame);
+        const backdrop = getComputedStyle(frame.querySelector(':scope > [data-glass-backdrop][data-active]') ?? frame);
         const group = document.querySelector('#stats section[aria-label="DUPE-002"]')!;
         const head = group.firstElementChild!;
         const card = getComputedStyle(group);
         const header = getComputedStyle(head);
         const code = getComputedStyle(head.querySelector('b')!);
         return {
-          glass: { filter: glass.backdropFilter, padding: glass.padding,
+          glass: { filter: backdrop.backdropFilter, padding: glass.padding,
             rows: [...frame.querySelectorAll('[data-filter-row]')].map((row) => [(row as HTMLElement).dataset.filterRow,
               Math.round(row.getBoundingClientRect().height)]) },
           card: { radius: card.borderRadius, overflow: card.overflow, face: card.backgroundColor },

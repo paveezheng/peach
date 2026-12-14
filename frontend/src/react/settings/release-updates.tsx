@@ -12,6 +12,7 @@ import { apiGet, apiSend, errorMessage } from '../../api';
 import { checkClientUpdates, useClientUpdates } from '../client-updates';
 import { codedText, jobText, serverLabel, serverText } from '../../core/server-text';
 import type { ReleaseNotes, ReleaseState, UpdateJob } from '../bundle';
+import { DisabledReason } from '../components/disabled-reason';
 import { Note } from '../components/note';
 import { CommandBlock } from '../components/code-block';
 import { AnimatedNumber } from '../components/animated-number';
@@ -20,7 +21,7 @@ import { StatusLabel } from '../components/status-label';
 import { DockerUpdateProgress, useDockerUpdate } from './docker-update';
 import { RELEASE_NOTICE_EVENT } from '../release-notice';
 import { CommandSteps, Disclosure, ErrorText, ExternalLink, Fact, FactList, Footer, Help, Section, Stack } from './section';
-import { busyProps, useAction } from './use-action';
+import { actionStateProps, busyProps, useAction } from './use-action';
 import { useCheckReceipt } from './use-check-receipt';
 import { interfaceLanguage, joinList, t } from '../../i18n';
 
@@ -220,10 +221,15 @@ export function ReleaseUpdates({ initial, initialJob }: { initial: ReleaseState;
         {container.job.state === 'done'
           ? <Button variant="primary" onClick={() => window.location.reload()}>{t('settings:releaseUpdates.refreshPage')}</Button>
           : oneClick
-            ? <Button variant="primary" onClick={confirmDockerUpdate} {...busyProps(rebuilding || container.busy)}>{t('settings:releaseUpdates.oneClickUpdate')}</Button>
+            ? <DisabledReason reason={rebuilding && !container.busy ? t('shell:shared.taskRunning') : undefined}>
+                <Button variant="primary" onClick={() => { if (!rebuilding && !container.busy) confirmDockerUpdate() }}
+                  {...actionStateProps(container.busy, rebuilding)}>{t('settings:releaseUpdates.oneClickUpdate')}</Button>
+              </DisabledReason>
             : null}
         {data.state === 'available' && data.in_app_update && job.state !== 'ready'
-          ? <Button variant="primary" onClick={download} {...busyProps(running || action.busy === 'download')}>{t('settings:releaseUpdates.downloadAndInstall')}</Button>
+          ? <DisabledReason reason={running && action.busy !== 'download' ? t('shell:shared.taskRunning') : undefined}>
+              <Button variant="primary" onClick={download} {...actionStateProps(action.busy === 'download', running)}>{t('settings:releaseUpdates.downloadAndInstall')}</Button>
+            </DisabledReason>
           : data.state === 'available' && testBuild && data.asset_url
             ? <ButtonLink variant="primary" href={data.asset_url}>{t('settings:releaseUpdates.downloadNewVersion')}</ButtonLink>
             : null}

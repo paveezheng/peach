@@ -76,10 +76,12 @@ export function BulkToolbar(props: BulkToolbarProps) {
     if (!states || !controls || !statusLine || !frame) return;
     const measure = () => setJoinedRows(controls.offsetHeight > 0
       && Math.abs(statusLine.getBoundingClientRect().top - controls.getBoundingClientRect().top) < 1);
-    const observer = new ResizeObserver(measure);
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
+    const observer = new ResizeObserver(schedule);
     for (const element of [frame, states, controls]) observer.observe(element);
     measure();
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect() };
   }, []);
 
   const toggleAll = () => {

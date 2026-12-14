@@ -27,6 +27,7 @@ type HoverCard = HTMLElement & { _stopHover?: () => void; _hoverEvents?: AbortCo
 type HoverVideo = HTMLVideoElement & { _hop?: ReturnType<typeof setInterval> };
 
 const HOVER_CARDS = '.card,[data-media-card],[data-mix-card]';
+const activeHoverCards = new Set<HoverCard>();
 
 let config: HoverPreviewConfig = { selecting: () => false, censored: () => false, delaySeconds: () => 0 };
 const disabled = () => config.enabled?.() === false;
@@ -37,22 +38,41 @@ export function configureHoverPreview(next: HoverPreviewConfig): void {
 
 const scrolling = () => !!(window as Window & { __scrolling?: unknown }).__scrolling;
 
-/** 收掉 `root` 下所有悬停预览，`except` 那张卡留着。 */
+/** 收掉 `root` 下所有悬停预览，`except` 那张卡留着。无活动预览时按实时类索引 O(1) 返回，避免滚动全树扫描。 */
 export function releaseHoverPreviews(root: ParentNode | null = document, except: Element | null = null): void {
-  if (!root || !root.querySelectorAll) return;
-  root.querySelectorAll<HoverCard>(HOVER_CARDS).forEach(card => {
-    if (card !== except && card._stopHover) card._stopHover();
-  });
-  root.querySelectorAll<HoverVideo>('video.hv').forEach(v => {
-    if (v.closest(HOVER_CARDS) === except) return;
-    if (v._hop) clearInterval(v._hop); v.pause(); v.removeAttribute('src'); v.load(); v.remove();
-  });
+  if (!root) return;
+  if (activeHoverCards.size) {
+    for (const card of [...activeHoverCards]) {
+      if (card === except) continue;
+      if (root === document || (root instanceof Node && root.contains(card))) {
+        card._stopHover?.();
+      }
+    }
+  }
+  const withByClass = root as ParentNode & { getElementsByClassName?: (name: string) => HTMLCollectionOf<Element> };
+  const videos = withByClass.getElementsByClassName
+    ? withByClass.getElementsByClassName('hv')
+    : root.querySelectorAll?.('video.hv');
+  if (videos?.length) {
+    for (const node of [...videos]) {
+      if (node.tagName !== 'VIDEO') continue;
+      const v = node as HoverVideo;
+      if (v.closest(HOVER_CARDS) === except) continue;
+      if (v._hop) clearInterval(v._hop); v.pause(); v.removeAttribute('src'); v.load(); v.remove();
+    }
+  }
   // 远端源那一层和视频同样要兜一遍：卡片被重画过的话，旧元素上的 `_stopHover`
   // 已经跟着旧 DOM 走了，只靠上面那轮回调收不到它留在画面上的扫视图。
-  root.querySelectorAll('img.ui-hvframes').forEach(im => {
-    if (im.closest(HOVER_CARDS) === except) return;
-    im.removeAttribute('src'); im.remove();
-  });
+  const frames = withByClass.getElementsByClassName
+    ? withByClass.getElementsByClassName('ui-hvframes')
+    : root.querySelectorAll?.('img.ui-hvframes');
+  if (frames?.length) {
+    for (const im of [...frames]) {
+      if (im.tagName !== 'IMG') continue;
+      if (im.closest(HOVER_CARDS) === except) continue;
+      im.removeAttribute('src'); im.remove();
+    }
+  }
 }
 
 /** 一张卡要拆下来之前：它自己正在放的那一段和它里面所有预览一起收掉。 */
@@ -74,14 +94,22 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
   const isPreviewTarget = (target: EventTarget | null) => target instanceof Element && el.contains(target)
     && !target.closest('[data-media-meta] :is(a[href], button):not([data-media-title], [data-open])');
   const watchHover = (start: () => void, stop: () => void) => {
-    card._stopHover = stop;
+    const trackedStart = () => {
+      activeHoverCards.add(card);
+      start();
+    };
+    const trackedStop = () => {
+      activeHoverCards.delete(card);
+      stop();
+    };
+    card._stopHover = trackedStop;
     el.addEventListener('mouseover', event => {
       const preview = isPreviewTarget(event.target);
       if (preview === isPreviewTarget(event.relatedTarget)) return;
-      if (preview) start();
-      else stop();
+      if (preview) trackedStart();
+      else trackedStop();
     }, { signal: events.signal });
-    el.addEventListener('mouseleave', stop, { signal: events.signal });
+    el.addEventListener('mouseleave', trackedStop, { signal: events.signal });
   };
   const previewVideo = it.location === 'local' && it.cost !== 'metered';
   el.dataset.hoverMode = previewVideo ? 'video' : 'frames';

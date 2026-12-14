@@ -16,6 +16,7 @@ import { censorOn, preferencesState, wireDrag } from './preferences.js';
 import { revealSkeleton, wireHorizontalScroller } from '../ui-kit';
 import { followJobProgress } from './../jobs';
 import { enterManagementSurface, renderFollowDrawer, scheduleStickySurfaces, showManagementBody } from './layout.js';
+import { syncAiSearchWorkspaceOpen } from './../management-placeholder';
 import { selectCardRectangle, toggleFollowSelection } from './selection.js';
 import { photoLayout, photoSize, storePhotoLayout } from './../appearance/layout';
 import { catalogState } from './catalog.js';
@@ -141,6 +142,7 @@ followState.followFeedShell = {
     // 管理区那一页还挂在 `#stats` 上时先把它卸掉，直接清空会留下一棵管着已不在页面上的节点的根。
     if($('#stats').querySelector('.peach-react'))releaseManagedRoute($('#stats'));
     $('#stats').replaceChildren();
+    syncAiSearchWorkspaceOpen($('#stats'));
   },
 };
 followState.followDetailActions = createFollowDetailActions({view:followView,adoptView:adoptFollowView,

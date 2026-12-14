@@ -18,7 +18,7 @@ import {
 } from '../library-processing/library-processing';
 import { confirmMeteredPreviews, startPreviews } from '../library-processing/metered-previews';
 import { queryClient } from '../query';
-import { busyProps, useAction } from '../settings/use-action';
+import { actionStateProps, busyProps, useAction } from '../settings/use-action';
 import { t } from '../../i18n';
 
 /** 能当场补的办法：取官方封面、给这一部抽帧、重新取一次图；空串是补不了。 */
@@ -130,8 +130,10 @@ function PreviewsButton({ id, metered, onDone, onProblem }: {
     onDone();
   }, [mine, state, onDone, onProblem]);
   useEffect(() => { if (action.error) onProblem(action.error) }, [action.error, onProblem]);
-  const running = mine && processingActive(state);
-  const blocked = state?.metadata_only ? PREVIEWS_OFF : !running && processingActive(state) ? PREVIEWS_BUSY : '';
+  const submitting = action.busy === 'previews';
+  const active = processingActive(state);
+  const running = mine && active;
+  const reason = state?.metadata_only ? PREVIEWS_OFF : active ? PREVIEWS_BUSY : '';
   /* 别的任务在跑时服务端原样交回那一趟的状态，不起新任务：同一个任务号就是没接。 */
   const start = (before = state?.job_id) => action.run('previews', signal => startPreviews([id], metered, signal), next => {
     queryClient.setQueryData(LIBRARY_PROCESSING_KEY, next);
@@ -143,14 +145,13 @@ function PreviewsButton({ id, metered, onDone, onProblem }: {
     }
     onProblem(PREVIEWS_BUSY);
   });
-  const busy = running || action.busy === 'previews';
   const click = async () => {
-    if (busy) return;
+    if (submitting || reason) return;
     if (metered && !await confirmMeteredPreviews(1)) return;
     void start();
   };
-  return <DisabledReason reason={blocked || undefined}>
-    <Button size="small" variant="secondary" className="mt-1" aria-disabled={blocked ? true : undefined}
-      {...busyProps(busy)} onClick={() => { if (!blocked) void click() }}>{busy ? t('shell:artworkGap.fillingIn') : t('shell:artworkGap.fillInPreviews')}</Button>
+  return <DisabledReason reason={!submitting && reason ? reason : undefined}>
+    <Button size="small" variant="secondary" className="mt-1" {...actionStateProps(submitting, Boolean(reason))}
+      onClick={() => { void click() }}>{submitting || running ? t('shell:artworkGap.fillingIn') : t('shell:artworkGap.fillInPreviews')}</Button>
   </DisabledReason>;
 }

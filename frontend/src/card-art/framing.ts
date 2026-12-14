@@ -93,7 +93,11 @@ export function coverAnchor(img: HTMLImageElement, ratio?: number): void {
   /* 容器比例在写任何样式之前读：先写再读，`getComputedStyle` 就得把刚弄脏的样式当场重算。
      调用方手里已经有这个数（播放墙每格自己写 `--card-ratio`）就直接传进来，一次也不读。 */
   const car = r ? ratio ?? coverRatio(img) : 0;
-  img.closest<HTMLElement>('.pic,[data-media-pic]')?.style.removeProperty('--cover-blur');
+  const pic = img.closest<HTMLElement>('.pic,[data-media-pic]');
+  if (pic) {
+    pic.style.removeProperty('--cover-blur');
+    delete pic.dataset.coverBlur;
+  }
   if (!r) return;
   img.classList.remove('panel');
   if (img.dataset.coverFill === 'panel') img.dataset.coverFill = '';
@@ -166,7 +170,10 @@ export function posterPanel(img: HTMLImageElement, ratio: number): void {
 /** 传统正封的留白使用同图模糊补底，优先复用已加载的派生档。 */
 function coverBackdrop(img: HTMLImageElement): void {
   const src = (img.dataset.thumbSrc || img.currentSrc || img.src).replace(/"/g, '%22');
-  img.closest<HTMLElement>('.pic,[data-media-pic]')?.style.setProperty('--cover-blur', `url("${src}")`);
+  const pic = img.closest<HTMLElement>('.pic,[data-media-pic]');
+  if (!pic) return;
+  pic.style.setProperty('--cover-blur', `url("${src}")`);
+  pic.dataset.coverBlur = '';
 }
 
 /** 这一格现在显示的是装好的竖版正封吗：地址带 `front=1`。 */

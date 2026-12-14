@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { attachOverlayScrollbar, pruneOverlayScrollbars } from '../src/ui-kit/overlay-scrollbar';
-import { observeScrollRegions, wireOverlayScrollbars } from '../src/ui-kit/scroll';
+import { observeScrollRegions, wireHorizontalScroller, wireOverlayScrollbars } from '../src/ui-kit/scroll';
 
 afterEach(() => { document.body.replaceChildren(); pruneOverlayScrollbars(); vi.restoreAllMocks(); });
 
@@ -191,4 +191,121 @@ it('影院模式只改变内容长度时刷新已绑定轨道', async () => {
     content=100;host.removeAttribute('data-theater');
     await vi.waitFor(()=>expect(track.hidden).toBe(true));
   }finally{stop()}
+});
+
+it('尺寸观察合并到下一帧执行，整页滚动条不回读轨道高度', () => {
+  let onResize: ResizeObserverCallback | null = null;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: ResizeObserverCallback) { onResize = cb }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const frames: FrameRequestCallback[] = [];
+  vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(cb => { frames.push(cb); return frames.length });
+  vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+  const root = document.documentElement;
+  const trackRead = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    if (this === root) return 800;
+    if (this.classList.contains('ovtrack')) throw new Error('不应回读整页轨道 clientHeight');
+    return 0;
+  });
+  const scrollHeight = vi.spyOn(root, 'scrollHeight', 'get').mockReturnValue(2000);
+  const control = attachOverlayScrollbar(root, { variant: 'page' })!;
+  try {
+    const track = document.body.querySelector<HTMLElement>('.ovtrack.page')!;
+    expect(track.hidden).toBe(true);
+    // ResizeObserver 回调不直接写轨道，而是合并进下一帧。
+    onResize!([], {} as ResizeObserver);
+    expect(track.hidden).toBe(true);
+    expect(frames).toHaveLength(1);
+    frames.shift()!(16);
+    expect(track.hidden).toBe(false);
+    expect(track.querySelector<HTMLElement>('.ovthumb')!.style.height).toBe('320px');
+  } finally {
+    control.destroy();
+    trackRead.mockRestore();
+    scrollHeight.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('document.body 类名切换不触发整树样式重扫', async () => {
+  const host = document.createElement('div');
+  for (let i = 0; i < 6; i++) host.append(document.createElement('span'));
+  document.body.append(host);
+  const stop = observeScrollRegions(document.body);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const spy = vi.spyOn(globalThis, 'getComputedStyle');
+    document.body.classList.toggle('board-scrolled', true);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(spy).not.toHaveBeenCalled();
+  } finally {
+    document.body.classList.remove('board-scrolled');
+    stop();
+  }
+});
+
+it('横向滚动行尺寸观察合帧、直接子元素增量绑定且滚动期间复用宽度缓存', async () => {
+  let onResize: ResizeObserverCallback | null = null;
+  const disconnect = vi.fn();
+  const observed: Element[] = [];
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: ResizeObserverCallback) { onResize = cb }
+    observe(target: Element) { observed.push(target) }
+    unobserve() {}
+    disconnect = disconnect;
+  });
+  const frames: FrameRequestCallback[] = [];
+  vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(cb => { frames.push(cb); return frames.length });
+  vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => {});
+  const row = document.createElement('div');
+  row.style.overflowX = 'auto';
+  const item = document.createElement('div');
+  const label = document.createElement('span');
+  label.textContent = '1';
+  item.append(label);
+  row.append(item);
+  document.body.append(row);
+  let scrollLeft = 0;
+  const readClient = vi.fn(() => 200);
+  const readScroll = vi.fn(() => 800);
+  Object.defineProperties(row, {
+    clientWidth: { get: readClient },
+    scrollWidth: { get: readScroll },
+    scrollLeft: { get: () => scrollLeft, set: v => { scrollLeft = v } },
+  });
+  const control = wireHorizontalScroller(row);
+  try {
+    expect(observed).toEqual([row, item]);
+    // 尺寸观察回调不立即读写布局，排进下一帧。
+    onResize!([], {} as ResizeObserver);
+    expect(readScroll).not.toHaveBeenCalled();
+    expect(frames).toHaveLength(1);
+    frames.shift()!(16);
+    expect(row.dataset.overflowLeft).toBe('false');
+    expect(row.dataset.overflowRight).toBe('true');
+
+    // 滚动事件复用缓存的可滚宽度，不再读取 scrollWidth / clientWidth。
+    readClient.mockClear();
+    readScroll.mockClear();
+    scrollLeft = 120;
+    row.dispatchEvent(new Event('scroll'));
+    expect(frames).toHaveLength(1);
+    frames.shift()!(32);
+    expect(row.dataset.overflowLeft).toBe('true');
+    expect(row.dataset.overflowRight).toBe('true');
+    expect(readClient).not.toHaveBeenCalled();
+    expect(readScroll).not.toHaveBeenCalled();
+
+    // 子树深层文字变化不触发 ResizeObserver.disconnect 整批重挂。
+    disconnect.mockClear();
+    label.textContent = '2';
+    await Promise.resolve();
+    expect(disconnect).not.toHaveBeenCalled();
+  } finally {
+    control.destroy();
+    vi.unstubAllGlobals();
+  }
 });
