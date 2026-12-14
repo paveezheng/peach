@@ -15,12 +15,26 @@ from functools import wraps
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import NamedTuple
 
 import psutil
 
 from .fsutil import atomic_write_text
+from . import update_tasks as _update_tasks
 from .update_tasks import state_for
 from .user_messages import UserPermissionError, UserValueError
+
+try:
+    import msgspec as _msgspec
+    _MSGSPEC_DECODER = _msgspec.json.Decoder()
+    _MSGSPEC_ENCODER = _msgspec.json.Encoder()
+except ImportError:  # pragma: no cover
+    _msgspec = None
+    _MSGSPEC_DECODER = None
+    _MSGSPEC_ENCODER = None
+
+_ORIG_JSON_LOADS = json.loads
+_ORIG_CHECK_PAUSE = _update_tasks.check_pause
 
 CURRENT = ContextVar('peach_task_control', default=None)
 _LIVE = {}
@@ -29,7 +43,125 @@ _LOCK = threading.RLock()
 PAUSED_POLL_SECONDS = 1.0
 #: 终止进程树之后等输出管道关闭的上限。逃出进程树的孙进程还占着管道时，到期就不再等它。
 REAP_SECONDS = 10.0
+#: 全量扫描清退控制文件的默认最小节流间隔（秒）；单条完成改走 O(1) 直删 runtime 文件。
+PRUNE_THROTTLE_SECONDS = 60.0
+#: 稳定目录（mtime 距今 >= 2s）下的控制缓存复核窗口（秒），进程内变更立即同步失效。
+_CONTROL_SETTLE_NS = 2 * 1_000_000_000
+_CONTROL_RECHECK_SECONDS = 0.25
 LOGGER = logging.getLogger(__name__)
+
+
+class _ControlDirCache(NamedTuple):
+    dir_mtime_ns: int | None
+    settling: bool
+    known_names: frozenset[str]
+    files: dict[str, tuple[tuple[int, int] | None, dict]]
+    checked_at: float
+    gen: int
+
+
+class _InstallPauseCache(NamedTuple):
+    dir_mtime_ns: int | None
+    settling: bool
+    has_install: bool
+    checked_at: float
+
+
+_CACHE_LOCK = threading.Lock()
+_CONTROL_GEN = 0
+_DIR_CACHE: dict[str, _ControlDirCache] = {}
+_INSTALL_CACHE: dict[str, _InstallPauseCache] = {}
+_LAST_FULL_PRUNE: dict[str, float] = {}
+
+
+def _encode_json_text(value: object) -> str:
+    if _MSGSPEC_ENCODER is not None:
+        return _MSGSPEC_ENCODER.encode(value).decode("utf-8")
+    return json.dumps(value)
+
+
+def _decode_json_bytes(raw: bytes) -> dict:
+    if _MSGSPEC_DECODER is not None and json.loads is _ORIG_JSON_LOADS:
+        data = _MSGSPEC_DECODER.decode(raw)
+        return data if isinstance(data, dict) else {}
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _dir_mtime_ns(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _invalidate_control_cache(root: Path, filename: str | None = None, parsed: dict | None = None) -> None:
+    """进程内写完控制文件后同步更新或失效目录缓存，保证本进程控制零延迟生效。"""
+    global _CONTROL_GEN
+    key = os.path.abspath(os.fspath(root))
+    with _CACHE_LOCK:
+        _CONTROL_GEN += 1
+        if filename is None:
+            _DIR_CACHE.pop(key, None)
+            return
+        cached = _DIR_CACHE.get(key)
+        if cached is None:
+            return
+        files = dict(cached.files)
+        names = set(cached.known_names)
+        if parsed is None:
+            files.pop(filename, None)
+            names.discard(filename)
+        else:
+            st_sig = None
+            try:
+                st = os.stat(root / filename)
+                st_sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+            files[filename] = (st_sig, dict(parsed))
+            names.add(filename)
+        mtime = _dir_mtime_ns(root)
+        settling = mtime is not None and (time.time_ns() - mtime < _CONTROL_SETTLE_NS)
+        _DIR_CACHE[key] = _ControlDirCache(
+            mtime, settling, frozenset(names), files, time.monotonic(), _CONTROL_GEN,
+        )
+
+
+def _check_install_pause_cached(db: Path | None) -> None:
+    """按 `state/` 目录 mtime 缓存 `install.json` 缺席判定，减少 checkpoint 每 100ms 重复 open。"""
+    if db is None:
+        return
+    if _update_tasks.check_pause is not _ORIG_CHECK_PAUSE:
+        _update_tasks.check_pause(db)
+        return
+    state_dir = state_for(db)
+    key = os.path.abspath(os.fspath(state_dir))
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _INSTALL_CACHE.get(key)
+    if (
+        cached is not None
+        and not cached.has_install
+        and not cached.settling
+        and 0.0 <= now - cached.checked_at < _CONTROL_RECHECK_SECONDS
+    ):
+        return
+    mtime = _dir_mtime_ns(state_dir)
+    if mtime is None:
+        with _CACHE_LOCK:
+            _INSTALL_CACHE[key] = _InstallPauseCache(None, False, False, now)
+        return
+    settling = time.time_ns() - mtime < _CONTROL_SETTLE_NS
+    if cached is not None and not cached.has_install and not settling and not cached.settling and cached.dir_mtime_ns == mtime:
+        with _CACHE_LOCK:
+            _INSTALL_CACHE[key] = cached._replace(checked_at=now)
+        return
+    present = (state_dir / "install.json").exists()
+    with _CACHE_LOCK:
+        _INSTALL_CACHE[key] = _InstallPauseCache(mtime, settling, present, now)
+    if present:
+        _update_tasks.check_pause(db)
 
 
 class Cancelled(KeyboardInterrupt):
@@ -40,17 +172,125 @@ def _root(db):
     return state_for(db).parent / 'task-controls'
 
 
-def _read(path, attempts=20):
+def _read_raw(path: Path, attempts: int = 20) -> tuple[tuple[int, int] | None, dict]:
     for attempt in range(attempts):
         try:
-            return json.loads(path.read_text(encoding='utf-8'))
+            st = os.stat(path)
+            raw = path.read_bytes()
+            return (st.st_mtime_ns, st.st_size), _decode_json_bytes(raw)
         except FileNotFoundError:
-            return {}
+            return None, {}
         except PermissionError:
             # Windows 上写入端 os.replace 换文件的那一瞬间，读方打开会报拒绝访问；稍等即可读到新文件。
             if os.name != 'nt' or attempt == attempts - 1:
                 raise
             time.sleep(.05)
+    return None, {}
+
+
+def _read(path, attempts=20):
+    full = os.fspath(path)
+    if (os.altsep and os.altsep in full) or ".." in full:
+        target = Path(path)
+        root = target.parent
+        filename = target.name
+        root_key = os.path.abspath(os.fspath(root))
+    else:
+        root_str, sep, filename = full.rpartition(os.sep)
+        if not sep or not root_str:
+            target = Path(path)
+            root = target.parent
+            filename = target.name
+            root_key = os.path.abspath(os.fspath(root))
+        else:
+            root_key = root_str if os.path.isabs(root_str) else os.path.abspath(root_str)
+            target = None
+            root = None
+
+    now = time.monotonic()
+    # 稳定目录在复核窗内无锁、零系统调用命中内存缓存（进程内写入已同步刷新 cached）。
+    cached = _DIR_CACHE.get(root_key)
+    gen = _CONTROL_GEN
+    if (
+        cached is not None
+        and cached.gen == gen
+        and not cached.settling
+        and 0.0 <= now - cached.checked_at < _CONTROL_RECHECK_SECONDS
+    ):
+        if filename not in cached.known_names:
+            return {}
+        hit = cached.files.get(filename)
+        if hit is not None:
+            return hit[1]
+
+    if root is None:
+        target = Path(path)
+        root = target.parent
+
+    mtime = _dir_mtime_ns(root)
+    if mtime is None:
+        with _CACHE_LOCK:
+            _DIR_CACHE[root_key] = _ControlDirCache(None, False, frozenset(), {}, now, gen)
+        return {}
+
+    settling = time.time_ns() - mtime < _CONTROL_SETTLE_NS
+    if cached is not None and not settling and not cached.settling and cached.dir_mtime_ns == mtime:
+        if filename not in cached.known_names:
+            with _CACHE_LOCK:
+                _DIR_CACHE[root_key] = cached._replace(checked_at=now, gen=gen)
+            return {}
+        hit = cached.files.get(filename)
+        if hit is not None:
+            with _CACHE_LOCK:
+                _DIR_CACHE[root_key] = cached._replace(checked_at=now, gen=gen)
+            return hit[1]
+        sig, parsed = _read_raw(target, attempts=attempts)
+        with _CACHE_LOCK:
+            cur = _DIR_CACHE.get(root_key)
+            files = dict(cur.files) if cur is not None else {}
+            files[filename] = (sig, parsed)
+            names = cur.known_names if cur is not None else cached.known_names
+            _DIR_CACHE[root_key] = _ControlDirCache(mtime, False, names, files, now, _CONTROL_GEN)
+        return parsed
+
+    # 目录 mtime 变化或处于 2 秒写入稳定期：扫描一次目录清单，并按单文件 (mtime, size) 复用未变文件。
+    known: set[str] = set()
+    stamps: dict[str, tuple[int, int]] = {}
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.endswith('.json'):
+                    known.add(entry.name)
+                    try:
+                        st = entry.stat()
+                        stamps[entry.name] = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        pass
+    except OSError:
+        return {}
+
+    prev_files = cached.files if cached is not None else {}
+    next_files: dict[str, tuple[tuple[int, int] | None, dict]] = {}
+    for name in known:
+        prev = prev_files.get(name)
+        cur_sig = stamps.get(name)
+        if prev is not None and cur_sig is not None and prev[0] == cur_sig:
+            next_files[name] = prev
+
+    if filename not in known:
+        with _CACHE_LOCK:
+            _DIR_CACHE[root_key] = _ControlDirCache(mtime, settling, frozenset(known), next_files, now, _CONTROL_GEN)
+        return {}
+
+    if filename in next_files:
+        parsed = next_files[filename][1]
+    else:
+        sig, parsed = _read_raw(target, attempts=attempts)
+        if sig is not None:
+            next_files[filename] = (sig, parsed)
+    with _CACHE_LOCK:
+        _DIR_CACHE[root_key] = _ControlDirCache(mtime, settling, frozenset(known), next_files, now, _CONTROL_GEN)
+    return parsed
 
 
 def _key(db, run_id):
@@ -89,13 +329,47 @@ def initialize_speed(store, run_id, parent=None, *, task_key=None):
             saved = _read(_root(db) / 'upgrade-repairs.speed.json').get('speed_mode')
             if saved in MODES:
                 mode = saved
-        atomic_write_text(path, json.dumps({'speed_mode': mode, 'at': time.time_ns()}))
+        payload = {'speed_mode': mode, 'at': time.time_ns()}
+        atomic_write_text(path, _encode_json_text(payload))
+        _invalidate_control_cache(path.parent, path.name, payload)
 
 
 #: 控制意图：活跃后代和原地接续要沿用祖先或上一轮的速度与取消，留到运行行被清退。
 INTENT_KINDS = ('speed', 'request')
 #: 执行端即时状态：带写入进程的 pid，只有未结束的运行有读者，运行一结束就清。
 RUNTIME_KINDS = ('observed', 'resources')
+
+
+def cleanup_runtime_files(db: Path, run_id: int | None) -> int:
+    """O(1) 清理单轮结束后的即时状态文件（`{run_id}.observed.json` / `{run_id}.resources.json`），零目录遍历。"""
+    if run_id is None:
+        return 0
+    root = _root(db)
+    removed = 0
+    for kind in RUNTIME_KINDS:
+        name = f'{int(run_id)}.{kind}.json'
+        path = root / name
+        try:
+            path.unlink()
+            removed += 1
+            _invalidate_control_cache(root, name, None)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            LOGGER.warning('Failed to clean up runtime task control file: %s', path, exc_info=True)
+    return removed
+
+
+def prune_controls_throttled(store, *, min_interval: float = PRUNE_THROTTLE_SECONDS) -> int:
+    """按最小间隔节流的全量孤儿控制文件清退，避免 500 条后继扇出时每条都全目录 glob + FileLock。"""
+    key = os.path.abspath(os.fspath(store.database.db_path))
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        last = _LAST_FULL_PRUNE.get(key, -min_interval)
+        if now - last < min_interval:
+            return 0
+        _LAST_FULL_PRUNE[key] = now
+    return prune_controls(store)
 
 
 def prune_controls(store):
@@ -107,8 +381,11 @@ def prune_controls(store):
     """
     from .update_tasks import _mutex
     db = store.database.db_path
+    root = _root(db)
+    with _CACHE_LOCK:
+        _LAST_FULL_PRUNE[os.path.abspath(os.fspath(db))] = time.monotonic()
     files = []
-    for path in _root(db).glob('*.json'):
+    for path in root.glob('*.json'):
         identity, _, kind = path.name.removesuffix('.json').partition('.')
         if identity.isdigit() and kind in (*INTENT_KINDS, *RUNTIME_KINDS):
             files.append((identity, kind, path))
@@ -120,8 +397,11 @@ def prune_controls(store):
                 "SELECT id,status IN ('pending','running') FROM task_run")}
         removed = _unlink(path for identity, kind, path in files
                           if kind in INTENT_KINDS and identity not in active)
-    return removed + _unlink(path for identity, kind, path in files
-                             if kind in RUNTIME_KINDS and not active.get(identity))
+    removed += _unlink(path for identity, kind, path in files
+                       if kind in RUNTIME_KINDS and not active.get(identity))
+    if removed:
+        _invalidate_control_cache(root)
+    return removed
 
 
 def _unlink(paths):
@@ -204,20 +484,27 @@ def _request(store, run_id, action, *, mode=None):
     if current == action:
         return run
     if action == 'set_speed':
-        command = json.dumps({'speed_mode': mode, 'at': time.time_ns()})
+        payload = {'speed_mode': mode, 'at': time.time_ns()}
+        command = _encode_json_text(payload)
+        root = _root(db)
         children = (run, *store.active_descendants(run.id))
         if run.task_key in ('upgrade-repairs', 'upgrade-library'):
             # 自动修复由多次独立派发组成；当前批次的选择也用于已排队和之后派发的批次。
-            atomic_write_text(_root(db) / 'upgrade-repairs.speed.json', command)
+            atomic_write_text(root / 'upgrade-repairs.speed.json', command)
+            _invalidate_control_cache(root, 'upgrade-repairs.speed.json', payload)
             with store.database.read_connection() as connection:
                 pending = connection.execute(
                     "SELECT id FROM task_run WHERE task_key='upgrade-library' "
                     "AND host=? AND status IN ('pending','running')", (store.host,)).fetchall()
             for row in pending:
-                atomic_write_text(_root(db) / f'{row[0]}.speed.json', command)
+                name = f'{row[0]}.speed.json'
+                atomic_write_text(root / name, command)
+                _invalidate_control_cache(root, name, payload)
         for child in children:
             if child.host == store.host:
-                atomic_write_text(_root(db) / f'{child.id}.speed.json', command)
+                name = f'{child.id}.speed.json'
+                atomic_write_text(root / name, command)
+                _invalidate_control_cache(root, name, payload)
         return run
     # 父任务的控制覆盖已经派出的后继；尚未派出的工作在父任务结算前经过停点。
     with store.database.read_connection() as connection:
@@ -227,7 +514,10 @@ def _request(store, run_id, action, *, mode=None):
             "SELECT id FROM task_run WHERE id IN (SELECT id FROM family) AND status IN ('pending','running')",
             (run_id,)).fetchall()
     command = {'id': uuid.uuid4().hex, 'action': action, 'at': time.time_ns()}
-    atomic_write_text(_root(db) / f'{run.id}.request.json', json.dumps(command))
+    encoded = _encode_json_text(command)
+    root = _root(db)
+    atomic_write_text(root / f'{run.id}.request.json', encoded)
+    _invalidate_control_cache(root, f'{run.id}.request.json', command)
     for row in descendants:
         identity = int(row[0])
         child = store.get(identity)
@@ -235,7 +525,9 @@ def _request(store, run_id, action, *, mode=None):
             continue
         if action != 'cancel' and requested(db, child.id, (child.parent_run_id, child.root_run_id)) == 'cancel':
             continue
-        atomic_write_text(_root(db) / f'{identity}.request.json', json.dumps(command))
+        req_name = f'{identity}.request.json'
+        atomic_write_text(root / req_name, encoded)
+        _invalidate_control_cache(root, req_name, command)
         if child.status == 'pending' and action == 'cancel':
             store.finish(identity, 'cancelled', summary={'cancelled_by_user': True})
             from .job_recovery import read, cancel
@@ -314,7 +606,10 @@ class Control:
         value = {'command': command.get('id'), 'state': state, 'pid': os.getpid()}
         with self.lock:
             if value != self._observed:
-                atomic_write_text(_root(self.db) / f'{self.run_id}.observed.json', json.dumps(value))
+                root = _root(self.db)
+                name = f'{self.run_id}.observed.json'
+                atomic_write_text(root / name, _encode_json_text(value))
+                _invalidate_control_cache(root, name, value)
                 self._observed = value
 
     def check_item(self):
@@ -328,8 +623,7 @@ class Control:
             while True:
                 self.wakeup.clear()
                 self.usage.publish()
-                from .update_tasks import check_pause
-                check_pause(self.db if self.recoverable else None)
+                _check_install_pause_cached(self.db if self.recoverable else None)
                 if self.stopping.is_set():
                     from .jobs import JobPaused
                     if self.recoverable:

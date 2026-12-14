@@ -13,9 +13,46 @@ from .user_messages import UserFacingError, UserRuntimeError
 
 #: 容器首次启动时直接设好的访问密码（ADR-0149）；读过就从环境里删掉，不传给子进程。
 ACCESS_PASSWORD_ENV = "PEACH_ACCESS_PASSWORD"
-#: 看守循环多久看一次服务进程、重载与迁移请求。每轮要读两遍设置文件；重载、迁移本来就要重启
-#: 服务，多等一秒看不出来。
+#: 看守循环多久看一次服务进程、重载与迁移请求。`config.toml` 按 mtime 缓存，空闲轮次零 TOML 解析。
 SUPERVISE_SECONDS = 2
+
+_ORIG_LOAD_CONFIG = settings_file.load_config
+
+
+class _CachedConfig:
+    """按 `(DATA_ROOT_ENV, config.toml mtime_ns/size/ino)` 缓存看守循环的配置读取。"""
+
+    def __init__(self) -> None:
+        self._env_root: str | None = None
+        self._path_sig: tuple[str, int, int, int] | None = None
+        self._config = None
+
+    def invalidate(self) -> None:
+        self._config = None
+        self._path_sig = None
+
+    def get(self):
+        if settings_file.load_config is not _ORIG_LOAD_CONFIG:
+            return settings_file.load_config()
+        env_root = os.environ.get(settings_file.DATA_ROOT_ENV)
+        if self._config is not None and env_root == self._env_root:
+            path = self._config.path
+            try:
+                st = os.stat(path)
+                sig: tuple[str, int, int, int] | None = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                sig = None
+            if sig == self._path_sig:
+                return self._config
+        config = settings_file.load_config()
+        self._env_root = env_root
+        try:
+            st = os.stat(config.path)
+            self._path_sig = (str(config.path), st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            self._path_sig = None
+        self._config = config
+        return config
 
 
 def _said(error: BaseException) -> str:
@@ -106,12 +143,14 @@ def seed_access_password(config) -> str:
 def supervise(host: str, port: int, stopping: threading.Event) -> int:
     service = scanner = None
     serving_configured = False
+    cached_config = _CachedConfig()
 
     def serve() -> subprocess.Popen:
         # 还没有设置文件时起的是首次设置服务，与托盘首启同一个 `--setup`；设置一提交、设置文件
         # 出现，下面的循环就把它换成正常服务。
         nonlocal serving_configured
-        serving_configured = settings_file.load_config().present
+        cached_config.invalidate()
+        serving_configured = cached_config.get().present
         setup = () if serving_configured else ("--setup",)
         return launch("serve", *setup, "--host", host, "--port", str(port), "--no-mdns", "--no-ledger-sync")
 
@@ -125,6 +164,7 @@ def supervise(host: str, port: int, stopping: threading.Event) -> int:
         # 看守进程之后读设置、拉起服务都按迁移后的位置；原位置留下的位置记录让以后的启动也跟过去。
         nonlocal service
         os.environ[settings_file.DATA_ROOT_ENV] = environment[settings_file.DATA_ROOT_ENV]
+        cached_config.invalidate()
         service = serve()
 
     try:
@@ -132,8 +172,9 @@ def supervise(host: str, port: int, stopping: threading.Event) -> int:
             # 设置页「更改位置」写下的迁移请求：停服务、搬家、在新位置重新拉起，都在这一轮里做完。
             from .data_storage import poll_headless
             if poll_headless(stop_all, restart):
+                cached_config.invalidate()
                 continue
-            config = settings_file.load_config()
+            config = cached_config.get()
             reload_path = config.directory("state") / onboarding.RELOAD_NAME
             if service is None or reload_path.exists() or config.present != serving_configured:
                 stop_process(service)

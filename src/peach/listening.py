@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -10,6 +11,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import ifaddr
 
@@ -17,6 +19,11 @@ from .user_messages import message_fields
 
 
 LOGGER = logging.getLogger(__name__)
+
+#: 长连接保活时长（秒）：大于 10 秒空闲节拍与常见浏览停顿，消除 uvicorn 默认 5 秒断连重建 TLS 握手。
+DEFAULT_KEEP_ALIVE_SECONDS = 65
+#: HTTP/2 单连接最大并发流数（浏览 60–120 张卡片缩略图无队头阻塞）。
+DEFAULT_H2_MAX_STREAMS = 200
 
 #: 这两个监听地址都表示「所有网卡」，统一绑成双栈。
 ANY_HOSTS = frozenset({"0.0.0.0", "::", "[::]"})
@@ -206,30 +213,199 @@ class LanBoundary:
         await self.app(scope, receive, send)
 
 
-def serve(app, sock: socket.socket, **options) -> None:
-    """在 `bind` 绑好的套接字上运行 ASGI 应用。启动失败按 uvicorn 的约定退出。
+def _real_socket_fd(sock: object) -> int | None:
+    if not isinstance(sock, socket.socket):
+        return None
+    try:
+        fd = sock.fileno()
+    except OSError:
+        return None
+    return fd if isinstance(fd, int) and fd >= 0 else None
 
-    先在 uvicorn 的事件循环上装好 Peach 的 asyncio 处理器。处理器拿着 Server：Windows 上客户端
-    在 accept 完成前断开时，标准库会关掉监听套接字，`error_reporting.asyncio_handler` 靠它按原地址重新监听。
-    """
+
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def preferred_loop_factory():
+    """在 POSIX 上优先选用 uvloop、在 Windows 上优先选用 winloop，不可用时退回标准 asyncio。"""
+    if os.name == "nt":
+        try:
+            import winloop  # type: ignore[import-not-found]
+            return winloop.new_event_loop
+        except ImportError:
+            return None
+    try:
+        import uvloop
+        return uvloop.new_event_loop
+    except ImportError:
+        return None
+
+
+def select_server_backend(*, sock: object, tls: bool, preference: str | None = None) -> str:
+    """选择 ASGI 运行时：优先 Rust Granian（HTTP/2 + HTTP/1.1），依次回退 Hypercorn（TLS h2）与 Uvicorn。"""
+    if _real_socket_fd(sock) is None:
+        return "uvicorn"
+    pref = (preference if preference is not None else os.environ.get("PEACH_ASGI_SERVER", "auto")).strip().lower()
+    if pref == "uvicorn":
+        return "uvicorn"
+    if pref == "hypercorn":
+        return "hypercorn" if _has_module("hypercorn") else "uvicorn"
+    if pref == "granian":
+        if os.name != "nt" and _has_module("granian"):
+            return "granian"
+        if tls and _has_module("hypercorn"):
+            return "hypercorn"
+        return "uvicorn"
+    # auto 模式：POSIX 实套接字优先 Rust Granian；Windows 或缺失时 TLS 走 Hypercorn HTTP/2，其余走 Uvicorn。
+    if os.name != "nt" and _has_module("granian"):
+        return "granian"
+    if tls and _has_module("hypercorn"):
+        return "hypercorn"
+    return "uvicorn"
+
+
+def build_granian_server(wrapped_app, sock: socket.socket, *, keep_alive: int = DEFAULT_KEEP_ALIVE_SECONDS, **options):
+    """构造挂载在已绑定双栈套接字上的嵌入式 Rust Granian 服务器（HTTP/1.1 + HTTP/2 auto）。"""
+    from granian.constants import HTTPModes, Interfaces, SSLProtocols
+    from granian.http import HTTP1Settings, HTTP2Settings
+    from granian.net import SocketHolder
+    from granian.server.embed import Server as EmbedServer
+
+    ssl_certfile = options.get("ssl_certfile")
+    ssl_keyfile = options.get("ssl_keyfile")
+    host = str(sock.getsockname()[0])
+    port = int(sock.getsockname()[1])
+
+    class _PreboundGranianServer(EmbedServer):
+        def _init_shared_socket(self):
+            self._shd = SocketHolder(os.dup(sock.fileno()), False)
+            self._sfd = self._shd.get_fd()
+            self._ssp = None
+
+    http1 = HTTP1Settings(keep_alive=True, header_read_timeout=max(30000, keep_alive * 1000))
+    http2 = HTTP2Settings(
+        adaptive_window=True,
+        max_concurrent_streams=DEFAULT_H2_MAX_STREAMS,
+        keep_alive_interval=30,
+        keep_alive_timeout=20,
+    )
+    return _PreboundGranianServer(
+        wrapped_app,
+        address=host,
+        port=port,
+        interface=Interfaces.ASGI,
+        http=HTTPModes.auto,
+        http1_settings=http1,
+        http2_settings=http2,
+        ssl_cert=Path(ssl_certfile) if ssl_certfile else None,
+        ssl_key=Path(ssl_keyfile) if ssl_keyfile else None,
+        ssl_protocol_min=SSLProtocols.tls12,
+        log_enabled=bool(options.get("log_enabled", False)),
+    )
+
+
+def build_hypercorn_config(sock: socket.socket, *, keep_alive: int = DEFAULT_KEEP_ALIVE_SECONDS, **options):
+    """构造支持 HTTP/2 ALPN (`h2`) 与 65 秒长连接的 Hypercorn 配置。"""
+    import hypercorn.config
+
+    config = hypercorn.config.Config()
+    if os.name != "nt":
+        config.bind = [f"fd://{os.dup(sock.fileno())}"]
+    else:
+        host = str(sock.getsockname()[0])
+        port = int(sock.getsockname()[1])
+        config.bind = [f"[{host}]:{port}" if ":" in host else f"{host}:{port}"]
+    config.alpn_protocols = ["h2", "http/1.1"]
+    config.keep_alive_timeout = float(keep_alive)
+    config.h2_max_concurrent_streams = DEFAULT_H2_MAX_STREAMS
+    if options.get("ssl_certfile"):
+        config.certfile = str(options["ssl_certfile"])
+    if options.get("ssl_keyfile"):
+        config.keyfile = str(options["ssl_keyfile"])
+    config.accesslog = None
+    return config
+
+
+def _serve_granian(wrapped_app, sock: socket.socket, *, keep_alive: int, options: dict) -> None:
+    import asyncio
+    import functools
+    import signal
+
+    from . import startup_diagnostics
+    from .error_reporting import asyncio_handler
+
+    server = build_granian_server(wrapped_app, sock, keep_alive=keep_alive, **options)
+    if startup_diagnostics.active():
+        def _record_ready():
+            startup_diagnostics.finish("completed")
+        server.on_startup(_record_ready)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(functools.partial(asyncio_handler, uvicorn_server=None))
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, server.stop)
+            except (NotImplementedError, RuntimeError):
+                pass
+        await server.serve()
+
+    try:
+        asyncio.run(run(), loop_factory=preferred_loop_factory())
+    except KeyboardInterrupt:
+        pass
+
+
+def _serve_hypercorn(wrapped_app, sock: socket.socket, *, keep_alive: int, options: dict) -> None:
+    import asyncio
+    import functools
+    import signal
+
+    import hypercorn.asyncio
+
+    from . import startup_diagnostics
+    from .error_reporting import asyncio_handler
+
+    config = build_hypercorn_config(sock, keep_alive=keep_alive, **options)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(functools.partial(asyncio_handler, uvicorn_server=None))
+        stop_event = asyncio.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except (NotImplementedError, RuntimeError):
+                pass
+        if startup_diagnostics.active():
+            startup_diagnostics.finish("completed")
+        await hypercorn.asyncio.serve(wrapped_app, config, shutdown_trigger=stop_event.wait)
+
+    try:
+        asyncio.run(run(), loop_factory=preferred_loop_factory())
+    except KeyboardInterrupt:
+        pass
+
+
+def _serve_uvicorn(wrapped_app, sock: socket.socket, *, keep_alive: int, options: dict) -> None:
     import asyncio
     import functools
 
     import uvicorn
-    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
     from . import startup_diagnostics
     from .error_reporting import asyncio_handler
-    try:
-        extra = configured_ipv6_networks(os.environ.get("PEACH_LAN_IPV6_PREFIXES", ""))
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
-    # 代理头在连接边界之内处理，保持 uvicorn 默认只信任 127.0.0.1 的口径。
-    trusted = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
+
+    uvicorn_options = dict(options)
+    uvicorn_options.setdefault("timeout_keep_alive", keep_alive)
     config = uvicorn.Config(
-        LanBoundary(ProxyHeadersMiddleware(app, trusted_hosts=trusted), extra=extra),
+        wrapped_app,
         host=str(sock.getsockname()[0]), port=int(sock.getsockname()[1]),
-        workers=1, proxy_headers=False, **options,
+        workers=1, proxy_headers=False, **uvicorn_options,
     )
     if startup_diagnostics.active():
         class RecordedServer(uvicorn.Server):
@@ -249,9 +425,50 @@ def serve(app, sock: socket.socket, **options) -> None:
             functools.partial(asyncio_handler, uvicorn_server=server))
         await server.serve(sockets=[sock])
 
+    loop_factory = config.get_loop_factory()
+    if loop_factory is None and isinstance(uvicorn.Config, type) and isinstance(config, uvicorn.Config):
+        loop_factory = preferred_loop_factory()
     try:
-        asyncio.run(run(), loop_factory=config.get_loop_factory())
+        asyncio.run(run(), loop_factory=loop_factory)
     except KeyboardInterrupt:
         pass
     if not server.started:
         raise SystemExit(uvicorn.config.STARTUP_FAILURE)
+
+
+def serve(app, sock: socket.socket, **options) -> None:
+    """在 `bind` 绑好的套接字上运行 ASGI 应用。
+
+    优先选用支持 HTTP/2（`h2`）与 HTTP/1.1 的 Rust Granian + uvloop/winloop，
+    在不支持嵌入套接字交接或不可用时依次平滑回退到 Hypercorn（TLS ALPN `h2`）与 Uvicorn（65 秒保活）。
+    保留 `LanBoundary`、`ProxyHeadersMiddleware` 与 `error_reporting.asyncio_handler` 重监听语义。
+    """
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    try:
+        extra = configured_ipv6_networks(os.environ.get("PEACH_LAN_IPV6_PREFIXES", ""))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    # 代理头在连接边界之内处理，保持默认只信任 127.0.0.1 的口径。
+    trusted = os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1")
+    wrapped_app = LanBoundary(ProxyHeadersMiddleware(app, trusted_hosts=trusted), extra=extra)
+    keep_alive = int(options.pop("timeout_keep_alive", DEFAULT_KEEP_ALIVE_SECONDS))
+    tls = bool(options.get("ssl_certfile") and options.get("ssl_keyfile"))
+    backend = select_server_backend(sock=sock, tls=tls)
+
+    if backend == "granian":
+        try:
+            _serve_granian(wrapped_app, sock, keep_alive=keep_alive, options=options)
+            return
+        except Exception:
+            LOGGER.warning("Granian embedded server failed; falling back to next ASGI backend", exc_info=True)
+            backend = "hypercorn" if (tls and _has_module("hypercorn")) else "uvicorn"
+
+    if backend == "hypercorn":
+        try:
+            _serve_hypercorn(wrapped_app, sock, keep_alive=keep_alive, options=options)
+            return
+        except Exception:
+            LOGGER.warning("Hypercorn server failed; falling back to Uvicorn", exc_info=True)
+
+    _serve_uvicorn(wrapped_app, sock, keep_alive=keep_alive, options=options)

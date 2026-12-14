@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -69,8 +71,21 @@ def _probe(choice: BinaryChoice, facts: dict, decoders: bool) -> dict:
     return facts
 
 
+_ORIG_WHICH = shutil.which
+_RESOLVE_TTL = 30.0
+_RESOLVE_LOCK = threading.Lock()
+_RESOLVE_CACHE: dict[tuple[str, str, str, str, bool, int | None], tuple[float, BinaryChoice | None]] = {}
+
+
+def _dir_mtime_ns(path: Path) -> int | None:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
 class FFmpegResolver:
-    """按显式配置、随包工具、数据目录与 PATH 查找媒体工具。"""
+    """按显式配置、随包工具、数据目录与 PATH 查找媒体工具（30 秒 TTL 缓存减少 PATH 扫描）。"""
 
     def __init__(self, managed_root: Path):
         self.managed_root = managed_root
@@ -83,23 +98,51 @@ class FFmpegResolver:
 
     def _resolve(self, executable: str, env_name: str) -> BinaryChoice | None:
         suffix = ".exe" if os.name == "nt" else ""
-        configured = os.environ.get(env_name)
+        configured = os.environ.get(env_name) or ""
+        frozen = bool(getattr(sys, "frozen", False))
+        managed_bin = self.managed_root / "bin"
+        can_cache = shutil.which is _ORIG_WHICH
+        cache_key = None
+        now = 0.0
+        if can_cache:
+            cache_key = (
+                os.path.abspath(os.fspath(self.managed_root)),
+                executable,
+                configured,
+                os.environ.get("PATH", ""),
+                frozen,
+                _dir_mtime_ns(managed_bin),
+            )
+            now = time.monotonic()
+            with _RESOLVE_LOCK:
+                hit = _RESOLVE_CACHE.get(cache_key)
+                if hit is not None and now - hit[0] < _RESOLVE_TTL:
+                    return hit[1]
+
+        choice: BinaryChoice | None = None
         if configured:
             path = Path(configured).expanduser()
             if path.is_file():
-                return BinaryChoice(path.resolve(), "environment")
+                choice = BinaryChoice(path.resolve(), "environment")
 
-        if getattr(sys, "frozen", False):
+        if choice is None and frozen:
             bundled = bundled_tools_root() / "ffmpeg" / "bin" / f"{executable}{suffix}"
             if bundled.is_file():
-                return BinaryChoice(bundled.resolve(), "peach-bundled")
+                choice = BinaryChoice(bundled.resolve(), "peach-bundled")
 
-        managed = self.managed_root / "bin" / f"{executable}{suffix}"
-        if managed.is_file():
-            return BinaryChoice(managed.resolve(), "peach-managed")
+        if choice is None:
+            managed = managed_bin / f"{executable}{suffix}"
+            if managed.is_file():
+                choice = BinaryChoice(managed.resolve(), "peach-managed")
 
-        found = shutil.which(executable)
-        if found:
-            return BinaryChoice(Path(found).resolve(), "path")
+        if choice is None:
+            found = shutil.which(executable)
+            if found:
+                choice = BinaryChoice(Path(found).resolve(), "path")
 
-        return None
+        if can_cache and cache_key is not None:
+            with _RESOLVE_LOCK:
+                if len(_RESOLVE_CACHE) >= 64:
+                    _RESOLVE_CACHE.clear()
+                _RESOLVE_CACHE[cache_key] = (now, choice)
+        return choice

@@ -20,8 +20,10 @@ import csv
 import hashlib
 import os
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 from .config import GENERATED_DIR
 from .fsutil import atomic_path
@@ -104,6 +106,7 @@ def write_rows(
             dump(handle)
         with _PARSED_LOCK:
             _PARSED.pop(str(target), None)
+        invalidate_candidate_version_cache(target.parent)
         return
 
     with atomic_path(target) as temporary:
@@ -113,6 +116,7 @@ def write_rows(
         written = temporary.stat() if remember else None
     if written is not None:
         _remember(target, written, rows)
+    invalidate_candidate_version_cache(target.parent)
 
 
 def _as_read_back(row: Mapping[str, object], fields: list[str], fill_missing: bool) -> dict[str, str]:
@@ -190,6 +194,55 @@ def latest_candidate_file(category: str, root: Path | None = None) -> Path | Non
 MULTI_BATCH_CATEGORIES = frozenset({"metadata_fields"})
 
 
+class _CandidateVersionEntry(NamedTuple):
+    dir_mtime_ns: int
+    settling: bool
+    file_stamps: tuple[tuple[str, int, int], ...]
+    digest: str
+    watch_gen: int
+    checked_at: float
+
+
+_CANDIDATE_VERSION_CACHE: dict[str, _CandidateVersionEntry] = {}
+_CANDIDATE_VERSION_LOCK = threading.Lock()
+_CANDIDATE_WATCH_RECHECK = 1.5
+_CANDIDATE_SETTLE_NS = 2 * 1_000_000_000
+# 目录监视器注册表：resolved_dir_str -> callable() -> int（事件代数）。
+_CANDIDATE_WATCHERS: dict[str, object] = {}
+
+
+def register_candidate_watcher(root: Path, gen_fn) -> None:
+    """登记 candidate_root 的目录监视器代数读取函数，启用无 stat 快路径。"""
+    key = os.path.abspath(os.fspath(root))
+    with _CANDIDATE_VERSION_LOCK:
+        _CANDIDATE_WATCHERS[key] = gen_fn
+
+
+def unregister_candidate_watcher(root: Path) -> None:
+    key = os.path.abspath(os.fspath(root))
+    with _CANDIDATE_VERSION_LOCK:
+        _CANDIDATE_WATCHERS.pop(key, None)
+
+
+def invalidate_candidate_version_cache(root: Path | None = None) -> None:
+    """写完候选 CSV 或收到 watchdog 事件时立刻失效版本缓存。"""
+    with _CANDIDATE_VERSION_LOCK:
+        if root is None:
+            _CANDIDATE_VERSION_CACHE.clear()
+        else:
+            _CANDIDATE_VERSION_CACHE.pop(os.path.abspath(os.fspath(root)), None)
+
+
+def _hash_candidate_entries(entries: list[tuple[str, int, int]]) -> str:
+    if not entries:
+        return "0"
+    entries.sort()
+    digest = hashlib.blake2b(digest_size=8)
+    for name, mtime_ns, size in entries:
+        digest.update(f"{name}\0{mtime_ns}\0{size}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
 def candidate_root_version(root: Path | None = None) -> str:
     """候选目录里 CSV 文件的版本签名，复核缓存与结果版本拿它认「候选有没有变」。
 
@@ -197,8 +250,67 @@ def candidate_root_version(root: Path | None = None) -> str:
     `snapshots/` 等派生子目录；只按本层 `.csv` 文件的名称、修改时间与字节数汇总签名，
     新增、删除、改名与原地重写均可识别，而子目录与非 CSV 文件变动不触发复核失效。
     目录不存在或尚无 `.csv` 文件时统一返回 `"0"`。
+
+    缓存策略：
+    - 若已挂接目录监视器（`watchdog`）且事件代数未变，在安全复核窗内直接返回缓存（0 次系统调用）；
+    - 否则仅对目录做 1 次 `stat()`：目录 `mtime_ns` 未变且无 CSV 时直接返回 `"0"`（0 次 `scandir`）；
+      已有若干 CSV 时只核对已知 CSV 文件的 `(mtime_ns, size)`，原地覆写立即感知；
+    - 目录 `mtime_ns` 变化时才执行一次 `os.scandir()`。
     """
     base = root or GENERATED_DIR
+    cache_key = os.path.abspath(os.fspath(base))
+    cached = _CANDIDATE_VERSION_CACHE.get(cache_key)
+    watcher = _CANDIDATE_WATCHERS.get(cache_key)
+    watch_gen = watcher() if callable(watcher) else -1
+    now = time.monotonic()
+    if (
+        cached is not None
+        and not cached.settling
+        and watch_gen >= 0
+        and cached.watch_gen == watch_gen
+        and now - cached.checked_at < _CANDIDATE_WATCH_RECHECK
+    ):
+        return cached.digest
+
+    try:
+        dir_mtime_ns = os.stat(base).st_mtime_ns
+    except OSError:
+        with _CANDIDATE_VERSION_LOCK:
+            _CANDIDATE_VERSION_CACHE.pop(cache_key, None)
+        return "0"
+
+    settling = time.time_ns() - dir_mtime_ns < _CANDIDATE_SETTLE_NS
+    if cached is not None and not settling and not cached.settling and cached.dir_mtime_ns == dir_mtime_ns:
+        if not cached.file_stamps:
+            if watch_gen >= 0:
+                with _CANDIDATE_VERSION_LOCK:
+                    _CANDIDATE_VERSION_CACHE[cache_key] = cached._replace(
+                        watch_gen=watch_gen, checked_at=now,
+                    )
+            return cached.digest
+        # 目录 mtime 未变，只 stat 已知的少数 .csv 文件以识别原地覆写，避免整目录 scandir。
+        refreshed: list[tuple[str, int, int]] = []
+        changed = False
+        missing = False
+        for name, old_mtime, old_size in cached.file_stamps:
+            try:
+                st = os.stat(base / name)
+            except OSError:
+                missing = True
+                break
+            if st.st_mtime_ns != old_mtime or st.st_size != old_size:
+                changed = True
+            refreshed.append((name, st.st_mtime_ns, st.st_size))
+        if not missing:
+            digest = _hash_candidate_entries(refreshed) if changed else cached.digest
+            if changed or watch_gen >= 0:
+                entry = _CandidateVersionEntry(
+                    dir_mtime_ns, False, tuple(refreshed), digest, watch_gen, now,
+                )
+                with _CANDIDATE_VERSION_LOCK:
+                    _CANDIDATE_VERSION_CACHE[cache_key] = entry
+            return digest
+
     entries: list[tuple[str, int, int]] = []
     try:
         with os.scandir(base) as listing:
@@ -213,14 +325,14 @@ def candidate_root_version(root: Path | None = None) -> str:
                     continue
                 entries.append((entry.name, stat.st_mtime_ns, stat.st_size))
     except OSError:
+        with _CANDIDATE_VERSION_LOCK:
+            _CANDIDATE_VERSION_CACHE.pop(cache_key, None)
         return "0"
-    if not entries:
-        return "0"
-    entries.sort()
-    digest = hashlib.blake2b(digest_size=8)
-    for name, mtime_ns, size in entries:
-        digest.update(f"{name}\0{mtime_ns}\0{size}\n".encode("utf-8"))
-    return digest.hexdigest()
+    digest = _hash_candidate_entries(entries)
+    record = _CandidateVersionEntry(dir_mtime_ns, settling, tuple(entries), digest, watch_gen, now)
+    with _CANDIDATE_VERSION_LOCK:
+        _CANDIDATE_VERSION_CACHE[cache_key] = record
+    return digest
 
 
 def candidate_files(category: str, root: Path | None = None) -> list[Path]:

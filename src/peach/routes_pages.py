@@ -44,10 +44,23 @@ from . import ai_openai_oauth, distribution, interface_text, listening, onboardi
 from .config import PROJECT_ROOT
 from .diagnostic_browser import BUNDLE_CHUNK_NAME
 from .entities import resolve_entity, resolve_entity_id
+from .executors import run_in_fast_local
 from .media_libraries import LIBRARY_ICONS
 from .routes_auth import (FIRST_ACCESS_DENIED_CODE, origin_allowed, query_auth_redirect, require_asset_auth,
                           require_page_auth, set_auth_cookie)
 from .user_messages import UserValueError, error_detail, message_fields
+
+try:
+    from compression import zstd as _stdlib_zstd
+except ImportError:  # pragma: no cover
+    _stdlib_zstd = None
+
+try:
+    import msgspec as _msgspec
+    _MSGSPEC_ENCODER = _msgspec.json.Encoder()
+except ImportError:  # pragma: no cover
+    _msgspec = None
+    _MSGSPEC_ENCODER = None
 from .web_local_access import host_ai_client, local_client, loopback_client, private_ai_client
 from .web_entry import field_errors, page_shell, runtime_fact_entries
 from .web_state import FAVICON
@@ -194,33 +207,43 @@ def _ledger_migrating(request: Request) -> bool:
     return bool(migration is not None and migration.running)
 
 
+def _asset_version_token(stat: os.stat_result) -> str:
+    return f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+
+
 def asset_response(request: Request, path: Path, media: str, *, immutable: bool = False,
-                   cache_control: str | None = None) -> Response:
+                   cache_control: str | None = None, allow_version_immutable: bool = False) -> Response:
     """页面资产与图标用 ETag 复验，`/board.css`、`/dist/`、图标共用。
 
     `/app.css` 拼多份分区，ETag 口径见 `stylesheet_response()`，其余照这里。
 
     `no-cache` 每次都回源验证，文件一变立刻生效；没变时只回一个 304，零字节传输。
+    当调用方启用 `allow_version_immutable` 且 URL 携带与当前版本匹配的 `?v=` 时，
+    响应改发 `private, max-age=31536000, immutable`，二次刷新省去 304 阻塞往返。
 
-    ETag 取 mtime_ns 加字节数，不读文件内容：这几个文件都由 Git 检出或 `frontend/`
-    构建产生，改一次就换一次 mtime，不需要为了强校验去算全文哈希。
-
-    文本类资产在浏览器接受 gzip 时发压缩体，压缩结果按文件版本记住，见 `_gzipped()`。
-    压缩体与原文是两个表示，ETag 各不相同。
-
-    `immutable` 给名字里带内容哈希的主包 chunk（ADR-0118）：内容一变名字就变，浏览器一年内
-    不再回源。它们要会话才能取，所以只许浏览器自己缓存（`private`），不许共享缓存转给别人。
+    文本类资产在浏览器接受 zstd 或 gzip 时发预压缩体，压缩结果按文件版本记住，见
+    `_zstd_compressed()` / `_gzipped()`。压缩体与原文是不同表示，ETag 各不相同。
     """
     stat = path.stat()
-    compress = (media.startswith(_COMPRESSIBLE_MEDIA) and stat.st_size >= _GZIP_MINIMUM
-                and _accepts_gzip(request.headers.get("accept-encoding", "")))
-    etag = f'"peach-{stat.st_mtime_ns:x}-{stat.st_size:x}{"-gz" if compress else ""}"'
+    ver = _asset_version_token(stat)
+    encoding = (
+        _negotiate_encoding(request.headers.get("accept-encoding", ""))
+        if (media.startswith(_COMPRESSIBLE_MEDIA) and stat.st_size >= _GZIP_MINIMUM)
+        else None
+    )
+    suffix = "-zstd" if encoding == "zstd" else ("-gz" if encoding == "gzip" else "")
+    etag = f'"peach-{ver}{suffix}"'
     # charset 只对文本类型成立。图标是字节流，声明里挂一个字符集，在全站的
     # `X-Content-Type-Options: nosniff` 之下就是让浏览器照一个自相矛盾的类型解码。
     media_type = f"{media}; charset=utf-8" if media.startswith("text/") else media
     if request.headers.get("if-none-match") == etag:
         response: Response = Response(status_code=304)
-    elif compress:
+    elif encoding == "zstd":
+        body = _zstd_compressed(path, stat)
+        response = Response(b"" if request.method == "HEAD" else body, media_type=media_type,
+                            headers={"Content-Encoding": "zstd"})
+        response.headers["Content-Length"] = str(len(body))
+    elif encoding == "gzip":
         body = _gzipped(path, stat)
         response = Response(b"" if request.method == "HEAD" else body, media_type=media_type,
                             headers={"Content-Encoding": "gzip"})
@@ -230,10 +253,13 @@ def asset_response(request: Request, path: Path, media: str, *, immutable: bool 
     if media.startswith(_COMPRESSIBLE_MEDIA):
         response.headers["Vary"] = "Accept-Encoding"
     response.headers["ETag"] = etag
+    version_matched = allow_version_immutable and request.query_params.get("v") == ver
     if cache_control is not None:
         response.headers["Cache-Control"] = cache_control
+    elif immutable or version_matched:
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
     else:
-        response.headers["Cache-Control"] = "private, max-age=31536000, immutable" if immutable else "no-cache"
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 
@@ -243,33 +269,112 @@ _COMPRESSIBLE_MEDIA = ("text/", "image/svg+xml")
 _GZIP_MINIMUM = 500
 #: 静态资产预压缩等级：4 档在 N100 上比 9 档快 ~5x，体积差不足 2%。
 _GZIP_LEVEL = 4
+#: Zstd 静态预压缩等级：3 档比 gzip 4 快 3–5x 且体积小 15–25%。
+_ZSTD_LEVEL = 3
 #: 路径 → (修改时间, 字节数, 压缩体)。主包 3.8 MB，每次冷请求现压要一百多毫秒；同一版本只压一次。
 #: 每个路径只留当前版本，换了版本就替换；路径数按最近使用限界，带哈希的分包每次构建都换名。
 _GZIPPED: OrderedDict[str, tuple[int, int, bytes]] = OrderedDict()
 _GZIPPED_PATHS = 64
 _GZIP_LOCK = threading.Lock()
 _GZIP_INFLIGHT: dict[tuple[str, int, int], threading.Event] = {}
-#: 合并样式表缓存：(web_dir, stamp) → (原始字节, gzip 字节 | None)。
+_ZSTD_CACHED: OrderedDict[str, tuple[int, int, bytes]] = OrderedDict()
+_ZSTD_LOCK = threading.Lock()
+_ZSTD_INFLIGHT: dict[tuple[str, int, int], threading.Event] = {}
+#: 合并样式表缓存：(web_dir, stamp) → [原始字节, gzip 字节 | None, zstd 字节 | None]。
 _STYLESHEET_CACHE: OrderedDict[tuple[str, str], list[bytes | None]] = OrderedDict()
 _STYLESHEET_LIMIT = 8
 _STYLESHEET_LOCK = threading.Lock()
 _STYLESHEET_INFLIGHT: dict[tuple[str, str], threading.Event] = {}
+#: `web/css/` 分区目录列表缓存：dir_str -> ((mtime_ns, ino), tuple[Path, ...])。
+_CSS_PARTS_CACHE: dict[str, tuple[tuple[int, int], tuple[Path, ...]]] = {}
+_CSS_PARTS_LOCK = threading.Lock()
+#: `web/index.html` 模板内存缓存：path_str -> (mtime_ns, size, text)。
+_HTML_TEMPLATE_CACHE: dict[str, tuple[int, int, str]] = {}
+_HTML_TEMPLATE_LOCK = threading.Lock()
+#: 预压缩 HTML 壳响应缓存（短 LRU，避免每次刷新重复压缩 80 KB index.html）。
+_SHELL_CACHE: OrderedDict[str, list[bytes | None]] = OrderedDict()
+_SHELL_CACHE_LIMIT = 8
+_SHELL_CACHE_LOCK = threading.Lock()
+
+
+def _parse_encoding_quality(header: str, name: str) -> float | None:
+    wildcard: float | None = None
+    for item in header.split(","):
+        token, _, params = item.strip().partition(";")
+        token_l = token.strip().lower()
+        if token_l != name and token_l != "*":
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            part = param.strip().lower()
+            if part.startswith("q="):
+                try:
+                    q = float(part[2:])
+                except ValueError:
+                    q = 0.0
+        if token_l == name:
+            return q
+        wildcard = q
+    return wildcard
 
 
 def _accepts_gzip(header: str) -> bool:
     """`Accept-Encoding` 里有没有 gzip（或 `*`），且没有用 `q=0` 拒绝。"""
-    for item in header.split(","):
-        token, _, params = item.strip().partition(";")
-        if token.strip().lower() not in ("gzip", "*"):
+    q = _parse_encoding_quality(header, "gzip")
+    return q is not None and q > 0
+
+
+def _accepts_zstd(header: str) -> bool:
+    if _stdlib_zstd is None:
+        return False
+    q = _parse_encoding_quality(header, "zstd")
+    return q is not None and q > 0
+
+
+def _negotiate_encoding(header: str) -> str | None:
+    if not header:
+        return None
+    if _accepts_zstd(header):
+        return "zstd"
+    if _accepts_gzip(header):
+        return "gzip"
+    return None
+
+
+def _zstd_compressed(path: Path, stat: os.stat_result) -> bytes:
+    """这一版文件的 zstd 压缩体，并发单飞缓存。"""
+    assert _stdlib_zstd is not None
+    key = str(path)
+    version = (stat.st_mtime_ns, stat.st_size)
+    inflight_key = (key, version[0], version[1])
+    while True:
+        with _ZSTD_LOCK:
+            hit = _ZSTD_CACHED.get(key)
+            if hit and hit[:2] == version:
+                _ZSTD_CACHED.move_to_end(key)
+                return hit[2]
+            waiter = _ZSTD_INFLIGHT.get(inflight_key)
+            if waiter is None:
+                waiter = threading.Event()
+                _ZSTD_INFLIGHT[inflight_key] = waiter
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            waiter.wait()
             continue
-        quality = params.strip().lower()
-        if quality.startswith("q="):
-            try:
-                return float(quality[2:]) > 0
-            except ValueError:
-                return False
-        return True
-    return False
+        try:
+            body = _stdlib_zstd.compress(path.read_bytes(), level=_ZSTD_LEVEL)
+            with _ZSTD_LOCK:
+                _ZSTD_CACHED[key] = (stat.st_mtime_ns, stat.st_size, body)
+                _ZSTD_CACHED.move_to_end(key)
+                while len(_ZSTD_CACHED) > _GZIPPED_PATHS:
+                    _ZSTD_CACHED.popitem(last=False)
+            return body
+        finally:
+            with _ZSTD_LOCK:
+                _ZSTD_INFLIGHT.pop(inflight_key, None)
+            waiter.set()
 
 
 def _gzipped(path: Path, stat: os.stat_result) -> bytes:
@@ -313,13 +418,44 @@ CSS_PART_NAME = re.compile(r"\d{2}-[a-z0-9-]+\.css")
 
 
 def css_parts(web: Path) -> list[Path]:
-    """`web/css/` 下的样式分区，已按层叠顺序排好。"""
-    return sorted(path for path in (web / "css").glob("*.css")
-                  if CSS_PART_NAME.fullmatch(path.name))
+    """`web/css/` 下的样式分区，已按层叠顺序排好（按目录 `(mtime_ns, ino)` 缓存列表免 glob）。"""
+    css_dir = web / "css"
+    try:
+        st = css_dir.stat()
+    except OSError:
+        return []
+    key = str(css_dir)
+    sig = (st.st_mtime_ns, st.st_ino)
+    with _CSS_PARTS_LOCK:
+        cached = _CSS_PARTS_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return list(cached[1])
+    parts = tuple(sorted(path for path in css_dir.glob("*.css")
+                         if CSS_PART_NAME.fullmatch(path.name)))
+    with _CSS_PARTS_LOCK:
+        if len(_CSS_PARTS_CACHE) >= 16:
+            _CSS_PARTS_CACHE.clear()
+        _CSS_PARTS_CACHE[key] = (sig, parts)
+    return list(parts)
 
 
-def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, compress: bool) -> bytes:
-    """按分区版本戳缓存合并后的 `/app.css` 原始字节与预压缩 gzip 字节。"""
+def _css_stamp(web: Path) -> tuple[list[Path], str, str, int]:
+    """返回 `(parts, stamp, version_hash, total_size)`。"""
+    parts = css_parts(web)
+    if not parts:
+        return [], "", "", 0
+    stats = [(path, path.stat()) for path in parts]
+    stamp = "|".join(
+        f"{path.name}:{stat.st_mtime_ns:x}:{stat.st_size:x}"
+        for path, stat in stats
+    )
+    total_size = sum(stat.st_size for _, stat in stats)
+    ver = hashlib.sha256(stamp.encode()).hexdigest()[:16]
+    return parts, stamp, ver, total_size
+
+
+def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, encoding: str | None) -> bytes:
+    """按分区版本戳缓存合并后的 `/app.css` 原始字节与预压缩 zstd/gzip 字节。"""
     key = (str(web), stamp)
     while True:
         with _STYLESHEET_LOCK:
@@ -327,11 +463,14 @@ def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, compress: boo
             if entry is not None:
                 _STYLESHEET_CACHE.move_to_end(key)
                 raw = entry[0]
-                packed = entry[1]
-                if not compress and raw is not None:
+                gz = entry[1]
+                zs = entry[2]
+                if encoding is None and raw is not None:
                     return raw
-                if compress and packed is not None:
-                    return packed
+                if encoding == "gzip" and gz is not None:
+                    return gz
+                if encoding == "zstd" and zs is not None:
+                    return zs
             waiter = _STYLESHEET_INFLIGHT.get(key)
             if waiter is None:
                 waiter = threading.Event()
@@ -348,20 +487,27 @@ def _stylesheet_bytes(web: Path, parts: list[Path], stamp: str, *, compress: boo
                 raw = entry[0] if entry is not None else None
             if raw is None:
                 raw = b"".join(path.read_bytes() for path in parts)
-            packed = gzip.compress(raw, compresslevel=_GZIP_LEVEL, mtime=0) if compress else None
+            gz = gzip.compress(raw, compresslevel=_GZIP_LEVEL, mtime=0) if encoding == "gzip" else None
+            zs = _stdlib_zstd.compress(raw, level=_ZSTD_LEVEL) if (encoding == "zstd" and _stdlib_zstd is not None) else None
             with _STYLESHEET_LOCK:
                 existing = _STYLESHEET_CACHE.get(key)
                 if existing is None:
-                    _STYLESHEET_CACHE[key] = [raw, packed]
+                    _STYLESHEET_CACHE[key] = [raw, gz, zs]
                 else:
                     if existing[0] is None:
                         existing[0] = raw
-                    if packed is not None:
-                        existing[1] = packed
+                    if gz is not None:
+                        existing[1] = gz
+                    if zs is not None:
+                        existing[2] = zs
                 _STYLESHEET_CACHE.move_to_end(key)
                 while len(_STYLESHEET_CACHE) > _STYLESHEET_LIMIT:
                     _STYLESHEET_CACHE.popitem(last=False)
-            return packed if compress and packed is not None else raw
+            if encoding == "zstd" and zs is not None:
+                return zs
+            if encoding == "gzip" and gz is not None:
+                return gz
+            return raw
         finally:
             with _STYLESHEET_LOCK:
                 _STYLESHEET_INFLIGHT.pop(key, None)
@@ -375,36 +521,151 @@ def stylesheet_response(request: Request, web: Path) -> Response:
     两个分支各改一处也几乎必然撞在一起。但拆开只是仓库里的事：页面仍然只取一份
     `/app.css`，不给首屏加二十来个阻塞请求，层叠顺序也不必写进 `index.html`。
 
-    ETag 不能照 `asset_response()` 只看单个文件的 mtime 和字节数，改任何一份分区
-    都要让它失效，所以取全部分区的 (mtime_ns, 字节数) 摘要。仍然不读文件内容。
+    ETag 取全部分区的 (mtime_ns, 字节数) 摘要。当请求带匹配的 `?v=` 时签发
+    `private, max-age=31536000, immutable`；未带或版本不匹配时保持 `no-cache`。
     """
-    parts = css_parts(web)
+    parts, stamp, ver, total_size = _css_stamp(web)
     if not parts:
         return PlainTextResponse("missing", status_code=404)
-    stats = [(path, path.stat()) for path in parts]
-    stamp = "|".join(
-        f"{path.name}:{stat.st_mtime_ns:x}:{stat.st_size:x}"
-        for path, stat in stats
+    encoding = (
+        _negotiate_encoding(request.headers.get("accept-encoding", ""))
+        if total_size >= _GZIP_MINIMUM
+        else None
     )
-    total_size = sum(stat.st_size for _, stat in stats)
-    compress = total_size >= _GZIP_MINIMUM and _accepts_gzip(request.headers.get("accept-encoding", ""))
-    etag = f'"peach-css-{hashlib.sha256(stamp.encode()).hexdigest()[:16]}{"-gz" if compress else ""}"'
+    suffix = "-zstd" if encoding == "zstd" else ("-gz" if encoding == "gzip" else "")
+    etag = f'"peach-css-{ver}{suffix}"'
     if request.headers.get("if-none-match") == etag:
         response: Response = Response(status_code=304)
     else:
-        body = _stylesheet_bytes(web, parts, stamp, compress=compress)
-        headers = {"Content-Encoding": "gzip"} if compress else None
+        body = _stylesheet_bytes(web, parts, stamp, encoding=encoding)
+        headers = {"Content-Encoding": encoding} if encoding else None
         response = Response(b"" if request.method == "HEAD" else body,
                             media_type="text/css; charset=utf-8", headers=headers)
         response.headers["Content-Length"] = str(len(body))
     response.headers["Vary"] = "Accept-Encoding"
     response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "no-cache"
+    if request.query_params.get("v") == ver:
+        response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    else:
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 
-@router.api_route("/", methods=["GET", "HEAD"])
-def index(request: Request, args: dict[str, str] = Depends(require_page_auth)):
+def _read_page_template(page_path: Path) -> tuple[tuple[int, int], str] | None:
+    """按 `(mtime_ns, size)` 内存缓存 80 KB `web/index.html`，免去每次导航重读磁盘。"""
+    try:
+        st = page_path.stat()
+    except OSError:
+        return None
+    if not page_path.is_file():
+        return None
+    key = str(page_path)
+    sig = (st.st_mtime_ns, st.st_size)
+    with _HTML_TEMPLATE_LOCK:
+        hit = _HTML_TEMPLATE_CACHE.get(key)
+        if hit is not None and hit[:2] == sig:
+            return sig, hit[2]
+    text = page_path.read_text(encoding="utf-8")
+    with _HTML_TEMPLATE_LOCK:
+        if len(_HTML_TEMPLATE_CACHE) >= 8:
+            _HTML_TEMPLATE_CACHE.clear()
+        _HTML_TEMPLATE_CACHE[key] = (sig[0], sig[1], text)
+    return sig, text
+
+
+def _entry_asset_versions(web: Path) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for route_url, rel in (
+        ("/dist/peach-app.css", web / "dist" / "peach-app.css"),
+        ("/board.css", web / "board.css"),
+        ("/dist/peach-app.js", web / "dist" / "peach-app.js"),
+    ):
+        try:
+            st = rel.stat()
+        except OSError:
+            continue
+        versions[route_url] = _asset_version_token(st)
+    _, _, css_ver, _ = _css_stamp(web)
+    if css_ver:
+        versions["/app.css"] = css_ver
+    return versions
+
+
+def _encode_inline_json(value: object) -> str:
+    if _MSGSPEC_ENCODER is not None:
+        try:
+            raw = _MSGSPEC_ENCODER.encode(value).decode("utf-8")
+            return raw.replace("<", "\\u003c")
+        except TypeError:
+            pass
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+
+
+def _inline_bootstrap_payload(request: Request, contract, tutorial_progress: dict | None) -> dict | None:
+    """构建内联 `#peach-bootstrap` 快照，免去首屏 `/api/bootstrap`、`/healthz` 与初始 `/api/result-updates` 往返。"""
+    from . import routes_api, routes_configuration, web_contract, web_tasks
+    try:
+        settings_payload = web_contract.dispatch_api_get(contract, "/api/settings", {})
+        updates = web_tasks.q_result_updates(contract, {})
+        return {
+            "sources": routes_api.sources_payload(request),
+            "settings": settings_payload,
+            "libraries": routes_api.libraries_payload(),
+            "tutorial_progress": tutorial_progress if tutorial_progress is not None else web_contract.dispatch_api_get(
+                contract, "/api/tutorial-progress", {},
+            ),
+            "configurable": routes_configuration.configurable(request),
+            "result_versions": updates["result_versions"],
+        }
+    except sqlite3.Error:
+        return None
+
+
+def _compressed_html_response(html: str, request: Request, *, cache_key: str) -> Response:
+    """预压缩 HTML 壳（zstd/gzip）并缓存短 LRU，降低重复导航的 CPU 消耗。"""
+    encoding = _negotiate_encoding(request.headers.get("accept-encoding", ""))
+    with _SHELL_CACHE_LOCK:
+        entry = _SHELL_CACHE.get(cache_key)
+        if entry is not None:
+            _SHELL_CACHE.move_to_end(cache_key)
+            raw = entry[0]
+            gz = entry[1]
+            zs = entry[2]
+        else:
+            raw = None
+            gz = None
+            zs = None
+    if raw is None:
+        raw = html.encode("utf-8")
+        entry = [raw, None, None]
+        with _SHELL_CACHE_LOCK:
+            _SHELL_CACHE[cache_key] = entry
+            _SHELL_CACHE.move_to_end(cache_key)
+            while len(_SHELL_CACHE) > _SHELL_CACHE_LIMIT:
+                _SHELL_CACHE.popitem(last=False)
+    headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+    if encoding == "zstd" and _stdlib_zstd is not None and len(raw) >= _GZIP_MINIMUM:
+        if zs is None:
+            zs = _stdlib_zstd.compress(raw, level=_ZSTD_LEVEL)
+            with _SHELL_CACHE_LOCK:
+                if cache_key in _SHELL_CACHE:
+                    _SHELL_CACHE[cache_key][2] = zs
+        headers["Content-Encoding"] = "zstd"
+        return Response(b"" if request.method == "HEAD" else zs, media_type="text/html; charset=utf-8", headers=headers)
+    if encoding == "gzip" and len(raw) >= _GZIP_MINIMUM:
+        if gz is None:
+            gz = gzip.compress(raw, compresslevel=_GZIP_LEVEL, mtime=0)
+            with _SHELL_CACHE_LOCK:
+                if cache_key in _SHELL_CACHE:
+                    _SHELL_CACHE[cache_key][1] = gz
+        headers["Content-Encoding"] = "gzip"
+        return Response(b"" if request.method == "HEAD" else gz, media_type="text/html; charset=utf-8", headers=headers)
+    return Response(b"" if request.method == "HEAD" else raw, media_type="text/html; charset=utf-8", headers=headers)
+
+
+def _render_index_sync(request: Request, args: dict[str, str]) -> Response:
+    from .web_state import revision_snapshot
+
     settings = request.app.state.settings
     auth_target = query_auth_redirect(request)
     if auth_target is not None:
@@ -419,33 +680,86 @@ def index(request: Request, args: dict[str, str] = Depends(require_page_auth)):
         response = HTMLResponse(html)
         response.headers["Cache-Control"] = "no-store"
         return response
-    if not settings.page_path.is_file():
+    template = _read_page_template(settings.page_path)
+    if template is None:
         return PlainTextResponse("Peach page missing", status_code=500)
+    template_sig, html = template
     shape = getattr(request.state, "entity_shape", None)
     editor = "edit" in request.query_params and _copy_editor_available() and loopback_client(request)
+    migrating = _ledger_migrating(request)
+    contract = request.app.state.web_contract
     from .client_updates import runtime_identity
-    html = settings.page_path.read_text(encoding="utf-8")
     from .web_tutorial import q_tutorial_progress
-    try:
-        # 启动迁移期间不读账本：页面壳照给，教程入口按未完成显示。
-        if not _ledger_migrating(request) and q_tutorial_progress(request.app.state.web_contract)['completed']:
-            html = html.replace('id="tutorialBtn"', 'id="tutorialBtn" hidden', 1)
-    except sqlite3.Error:
-        # 账本不可读时仍可进入配置；教程客户端保留“未取得状态”的提示与重试入口。
-        pass
-    entries = {'peach-client-runtime': runtime_identity()}
+
+    tutorial_progress = None
+    tutorial_hidden = False
+    bootstrap_payload = None
+    with revision_snapshot():
+        if not migrating:
+            try:
+                tutorial_progress = q_tutorial_progress(contract)
+                if tutorial_progress["completed"]:
+                    tutorial_hidden = True
+                    html = html.replace('id="tutorialBtn"', 'id="tutorialBtn" hidden', 1)
+            except sqlite3.Error:
+                # 账本不可读时仍可进入配置；教程客户端保留“未取得状态”的提示与重试入口。
+                pass
+            bootstrap_payload = _inline_bootstrap_payload(request, contract, tutorial_progress)
+
+    # 给 4 个入口资产挂上 `?v=` 版本戳，允许匹配版本走 immutable 长期缓存；附带 modulepreload 预取提示。
+    web = settings.page_path.parent
+    asset_versions = _entry_asset_versions(web)
+    preload_links: list[str] = []
+    if "/dist/peach-app.css" in asset_versions:
+        html = html.replace(
+            'href="/dist/peach-app.css"',
+            f'href="/dist/peach-app.css?v={asset_versions["/dist/peach-app.css"]}"',
+            1,
+        )
+    if "/app.css" in asset_versions:
+        html = html.replace(
+            'href="/app.css"',
+            f'href="/app.css?v={asset_versions["/app.css"]}"',
+            1,
+        )
+    if "/board.css" in asset_versions:
+        html = html.replace(
+            'href="/board.css"',
+            f'href="/board.css?v={asset_versions["/board.css"]}"',
+            1,
+        )
+    if "/dist/peach-app.js" in asset_versions:
+        js_url = f'/dist/peach-app.js?v={asset_versions["/dist/peach-app.js"]}'
+        if 'src="/dist/peach-app.js"' in html:
+            html = html.replace('src="/dist/peach-app.js"', f'src="{js_url}"', 1)
+            preload_links.append(f'<link rel="modulepreload" href="{js_url}">')
+
+    entries: dict[str, object] = {"peach-client-runtime": runtime_identity()}
+    if bootstrap_payload is not None:
+        entries["peach-bootstrap"] = bootstrap_payload
     if shape is not None:
-        entries['peach-entity-shape'] = shape
-    for name, entry in entries.items():
-        payload = json.dumps(entry, ensure_ascii=False).replace("<", "\\u003c")
-        script = f'<script type="application/json" id="{name}">{payload}</script>'
-        html = html.replace("</head>", script + "</head>", 1) if "</head>" in html else html + script
+        entries["peach-entity-shape"] = shape
+    injected = "".join(preload_links) + "".join(
+        f'<script type="application/json" id="{name}">{_encode_inline_json(entry)}</script>'
+        for name, entry in entries.items()
+    )
+    if injected:
+        html = html.replace("</head>", injected + "</head>", 1) if "</head>" in html else html + injected
     if editor:
         html = _with_copy_editor(html)
-    response = HTMLResponse(html)
-    response.headers["Cache-Control"] = "no-store"
+
+    shell_key = hashlib.blake2b(
+        f"{template_sig}|{asset_versions}|{tutorial_hidden}|{editor}|{injected}".encode("utf-8"),
+        digest_size=12,
+    ).hexdigest()
+    response = _compressed_html_response(html, request, cache_key=shell_key)
     set_auth_cookie(response, request)
     return response
+
+
+@router.api_route("/", methods=["GET", "HEAD"])
+async def index(request: Request, args: dict[str, str] = Depends(require_page_auth)):
+    return await run_in_fast_local(_render_index_sync, request, args)
 
 
 def _copy_editor_available() -> bool:
@@ -917,16 +1231,18 @@ def _read_answers(
 
 @router.api_route("/app.css", methods=["GET", "HEAD"])
 @router.api_route("/board.css", methods=["GET", "HEAD"])
-def app_asset(request: Request, args: dict[str, str] = Depends(require_asset_auth)):
+async def app_asset(request: Request, args: dict[str, str] = Depends(require_asset_auth)):
     """页面共用样式，分区在 `web/css/`，BoardUI 样式与 index.html 同目录。"""
     name = request.url.path.lstrip("/")
     web = request.app.state.settings.page_path.parent
     if name == "app.css":
-        return stylesheet_response(request, web)
+        return await run_in_fast_local(stylesheet_response, request, web)
     path = web / name
     if not path.is_file():
         return PlainTextResponse("missing", status_code=404)
-    return asset_response(request, path, "text/css")
+    return await run_in_fast_local(
+        asset_response, request, path, "text/css", allow_version_immutable=True,
+    )
 
 
 _BUNDLE_NAMES = frozenset({"peach-app.js", "peach-app.css", "peach-pages.js", "peach-pages.css"})
@@ -935,8 +1251,7 @@ _BUNDLE_NAMES = frozenset({"peach-app.js", "peach-app.css", "peach-pages.js", "p
 def _bundle_response(request: Request, name: str) -> Response:
     """`web/dist/` 下的一份产物。名字不合法或文件不在都是 404，浏览器直接打开时由错误页说。
 
-    固定名的入口每次复验；带哈希的 chunk 内容不变，长期缓存。压缩协商若要按文件挑预压缩副本，
-    包在这里返回的响应外面即可，名字校验与缓存头不随之改变。
+    固定名的入口每次复验，带匹配 `?v=` 时可走 immutable；带哈希的 chunk 内容不变，长期缓存。
     """
     chunk = BUNDLE_CHUNK_NAME.fullmatch(name) is not None
     if name not in _BUNDLE_NAMES and not chunk:
@@ -945,29 +1260,31 @@ def _bundle_response(request: Request, name: str) -> Response:
     if not path.is_file():
         raise HTTPException(404)
     media = "text/css" if name.endswith(".css") else "text/javascript"
-    return asset_response(request, path, media, immutable=chunk)
+    return asset_response(
+        request, path, media, immutable=chunk, allow_version_immutable=name in _BUNDLE_NAMES,
+    )
 
 
 # 两条字面量路由必须注册在 `/dist/{name}` 之前：路由按注册顺序匹配。
 @router.api_route("/dist/peach-pages.js", methods=["GET", "HEAD"])
 @router.api_route("/dist/peach-pages.css", methods=["GET", "HEAD"])
-def page_bundle(request: Request):
+async def page_bundle(request: Request):
     """入口页的页面包，不要会话（ADR-0094）：登录页要在拿到会话之前出图。
 
     放行的只有这两个文件。它们提交进 Git、随仓库分发，不读账本、不含配置与凭据，内容不随
     登录与否变化；页面包也不 import 别的产物。其余 `/dist/*` 仍走下面那条要会话的路由。
     """
-    return _bundle_response(request, request.url.path.rsplit("/", 1)[1])
+    return await run_in_fast_local(_bundle_response, request, request.url.path.rsplit("/", 1)[1])
 
 
 @router.api_route("/dist/{name}", methods=["GET", "HEAD"])
-def app_bundle(request: Request, name: str,
-               args: dict[str, str] = Depends(require_asset_auth)):
+async def app_bundle(request: Request, name: str,
+                     args: dict[str, str] = Depends(require_asset_auth)):
     """`frontend/` 的主包入口使用固定文件名、会话认证与 ETag 复验，按页拆出的 chunk 带内容哈希、长期缓存。
 
     产物提交进 Git；只提供主包、主包 chunk 与页面包的 JS/CSS，文件名不接受路径分隔符或附带扩展名。
     """
-    return _bundle_response(request, name)
+    return await run_in_fast_local(_bundle_response, request, name)
 
 
 @router.api_route("/dev/agentation.js", methods=["GET", "HEAD"])
@@ -1115,7 +1432,7 @@ def asset_route_redirect(request: Request, item_id: int, seed_id: int | None = N
 
 @router.api_route("/jav/movie/{code}", methods=["GET", "HEAD"])
 @router.api_route("/works/{code}", methods=["GET", "HEAD"])
-def work_route(request: Request, code: str, args: dict[str, str] = Depends(require_page_auth)):
+async def work_route(request: Request, code: str, args: dict[str, str] = Depends(require_page_auth)):
     from .sample_images import code_key
 
     key = code_key(code)
@@ -1124,7 +1441,7 @@ def work_route(request: Request, code: str, args: dict[str, str] = Depends(requi
     path = f"/works/{quote(key, safe='')}"
     if request.url.path != path:
         return _page_redirect(request, path)
-    return index(request, args)
+    return await index(request, args)
 
 
 @router.api_route("/follow/item/{item_id}", methods=["GET", "HEAD"])
@@ -1163,25 +1480,18 @@ def ai_authorization_result(request: Request, _args=Depends(require_page_auth)):
 
 
 @router.api_route("/settings/{section}", methods=["GET", "HEAD"])
-def settings_section_route(request: Request, section: str,
-                           args: dict[str, str] = Depends(require_page_auth)):
+async def settings_section_route(request: Request, section: str,
+                                 args: dict[str, str] = Depends(require_page_auth)):
     if section not in {"appearance", "playback", "jav", "search", "content", "library",
                        "subscriptions", "ai", "downloads", "network", "maintenance", "diagnostics"}:
         raise HTTPException(404, "not found")
-    return index(request, args)
+    return await index(request, args)
 
 
-@router.api_route("/performers/{name:path}", methods=["GET", "HEAD"])
-@router.api_route("/studios/{name:path}", methods=["GET", "HEAD"])
-@router.api_route("/creators/{name:path}", methods=["GET", "HEAD"])
-@router.api_route("/series/{name:path}", methods=["GET", "HEAD"])
-@router.api_route("/agencies/{name:path}", methods=["GET", "HEAD"])
-@router.api_route("/tags/{name:path}", methods=["GET", "HEAD"])
-def entity_route(request: Request, name: str,
-                 args: dict[str, str] = Depends(require_page_auth)):
+def _resolve_entity_route_sync(request: Request, name: str, args: dict[str, str]) -> Response:
     if not request.app.state.settings.configured or _ledger_migrating(request):
         # 启动迁移期间不查实体：给页面壳，页面自己的请求会拿到「正在更新本地数据库」。
-        return index(request, args)
+        return _render_index_sync(request, args)
     from .web_entity import INDEX_ENTITY_KINDS, entity_id_redirect, entity_page_shape
 
     prefix = request.url.path.split("/", 2)[1]
@@ -1208,7 +1518,18 @@ def entity_route(request: Request, name: str,
         path = f"/{prefix}/{entity['id']}"
         if request.url.path != path:
             return _page_redirect(request, path)
-    return index(request, args)
+    return _render_index_sync(request, args)
+
+
+@router.api_route("/performers/{name:path}", methods=["GET", "HEAD"])
+@router.api_route("/studios/{name:path}", methods=["GET", "HEAD"])
+@router.api_route("/creators/{name:path}", methods=["GET", "HEAD"])
+@router.api_route("/series/{name:path}", methods=["GET", "HEAD"])
+@router.api_route("/agencies/{name:path}", methods=["GET", "HEAD"])
+@router.api_route("/tags/{name:path}", methods=["GET", "HEAD"])
+async def entity_route(request: Request, name: str,
+                       args: dict[str, str] = Depends(require_page_auth)):
+    return await run_in_fast_local(_resolve_entity_route_sync, request, name, args)
 
 
 @router.api_route("/assets/{item_id}", methods=["GET", "HEAD"])
@@ -1253,6 +1574,6 @@ def entity_route(request: Request, name: str,
 @router.api_route("/settings", methods=["GET", "HEAD"])
 # 「应用与维护」之下的子页「修复与迁移」，不在配置分区里。
 @router.api_route("/settings/maintenance/repairs", methods=["GET", "HEAD"])
-def client_route(request: Request, item_id: int | None = None,
-                 args: dict[str, str] = Depends(require_page_auth)):
-    return index(request, args)
+async def client_route(request: Request, item_id: int | None = None,
+                       args: dict[str, str] = Depends(require_page_auth)):
+    return await index(request, args)

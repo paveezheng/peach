@@ -64,8 +64,11 @@ class IdleWork:
         return prefs[flag] and window_open(prefs["window"])
 
     def _clear_idle_batch(self) -> None:
+        was_active = self.contract.idle_batch_active or self.contract.idle_batch_until > 0.0
         self.contract.idle_batch_active = False
         self.contract.idle_batch_until = 0.0
+        if was_active and hasattr(self.contract, "events"):
+            self.contract.events.notify("result")
 
     def step(self, prefs: dict) -> None:
         kinds = {kind for kind, flag in MEDIA_FLAGS.items() if prefs[flag]}
@@ -97,6 +100,8 @@ class IdleWork:
                 self.contract.idle_batch_until = (
                     time.monotonic() + IDLE_BATCH_GRACE_SECONDS if remaining else 0.0
                 )
+                if not remaining and hasattr(self.contract, "events"):
+                    self.contract.events.notify("result")
         elif self._allowed("precompute_idle"):
             self._clear_idle_batch()
             self._warm_page()

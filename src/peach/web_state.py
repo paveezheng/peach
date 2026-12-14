@@ -43,6 +43,7 @@ from .config import (
 from . import avatar_face
 from . import brand_marks
 from . import jav_poster_crop
+from . import review_csv
 from .jobs import BackgroundJob
 from .media import normalized_path
 from .platform import translate_ledger_path
@@ -50,6 +51,7 @@ from .platform import translate_ledger_path
 # 规则必须和 `/logo` 用的是同一个函数，否则可用性判定迟早和取图对不上。
 from .previews import ENTITY_IMAGE_KINDS, LOGO_VARIANTS, entity_image_key, logo_key
 from .repository import LedgerDatabase, writing_in_background
+from .sse_events import EventBus
 from .task_runs import TaskRunStore
 
 LOGGER = logging.getLogger(__name__)
@@ -75,19 +77,144 @@ def revision_snapshot():
         _REVISION_SNAPSHOT.reset(token)
 
 
+_EMPTY_STAMPS: Mapping[str, tuple[str, int, int, int]] = {}
+
+
 class AvatarRootIndex(NamedTuple):
     """`avatar_root` 一次扫描的产物。两样东西同处一个目录，分开扫就是白扫两遍。
 
     `entity_images` 是已装实体图的 casefold 落盘名到它的版本（修改时间的十六进制纳秒），
-    `generated` 是已经裁好的头像资产 id，`face_files` 是已存在 `.face.json` 边车的 casefold 主名。
-    两者的判据不一样，故意不合并成一个集合：实体图有就是有、没有就是没有，而头像是按需生成的，
-    「目录里没有」只说明还没裁过。
+    `generated` 是已经裁好的头像资产 id，`face_files` 是已存在 `.face.json` 边车的 casefold 主名，
+    `face_stamps` / `provenance_stamps` 顺带记下单次 scandir 拿到的 `(path, mtime_ns, size, ino)`，
+    避免 `avatar_focus` 与 `user_entity_image` 逐个实体再做 `stat()`。
     """
 
     entity_images: Mapping[str, str]
     generated: frozenset[int]
     face_files: frozenset[str] = frozenset()
     settling: bool = False
+    face_stamps: Mapping[str, tuple[str, int, int, int]] = _EMPTY_STAMPS
+    provenance_stamps: Mapping[str, tuple[str, int, int, int]] = _EMPTY_STAMPS
+
+
+class _DirSnapshot(NamedTuple):
+    root: Path
+    mtime_ns: int | None
+    settling: bool
+    scanned_at: float
+    checked_at: float
+    ttl: float
+    watch_gen: int
+    value: object
+
+
+class _SnapshotBucketEntry(NamedTuple):
+    mtime_ns: int | None
+    settling: bool
+    scanned_at: float
+    checked_at: float
+    watch_gen: int
+    files: Mapping[str, Path]
+
+
+#: watchdog 启用时目录索引的安全复核间隔（秒），期间跳过 os.stat。
+WATCH_RECHECK_SECONDS = 1.5
+#: 嵌套快照桶缓存上限（支持 256×8 位置全常驻）。
+SNAPSHOT_BUCKET_LIMIT = 2048
+
+
+class _LocalDirWatcher:
+    """基于 watchdog 监听本地数据目录变更，驱动无锁目录快照失效与 SSE 通知。"""
+
+    def __init__(self, on_change) -> None:
+        self._on_change = on_change
+        self._observer = None
+        self._lock = threading.Lock()
+        self._watched: dict[str, bool] = {}  # abs_dir -> recursive
+        self._generations: dict[str, int] = {}
+        self._started = False
+
+    def start(self, roots: list[tuple[Path, bool, str]]) -> None:
+        try:
+            from watchdog.events import FileSystemEventHandler
+            from watchdog.observers import Observer
+        except Exception:
+            return
+
+        watcher = self
+
+        class _Handler(FileSystemEventHandler):
+            def __init__(self, root_key: str, recursive: bool, topic: str) -> None:
+                self._root_key = root_key
+                self._recursive = recursive
+                self._topic = topic
+
+            def on_any_event(self, event) -> None:
+                src = getattr(event, "src_path", None)
+                dest = getattr(event, "dest_path", None)
+                watcher._bump(self._root_key, src, dest, self._recursive, self._topic)
+
+        observer = Observer()
+        scheduled = 0
+        for root, recursive, topic in roots:
+            try:
+                if not root.is_dir():
+                    continue
+                key = os.path.abspath(os.fspath(root))
+                if key in self._watched:
+                    continue
+                observer.schedule(_Handler(key, recursive, topic), key, recursive=recursive)
+                self._watched[key] = recursive
+                self._generations.setdefault(key, 0)
+                scheduled += 1
+            except Exception:
+                continue
+        if scheduled == 0:
+            return
+        try:
+            observer.daemon = True
+            observer.start()
+        except Exception:
+            self._watched.clear()
+            return
+        self._observer = observer
+        self._started = True
+
+    def _bump(self, root_key: str, src: str | None, dest: str | None, recursive: bool, topic: str) -> None:
+        with self._lock:
+            self._generations[root_key] = self._generations.get(root_key, 0) + 1
+            if recursive:
+                for raw in (src, dest):
+                    if raw:
+                        parent = os.path.abspath(os.path.dirname(raw))
+                        self._generations[parent] = self._generations.get(parent, 0) + 1
+        try:
+            self._on_change(root_key, topic)
+        except Exception:
+            LOGGER.debug("dir watcher callback failed", exc_info=True)
+
+    def generation(self, path: Path) -> int:
+        if not self._started:
+            return -1
+        key = os.path.abspath(os.fspath(path))
+        if key in self._watched:
+            return self._generations.get(key, 0)
+        # 递归监听根目录下的嵌套子桶（例如 snapshot_root/<loc>/<h0h1>）。
+        for root_key, recursive in self._watched.items():
+            if recursive and (key == root_key or key.startswith(root_key + os.sep)):
+                return self._generations.get(key, 0) + self._generations.get(root_key, 0)
+        return -1
+
+    def stop(self) -> None:
+        observer = self._observer
+        self._observer = None
+        self._started = False
+        if observer is not None:
+            try:
+                observer.stop()
+                observer.join(timeout=2.0)
+            except Exception:
+                pass
 
 
 
@@ -214,6 +341,14 @@ class WebContract:
         self._avatar_focus_cache: OrderedDict[tuple[str, int, int, int], dict | None] = OrderedDict()
         self._provenance_cache: OrderedDict[tuple[str, int, int, int], bool] = OrderedDict()
         self._snapshot_parents: tuple[Path, ...] | None = None
+        #: 无锁原子替换的目录快照指针，消除高频目录索引读取上的锁争用。
+        self._dir_snapshots: dict[str, _DirSnapshot] = {}
+        #: M5：嵌套快照桶（<location>/<h0h1>）按桶目录 mtime_ns 缓存，避免落入 media_io.bounded。
+        self._snapshot_buckets: OrderedDict[str, _SnapshotBucketEntry] = OrderedDict()
+        self._snapshot_buckets_lock = threading.Lock()
+        self._dir_watcher: _LocalDirWatcher | None = None
+        #: O(1) 缓存对象 id 引用计数，替代原先 O(N) 线性扫描。
+        self._cached_object_ids: dict[int, int] = {}
         #: 每次 cache_bust 递增。在途计算据此判断自己出发后缓存是否失效过。
         self.cache_generation = 0
         self.revision_cache_keys: set[str] = set()
@@ -234,14 +369,17 @@ class WebContract:
         #: 空闲批处理队列是否仍有待处理项；供 `/api/result-updates` 节流，不改变 API `busy` 语义。
         self.idle_batch_active = False
         self.idle_batch_until = 0.0
-        #: 实体图与 `.face.json` 边车的稳定版本缓存：(目录路径, mtime_ns, 扫描时刻, 写入稳定中, 摘要)。
-        self._avatar_entity_sig: tuple[Path, int, float, bool, str] | None = None
+        #: 实体图与 `.face.json` 边车的稳定版本缓存：(目录路径, mtime_ns, 扫描时刻, 写入稳定中, 摘要, watch_gen, checked_at)。
+        self._avatar_entity_sig: tuple[Path, int, float, bool, str, int, float] | None = None
         self.stale_refreshing: set[str] = set()
         self._stale_refresher = None
         self.follow_check_lock = threading.Lock()
+        #: 进程内 SSE 事件总线，接收写入、任务、目录监视与迁移通知。
+        self.events = EventBus(self.db_path)
         #: 任务中心。每个后台任务的开始、进度与结束都写这一张表，`/tasks` 只读它。
         #: 只读端由 `api` 关掉写入：那边的账本是复制来的，写一行就是一处合不回去的分叉。
         self.task_runs = TaskRunStore(self.database)
+        self.task_runs.on_change = lambda: self.events.notify("tasks")
         #: 整理设置由组合根注入；垃圾检查由扫描和后处理共用领域规则。
         self.download_organize_templates = lambda: {}
         #: 后继调度（ADR-0040）。导入 `avatar_followup` 就是它的登记动作：调度器本身
@@ -309,6 +447,28 @@ class WebContract:
         return BackgroundJob(name, id_key=id_key, task_key=task_key,
                              runs=self.task_runs, followup_runner=self.followups)
 
+    def _track_cached_add(self, value: object) -> None:
+        obj_id = id(value)
+        self._cached_object_ids[obj_id] = self._cached_object_ids.get(obj_id, 0) + 1
+
+    def _track_cached_remove(self, value: object) -> None:
+        obj_id = id(value)
+        count = self._cached_object_ids.get(obj_id, 0)
+        if count <= 1:
+            self._cached_object_ids.pop(obj_id, None)
+        else:
+            self._cached_object_ids[obj_id] = count - 1
+
+    def _rebuild_cached_object_ids(self) -> None:
+        counts: dict[int, int] = {}
+        for entry in self.cache.values():
+            oid = id(entry[2])
+            counts[oid] = counts.get(oid, 0) + 1
+        for entry in self.keyed_cache.values():
+            oid = id(entry[2])
+            counts[oid] = counts.get(oid, 0) + 1
+        self._cached_object_ids = counts
+
     def cached(self, key, fn, *, ttl: float = CACHE_TTL, version=None):
         """带 TTL 的读缓存。`fn` 刻意在锁外算——它会读 CSV、查库，拿着锁算会把
         并发请求全串起来。
@@ -338,11 +498,16 @@ class WebContract:
             if generation == self.cache_generation or key in self.revision_cache_keys:
                 # 时间戳沿用进入时的 now：算得比 TTL 还久的结果直接算过期，
                 # 宁可下次重算，也不要把一份已经旧了的数据当新的用。
+                previous = self.cache.get(key)
+                if previous is not None:
+                    self._track_cached_remove(previous[2])
                 self.cache[key] = (now, version, value)
+                self._track_cached_add(value)
                 self.cache_started[key] = generation
                 self.cache.move_to_end(key)
                 while len(self.cache) > CACHE_KEYS:
-                    evicted, _ = self.cache.popitem(last=False)
+                    evicted, evicted_entry = self.cache.popitem(last=False)
+                    self._track_cached_remove(evicted_entry[2])
                     self.cache_started.pop(evicted, None)
                     # 键空间不封闭的聚合（按作者、按筛选口径）的锁和登记跟着结果一起走，
                     # 否则这两份只增不减。正被别的线程拿着的锁摘掉也无妨，持有者手里还有它；
@@ -384,10 +549,15 @@ class WebContract:
         value = fn()
         with self.cache_lock:
             if generation == self.cache_generation or version is not None:
+                previous = self.keyed_cache.get(key)
+                if previous is not None:
+                    self._track_cached_remove(previous[2])
                 self.keyed_cache[key] = (now, version, value)
+                self._track_cached_add(value)
                 self.keyed_cache.move_to_end(key)
                 while len(self.keyed_cache) > maxsize:
-                    self.keyed_cache.popitem(last=False)
+                    _, evicted_entry = self.keyed_cache.popitem(last=False)
+                    self._track_cached_remove(evicted_entry[2])
         return value
 
     def ledger_revision(self, tables=()) -> int | None:
@@ -476,7 +646,7 @@ class WebContract:
         return self._cached_by_tables(key, fn, inputs, tables)
 
     def _refresh_later(self, key, fn, inputs, tables) -> None:
-        """一条后台线程依次重算过期的键，同一个键在途时不重复排。"""
+        """两条后台线程并行重算过期的键，避免重聚合阻塞轻聚合；同一个键在途时不重复排。"""
         from concurrent.futures import ThreadPoolExecutor
 
         def work():
@@ -485,17 +655,20 @@ class WebContract:
                 with self.cache_lock:
                     for table in set(tables):
                         self.cache_landed[table] = self.cache_landed.get(table, 0) + 1
+                self.events.notify("result")
             except Exception:  # noqa: BLE001 - 后台重算失败时下一次读照旧当场重算，原因记日志
                 LOGGER.exception("Background cache recompute %s failed", key)
                 with self.cache_lock:
-                    self.cache.pop(key, None)
+                    removed = self.cache.pop(key, None)
+                    if removed is not None:
+                        self._track_cached_remove(removed[2])
             finally:
                 with self.cache_lock:
                     self.stale_refreshing.discard(key)
 
         with self.cache_lock:
             if self._stale_refresher is None:
-                self._stale_refresher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="PeachCacheRefresh")
+                self._stale_refresher = ThreadPoolExecutor(max_workers=2, thread_name_prefix="PeachCacheRefresh")
             refresher = self._stale_refresher
         refresher.submit(work)
 
@@ -522,11 +695,45 @@ class WebContract:
             version = (tuple(tables), revision, *inputs) if tables else (revision, *inputs)
             return self.cached(key, compute, ttl=CACHE_TTL if revision is None else math.inf, version=version)
 
+    def start_dir_watcher(self) -> None:
+        """启用 watchdog 监听本机数据根目录，为目录索引提供 0-stat 无锁快路径与即时 SSE 通知。"""
+        if self._dir_watcher is not None:
+            return
+        candidate_key = os.path.abspath(os.fspath(self.candidate_root))
+
+        def _on_dir_change(root_key: str, topic: str) -> None:
+            if root_key == candidate_key:
+                review_csv.invalidate_candidate_version_cache(self.candidate_root)
+            self.events.notify(topic)
+
+        watcher = _LocalDirWatcher(_on_dir_change)
+        roots: list[tuple[Path, bool, str]] = [
+            (self.cover_root, False, "result"),
+            (self.avatar_root, False, "result"),
+            (self.logo_root, False, "result"),
+            (self.poster_root, False, "result"),
+            (self.candidate_root, False, "result"),
+            (self.db_path.parent, False, "all"),
+        ]
+        if self.snapshot_root is not None:
+            roots.append((self.snapshot_root, True, "result"))
+        watcher.start(roots)
+        self._dir_watcher = watcher
+        if watcher.generation(self.candidate_root) >= 0:
+            review_csv.register_candidate_watcher(
+                self.candidate_root, lambda: watcher.generation(self.candidate_root),
+            )
+
     def stop_background_jobs(self) -> None:
         """服务关停时丢掉后台任务状态并等线程收工。
 
         谁在跑归契约自己知道，`api` 的 lifespan 不该再列一遍任务清单。
         """
+        self.events.close()
+        if self._dir_watcher is not None:
+            review_csv.unregister_candidate_watcher(self.candidate_root)
+            self._dir_watcher.stop()
+            self._dir_watcher = None
         self.resource_scan.stop()
         self.follow_job.stop()
         self.scraping_cover_job.stop()
@@ -564,6 +771,7 @@ class WebContract:
             # 按版本核验的那几条留着：版本没变就还是对的，变了下一次读自然重算。
             self.keyed_cache = OrderedDict((key, value) for key, value in self.keyed_cache.items()
                                            if value[1] is not None)
+            self._rebuild_cached_object_ids()
             # 在途计算靠这个数认出「我出发之后缓存失效过」，从而放弃写回。
             self.cache_generation += 1
             # 前台写入之后，出发更早的那份缓存不许再先回旧值：写的人要立刻看到自己写的。
@@ -571,17 +779,14 @@ class WebContract:
                 self.background_generation = self.cache_generation
             else:
                 self.foreground_generation = self.cache_generation
+        self.events.notify("result")
 
     def is_cached_object(self, value: object) -> bool:
-        """对象当前是否正驻留在契约聚合/LRU 缓存中，供 HTTP 层安全复用预序列化字节。"""
+        """O(1) 判定对象是否仍驻留在契约缓存中（不再线性扫描 384 条目）。"""
         with self.cache_lock:
-            for entry in self.cache.values():
-                if entry[2] is value:
-                    return True
-            for entry in self.keyed_cache.values():
-                if entry[2] is value:
-                    return True
-            return False
+            if not self.cache and not self.keyed_cache:
+                return False
+            return self._cached_object_ids.get(id(value), 0) > 0
 
     def read_connection(self):
         return self.database.read_connection()
@@ -637,6 +842,7 @@ class WebContract:
         """配套本地海报安装或清理后递增版本号，通知馆藏页按需重取。"""
         with self.cache_lock:
             self.local_poster_version += 1
+        self.events.notify("result")
 
     def is_idle_batch_active(self, now: float | None = None) -> bool:
         """空闲批处理当前仍在执行，或处于连续两项之间的短暂衔接窗口内。"""
@@ -657,40 +863,170 @@ class WebContract:
             return frozenset()
         return frozenset(found)
 
+    def _dir_is_settling(self, key: str, root: Path) -> bool:
+        snap = self._dir_snapshots.get(key)
+        if snap is not None and snap.root == root:
+            return snap.settling
+        version = path_version(root)
+        return version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
+
     def has_local_poster(self, asset_id) -> bool:
         """是否存在本机生成的 `{asset_id}_4.jpg` 海报，优先走目录索引避免逐行 stat。"""
         name = f"{asset_id}_4.jpg"
         if name.casefold() in self.poster_index():
             return True
-        version = path_version(self.poster_root)
-        if version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000:
+        if self._dir_is_settling("poster-index", self.poster_root):
             return (self.poster_root / name).is_file()
         return False
 
     def has_snapshot(self, raw_path: str | None) -> bool:
         return self.snapshot_file(raw_path) is not None
 
+    def _snapshot_root_fast_prefixes(self) -> tuple[tuple[str, ...], frozenset[str]]:
+        cached = getattr(self, "_snapshot_fast_prefixes", None)
+        if cached is not None:
+            return cached
+        parents = self._snapshot_root_parents()
+        roots = frozenset(os.fspath(root).rstrip(os.sep) for root in parents)
+        prefixes = tuple(f"{r}{os.sep}" for r in roots)
+        cached = (prefixes, roots)
+        self._snapshot_fast_prefixes = cached
+        return cached
+
+    def _snapshot_bucket_index(self, bucket_dir: Path | str, *, is_abs_key: bool = False) -> _SnapshotBucketEntry:
+        """M5：按 `<location>/<h0h1>` 嵌套桶目录 `mtime_ns` 缓存桶内文件，跳过 `media_io.bounded`。"""
+        bucket_key = bucket_dir if (is_abs_key and isinstance(bucket_dir, str)) else os.path.abspath(os.fspath(bucket_dir))
+        req_snap = _REVISION_SNAPSHOT.get()
+        if req_snap is not None:
+            buckets_req = req_snap.get("snapshot_buckets")
+            if buckets_req is None:
+                buckets_req = {}
+                req_snap["snapshot_buckets"] = buckets_req
+            req_key = (id(self), bucket_key, self.cache_generation)
+            hit = buckets_req.get(req_key)
+            if hit is not None:
+                return hit
+
+        bucket_path = Path(bucket_key) if isinstance(bucket_dir, str) else bucket_dir
+        watcher = self._dir_watcher
+        watch_gen = watcher.generation(bucket_path) if watcher is not None else -1
+        now = time.monotonic()
+        with self._snapshot_buckets_lock:
+            cached = self._snapshot_buckets.get(bucket_key)
+        if (
+            cached is not None
+            and not cached.settling
+            and watch_gen >= 0
+            and cached.watch_gen == watch_gen
+            and now - cached.checked_at < WATCH_RECHECK_SECONDS
+        ):
+            if req_snap is not None:
+                req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = cached
+            return cached
+
+        version = path_version(bucket_path)
+        settling = version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
+        if cached is not None and cached.mtime_ns == version:
+            if version is None:
+                if now - cached.scanned_at < SETTLE_TTL:
+                    if req_snap is not None:
+                        req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = cached
+                    return cached
+            elif cached.settling == settling and (not settling or now - cached.scanned_at < SETTLE_TTL):
+                entry = cached
+                if watch_gen >= 0:
+                    entry = cached._replace(watch_gen=watch_gen, checked_at=now)
+                    with self._snapshot_buckets_lock:
+                        self._snapshot_buckets[bucket_key] = entry
+                        self._snapshot_buckets.move_to_end(bucket_key)
+                if req_snap is not None:
+                    req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = entry
+                return entry
+
+        files: dict[str, Path] = {}
+        if version is not None:
+            try:
+                base = bucket_path.resolve() if os.name != "nt" else Path(bucket_key)
+            except OSError:
+                base = Path(bucket_key)
+            try:
+                with os.scandir(base) as entries:
+                    for item in entries:
+                        if item.is_file():
+                            files[item.name.casefold()] = base / item.name
+            except OSError:
+                files = {}
+        entry = _SnapshotBucketEntry(version, settling, now, now, watch_gen, files)
+        with self._snapshot_buckets_lock:
+            self._snapshot_buckets[bucket_key] = entry
+            self._snapshot_buckets.move_to_end(bucket_key)
+            while len(self._snapshot_buckets) > SNAPSHOT_BUCKET_LIMIT:
+                self._snapshot_buckets.popitem(last=False)
+        if req_snap is not None:
+            req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = entry
+        return entry
+
     def snapshot_file(self, raw_path: str | None) -> Path | None:
-        """账本里那条接触印相路径在本机的文件；本机生成目录走目录索引，外部路径走有界探测。"""
+        """账本里那条接触印相路径在本机的文件；本机生成目录（含嵌套桶）走目录索引，外部路径走有界探测。"""
         if not raw_path:
             return None
         if self.snapshot_root is None:
             path = Path(raw_path)
             return path if path.is_file() else None
+        # 快路径：本机原生路径直接前缀命中 snapshot_root 时跳过 translate_ledger_path 与 Path 构造。
+        if isinstance(raw_path, str) and ".." not in raw_path and (not os.altsep or os.altsep not in raw_path):
+            prefixes, roots = self._snapshot_root_fast_prefixes()
+            if raw_path.startswith(prefixes):
+                parent_str, _, fname = raw_path.rpartition(os.sep)
+                if parent_str in roots:
+                    hit = self.snapshot_index().get(fname.casefold())
+                    if hit is not None:
+                        return hit
+                    if self._dir_is_settling("snapshot-index", self.snapshot_root):
+                        direct = self.snapshot_root / fname
+                        if direct.is_file():
+                            try:
+                                return direct.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(direct)))
+                            except OSError:
+                                return direct
+                    return None
+                bucket = self._snapshot_bucket_index(parent_str, is_abs_key=True)
+                hit = bucket.files.get(fname.casefold())
+                if hit is not None:
+                    return hit
+                if bucket.settling:
+                    abs_path = Path(raw_path)
+                    if abs_path.is_file():
+                        try:
+                            return abs_path.resolve() if os.name != "nt" else abs_path
+                        except OSError:
+                            return abs_path
+                return None
         translated = translate_ledger_path(raw_path)
         abs_path = Path(os.path.abspath(os.fspath(translated)))
-        if abs_path.parent in self._snapshot_root_parents():
+        parents = self._snapshot_root_parents()
+        if abs_path.parent in parents:
             hit = self.snapshot_index().get(abs_path.name.casefold())
             if hit is not None:
                 return hit
-            version = path_version(self.snapshot_root)
-            if version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000:
+            if self._dir_is_settling("snapshot-index", self.snapshot_root):
                 direct = self.snapshot_root / abs_path.name
                 if direct.is_file():
                     try:
                         return direct.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(direct)))
                     except OSError:
                         return direct
+            return None
+        if any(abs_path.is_relative_to(root) for root in parents):
+            bucket = self._snapshot_bucket_index(abs_path.parent)
+            hit = bucket.files.get(abs_path.name.casefold())
+            if hit is not None:
+                return hit
+            if bucket.settling and abs_path.is_file():
+                try:
+                    return abs_path.resolve() if os.name != "nt" else abs_path
+                except OSError:
+                    return abs_path
             return None
         try:
             from . import media_io
@@ -740,20 +1076,78 @@ class WebContract:
         `SETTLE_TTL` 缓存，版本里另记一档，目录静下来之后重扫一次才按 `ttl` 缓存。
         `ttl` 为无穷时这一份不随提交通知清掉。
 
-        同一个目录的重扫单飞：封面刮削期间目录一直在变，一屏卡片的几个并发请求同时没命中时，
-        后到的等先到的那一次扫完直接命中，不各扫一遍（重建要读两千多份边车）。
+        快路径分两级：
+        1. 请求级 `ContextVar` 快照（`revision_snapshot()` 内）：同请求重复调用 0 次 stat、0 次加锁；
+        2. 实例级无锁原子快照指针 + watchdog 监视：稳定目录在安全复核窗内 0 次 stat、0 次加锁，
+           未启用监视器或复核到期时做 1 次 stat 校验后无锁返回。
         """
+        req_snap = _REVISION_SNAPSHOT.get()
+        req_key = (id(self), key, root, self.cache_generation)
+        if req_snap is not None:
+            dir_indexes = req_snap.get("dir_indexes")
+            if dir_indexes is None:
+                dir_indexes = {}
+                req_snap["dir_indexes"] = dir_indexes
+            elif req_key in dir_indexes:
+                return dir_indexes[req_key]
+
+        now = time.monotonic()
+        snap = self._dir_snapshots.get(key)
+        # 兼容测试直接清空 self.cache.clear()：若缓存槽已空则视快照失效。
+        if snap is not None and self.cache.get(key) is None:
+            snap = None
+        watcher = self._dir_watcher
+        watch_gen = watcher.generation(root) if watcher is not None else -1
+
+        if (
+            snap is not None
+            and snap.root == root
+            and not snap.settling
+            and watch_gen >= 0
+            and snap.watch_gen == watch_gen
+            and now - snap.checked_at < WATCH_RECHECK_SECONDS
+            and now - snap.scanned_at < snap.ttl
+        ):
+            if req_snap is not None:
+                req_snap["dir_indexes"][req_key] = snap.value
+            return snap.value
+
         version = path_version(root)
+        settling = version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
+        effective_ttl = CACHE_TTL if version is None else (SETTLE_TTL if settling else ttl)
+        if (
+            snap is not None
+            and snap.root == root
+            and snap.mtime_ns == version
+            and snap.settling == settling
+            and now - snap.scanned_at < effective_ttl
+        ):
+            if watch_gen >= 0 and (snap.watch_gen != watch_gen or now - snap.checked_at >= WATCH_RECHECK_SECONDS):
+                self._dir_snapshots[key] = snap._replace(watch_gen=watch_gen, checked_at=now)
+            if req_snap is not None:
+                req_snap["dir_indexes"][req_key] = snap.value
+            return snap.value
+
         with self.cache_lock:
             lock = self.aggregate_locks.setdefault(key, threading.RLock())
             if version is not None:
                 self.revision_cache_keys.add(key)
         with lock:
             if version is None:
-                return self.cached(key, scan, version=None)
-            settling = time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
-            return self.cached(key, scan, ttl=SETTLE_TTL if settling else ttl,
-                               version=(version, settling))
+                value = self.cached(key, scan, version=None)
+            else:
+                settling = time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
+                effective_ttl = SETTLE_TTL if settling else ttl
+                value = self.cached(key, scan, ttl=effective_ttl, version=(version, settling))
+            # 沿用 cached 写入的扫描时刻，确保外部 mock time.monotonic 时 TTL 行为完全一致。
+            cached_entry = self.cache.get(key)
+            scanned_at = cached_entry[0] if cached_entry is not None else now
+            self._dir_snapshots[key] = _DirSnapshot(
+                root, version, settling, scanned_at, now, ttl if version is not None else CACHE_TTL, watch_gen, value,
+            )
+        if req_snap is not None:
+            req_snap["dir_indexes"][req_key] = value
+        return value
 
     def _cover_root_snapshot(self) -> tuple[list[tuple[str, str, tuple[int, int]]],
                                             dict[str, tuple[int, int]],
@@ -939,6 +1333,10 @@ class WebContract:
         # 大小写不敏感，改走索引不能顺手把这层容错丢了。
         return bool(key) and key.casefold() in self.cover_index()
 
+    def cover_meta(self, code: str | None) -> dict | None:
+        """单次查表返回封面完整元数据（`frame` / `poster` / `version`），避免逐字段多次查索引。"""
+        return self._cover_entry(code)
+
     def cover_version(self, code: str | None) -> str:
         """这个番号封面的版本，页面拼进 `/cover` 的 `v=`；没有封面是空串。
 
@@ -1025,15 +1423,19 @@ class WebContract:
                                      ttl=CACHE_TTL)
 
     def _scan_avatar_root(self) -> AvatarRootIndex:
-        """一次目录扫描同时收齐实体图、已裁头像与 `.face.json` 边车。目录不存在就是空集合。
+        """一次目录扫描同时收齐实体图、已裁头像与 `.face.json`/`.img.provenance.json` 边车时间戳。
 
         实体图顺手记下修改时间：换头像是原地覆盖同一个文件，地址不带版本时，同一页里
         浏览器直接复用内存里那张旧图，不刷新就看不到新的。Windows 上 `entry.stat()`
-        取自目录枚举本身，不多一次系统调用。
+        取自目录枚举本身，不多一次系统调用；顺带收齐 `.face.json` 与 `.img.provenance.json`
+        的 `(path, mtime_ns, size, ino)`，使 `avatar_focus()` / `user_entity_image()` 在稳定
+        目录上无需再逐实体做 `stat()`。
         """
         entity_images: dict[str, str] = {}
         generated: set[int] = set()
         face_files: set[str] = set()
+        face_stamps: dict[str, tuple[str, int, int, int]] = {}
+        provenance_stamps: dict[str, tuple[str, int, int, int]] = {}
         version = path_version(self.avatar_root)
         settling = version is None or (time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000)
         try:
@@ -1047,7 +1449,21 @@ class WebContract:
                             entity_images[name[:-len(".img")]] = f"{entry.stat().st_mtime_ns:x}"
                     elif name.endswith(".face.json"):
                         if entry.is_file():
-                            face_files.add(name[:-len(".face.json")])
+                            stem = name[:-len(".face.json")]
+                            face_files.add(stem)
+                            try:
+                                st = entry.stat()
+                                face_stamps[stem] = (entry.path, st.st_mtime_ns, st.st_size, st.st_ino)
+                            except OSError:
+                                pass
+                    elif name.endswith(".img.provenance.json"):
+                        if entry.is_file():
+                            stem = name[:-len(".img.provenance.json")]
+                            try:
+                                st = entry.stat()
+                                provenance_stamps[stem] = (entry.path, st.st_mtime_ns, st.st_size, st.st_ino)
+                            except OSError:
+                                pass
                     elif name.endswith(".jpg"):
                         # 头像按资产 id 落盘。生成中途的 `<id>.<格>.tmp.jpg` 不算数，
                         # 它随时会被删掉或改名。
@@ -1055,25 +1471,56 @@ class WebContract:
                         if stem.isdigit() and entry.is_file():
                             generated.add(int(stem))
         except OSError:
-            return AvatarRootIndex({}, frozenset(), frozenset(), True)
-        return AvatarRootIndex(entity_images, frozenset(generated), frozenset(face_files), settling)
+            return AvatarRootIndex({}, frozenset(), frozenset(), True, _EMPTY_STAMPS, _EMPTY_STAMPS)
+        return AvatarRootIndex(
+            entity_images,
+            frozenset(generated),
+            frozenset(face_files),
+            settling,
+            face_stamps,
+            provenance_stamps,
+        )
 
     def avatar_entity_version(self) -> str:
         """实体图（`*.img`）与取景边车（`*.face.json`）的版本摘要。
 
         `avatar_root` 同时存放实体图与 `/avatar` 按需裁出的 `{asset_id}.jpg`；后者不改变
-        实体图或 `has_avatar` 判定。目录未变时单次 `stat()` 即命中缓存；目录变更后仅对
-        `*.img` 与 `*.face.json` 计算摘要，按需裁图不会推动结果版本或相关缓存失效。
+        实体图或 `has_avatar` 判定。目录未变时单次 `stat()`（或 watchdog 活跃时 0 次 stat）
+        即命中缓存；目录变更后仅对 `*.img` 与 `*.face.json` 计算摘要，按需裁图不会推动结果版本。
         """
         root = self.avatar_root
+        req_snap = _REVISION_SNAPSHOT.get()
+        req_key = (id(self), "avatar-entity-ver", root, self.cache_generation)
+        if req_snap is not None:
+            dir_indexes = req_snap.get("dir_indexes")
+            if dir_indexes is not None and req_key in dir_indexes:
+                return dir_indexes[req_key]
+
+        now = time.monotonic()
+        cached = self._avatar_entity_sig
+        watcher = self._dir_watcher
+        watch_gen = watcher.generation(root) if watcher is not None else -1
+        if (
+            cached is not None
+            and cached[0] == root
+            and not cached[3]
+            and watch_gen >= 0
+            and cached[5] == watch_gen
+            and now - cached[6] < WATCH_RECHECK_SECONDS
+        ):
+            if req_snap is not None:
+                req_snap.setdefault("dir_indexes", {})[req_key] = cached[4]
+            return cached[4]
+
         mtime = path_version(root)
         if mtime is None:
             return "0"
-        now = time.monotonic()
-        with self.cache_lock:
-            cached = self._avatar_entity_sig
         if cached is not None and cached[0] == root and cached[1] == mtime:
             if not cached[3] or now - cached[2] < SETTLE_TTL:
+                if watch_gen >= 0 and (cached[5] != watch_gen or now - cached[6] >= WATCH_RECHECK_SECONDS):
+                    self._avatar_entity_sig = (root, mtime, cached[2], cached[3], cached[4], watch_gen, now)
+                if req_snap is not None:
+                    req_snap.setdefault("dir_indexes", {})[req_key] = cached[4]
                 return cached[4]
         settling = time.time_ns() - mtime < SETTLE_SECONDS * 1_000_000_000
         entries: list[tuple[str, int, int]] = []
@@ -1100,20 +1547,23 @@ class WebContract:
             for name, mtime_ns, size in entries:
                 hasher.update(f"{name}\0{mtime_ns}\0{size}\n".encode("utf-8"))
             digest = hasher.hexdigest()
-        with self.cache_lock:
-            self._avatar_entity_sig = (root, mtime, now, settling, digest)
+        self._avatar_entity_sig = (root, mtime, now, settling, digest, watch_gen, now)
+        if req_snap is not None:
+            req_snap.setdefault("dir_indexes", {})[req_key] = digest
         return digest
 
     def entity_image_version(self, kind: str, entity_id) -> str:
         """这个实体那张图的版本，页面拼进 `/entity-image` 的 `v=`；没有图是空串。
 
-        判据与 `has_entity_image` 是同一份索引，两者不会一个说有、一个说没有。
+        单次查索引完成存在性判定与版本读取，消除原先 `has_entity_image` + `avatar_root_index` 两次查表。
         """
-        if not self.has_entity_image(kind, entity_id):
+        if kind not in ENTITY_IMAGE_KINDS or entity_id is None:
             return ""
-        # 两次取索引之间缓存可能刚失效过，第二次那份里未必还有这个键。
-        return self.avatar_root_index().entity_images.get(
-            entity_image_key(kind, entity_id).casefold(), "")
+        try:
+            key = entity_image_key(kind, entity_id)
+        except (TypeError, ValueError):
+            return ""
+        return self.avatar_root_index().entity_images.get(key.casefold(), "")
 
     def has_entity_image(self, kind: str, entity_id) -> bool:
         """`/entity-image` 能不能取到这个实体的图。
@@ -1191,14 +1641,20 @@ class WebContract:
         except (TypeError, ValueError):
             return None
         index = self.avatar_root_index()
-        if not index.settling and key.casefold() not in index.face_files:
-            return None
-        path = self.avatar_root / f"{key}.face.json"
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        cache_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+        folded = key.casefold()
+        if not index.settling:
+            stamp = index.face_stamps.get(folded)
+            if stamp is None:
+                return None
+            cache_key = stamp
+            path = Path(stamp[0])
+        else:
+            path = self.avatar_root / f"{key}.face.json"
+            try:
+                st = path.stat()
+            except OSError:
+                return None
+            cache_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
         with self._avatar_focus_lock:
             if cache_key in self._avatar_focus_cache:
                 self._avatar_focus_cache.move_to_end(cache_key)
@@ -1225,12 +1681,21 @@ class WebContract:
         return self._fts_available
 
     def user_entity_image(self, kind: str, entity_id: int) -> bool:
-        path = self.avatar_root / f"{entity_image_key(kind, entity_id)}.img.provenance.json"
-        try:
-            st = path.stat()
-        except OSError:
-            return False
-        cache_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+        key = entity_image_key(kind, entity_id)
+        index = self.avatar_root_index()
+        if not index.settling:
+            stamp = index.provenance_stamps.get(key.casefold())
+            if stamp is None:
+                return False
+            cache_key = stamp
+            path = Path(stamp[0])
+        else:
+            path = self.avatar_root / f"{key}.img.provenance.json"
+            try:
+                st = path.stat()
+            except OSError:
+                return False
+            cache_key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
         with self._avatar_focus_lock:
             if cache_key in self._provenance_cache:
                 self._provenance_cache.move_to_end(cache_key)

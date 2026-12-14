@@ -22,7 +22,6 @@ from peach import (
     media,
     media_io,
     migrations,
-    previews,
     repository,
     tunnel,
     web_state,
@@ -530,6 +529,376 @@ class HelperAndIoCachingTests(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(len(rows), 4)
             self.assertTrue(all(row["online"] for row in rows))
+
+
+@unittest.skipUnless(HAS_DEPS, "FastAPI/httpx 尚未安装")
+class Http100xWireBootSseBulkheadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        for folder in ("dist", "css", "media", "snapshots", "covers", "posters", "avatars",
+                       "logos", "transcodes", "stream", "photos", "generated", "state"):
+            (self.root / folder).mkdir(parents=True, exist_ok=True)
+        (self.root / "css" / "01-base.css").write_text(
+            "body{margin:0}\n" + "/* padding */\n" * 120, encoding="utf-8",
+        )
+        (self.root / "dist" / "peach-app.js").write_text(
+            "export const v = '" + "peach " * 400 + "';\n", encoding="utf-8",
+        )
+        (self.root / "dist" / "peach-app.css").write_text(".a{color:#fff}\n" * 80, encoding="utf-8")
+        (self.root / "dist" / "peach-pages.js").write_text("export {};\n", encoding="utf-8")
+        (self.root / "dist" / "peach-pages.css").write_text(".p{}\n", encoding="utf-8")
+        (self.root / "board.css").write_text(".board{}\n" * 40, encoding="utf-8")
+        page = self.root / "index.html"
+        page.write_text(
+            '<!doctype html><html><head>'
+            '<link rel="stylesheet" href="/dist/peach-app.css">'
+            '<link rel="stylesheet" href="/app.css">'
+            '<script type="module" src="/dist/peach-app.js"></script>'
+            '</head><body><div id="app"></div></body></html>',
+            encoding="utf-8",
+        )
+        fresh_ledger(self.root)
+        self.settings = _settings(self.root, page)
+        self.app = create_app(self.settings)
+        self.addCleanup(self.app.state.http_transport.close)
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver",
+        )
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def test_cacheable_apis_emit_etag_304_zstd_and_l1_hit_while_secrets_keep_no_store(self):
+        import compression.zstd as zstd
+
+        with self.app.state.database.write_transaction() as conn:
+            for idx in range(1, 35):
+                conn.execute(
+                    "INSERT INTO asset(id,location,path,name,medium) VALUES(?,?,?,?,?)",
+                    (idx, "local", f"R:/video_{idx}.mp4", f"video_{idx:03d} " + "样本" * 12, "video"),
+                )
+        self.app.state.web_contract.cache_bust()
+
+        # Cold GET with Accept-Encoding: zstd, gzip -> 200 + ETag + zstd + private, no-cache
+        first = await self.client.get(
+            "/api/items?limit=60&t=secret",
+            headers={"Accept-Encoding": "zstd, gzip"},
+        )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers.get("cache-control"), "private, no-cache")
+        self.assertIn("Accept-Encoding", first.headers.get("vary", ""))
+        etag = first.headers.get("etag")
+        self.assertTrue(etag and etag.startswith('"'))
+        self.assertEqual(first.headers.get("content-encoding"), "zstd")
+        raw_json = zstd.decompress(first.read()) if first.read().startswith(b"\x28\xb5\x2f\xfd") else first.content
+        decoded = json.loads(raw_json)
+        self.assertEqual(decoded["total"], 34)
+
+        # Warm L1 hit + 304 Not Modified: zero dispatch_api_get calls!
+        with patch.object(routes_api.web_contract, "dispatch_api_get", side_effect=AssertionError("L1 must hit")):
+            reval = await self.client.get(
+                "/api/items?limit=60&t=secret",
+                headers={"Accept-Encoding": "zstd, gzip", "If-None-Match": etag},
+            )
+            warm = await self.client.get(
+                "/api/items?limit=60&t=secret",
+                headers={"Accept-Encoding": "zstd, gzip"},
+            )
+        self.assertEqual(reval.status_code, 304)
+        self.assertEqual(reval.content, b"")
+        self.assertEqual(reval.headers.get("etag"), etag)
+        self.assertEqual(warm.status_code, 200)
+        self.assertEqual(warm.headers.get("etag"), etag)
+
+        # Cacheable aggregate endpoints also emit strong ETag + 304
+        for path in ("/api/entity/shapes", "/api/facets", "/api/bootstrap", "/api/index"):
+            res = await self.client.get(f"{path}?t=secret", headers={"Accept-Encoding": "zstd"})
+            self.assertEqual(res.status_code, 200, path)
+            self.assertEqual(res.headers.get("cache-control"), "private, no-cache", path)
+            self.assertTrue(res.headers.get("etag"), path)
+            r304 = await self.client.get(f"{path}?t=secret", headers={"If-None-Match": res.headers["etag"]})
+            self.assertEqual(r304.status_code, 304, path)
+
+        # Sensitive / dynamic endpoints strictly keep Cache-Control: no-store
+        for secret_path in ("/api/ai-library/connections?t=secret", "/api/follow/credentials?t=secret", "/healthz"):
+            resp = await self.client.get(secret_path)
+            self.assertIn("no-store", resp.headers.get("cache-control", ""), secret_path)
+
+    async def test_items_daily_sort_wire_version_and_l1_invalidate_across_midnight(self):
+        from peach import web_router
+
+        contract = self.app.state.web_contract
+        with self.app.state.database.write_transaction() as conn:
+            for idx in range(1, 12):
+                conn.execute(
+                    "INSERT INTO asset(id,location,path,name,medium) VALUES(?,?,?,?,?)",
+                    (idx, "local", f"R:/daily_{idx}.mp4", f"daily_{idx:02d}", "video"),
+                )
+        contract.cache_bust()
+
+        with patch.object(web_router, "daily_ordinal", return_value=739700):
+            v_day1_default = web_router.route_wire_version(contract, "/api/items", {})
+            v_day1_daily = web_router.route_wire_version(contract, "/api/items", {"sort": "daily"})
+            v_day1_new = web_router.route_wire_version(contract, "/api/items", {"sort": "new"})
+            r_day1 = await self.client.get("/api/items?sort=daily&limit=10&t=secret")
+            self.assertEqual(r_day1.status_code, 200)
+            etag_day1 = r_day1.headers["etag"]
+
+        with patch.object(web_router, "daily_ordinal", return_value=739701):
+            v_day2_default = web_router.route_wire_version(contract, "/api/items", {})
+            v_day2_daily = web_router.route_wire_version(contract, "/api/items", {"sort": "daily"})
+            v_day2_new = web_router.route_wire_version(contract, "/api/items", {"sort": "new"})
+            self.assertNotEqual(v_day1_default, v_day2_default)
+            self.assertNotEqual(v_day1_daily, v_day2_daily)
+            self.assertEqual(v_day1_new, v_day2_new)
+
+            # Crossing midnight must miss L1 and re-dispatch instead of returning stale 304
+            with patch.object(routes_api.web_contract, "dispatch_api_get", wraps=routes_api.web_contract.dispatch_api_get) as spy:
+                await self.client.get(
+                    "/api/items?sort=daily&limit=10&t=secret",
+                    headers={"If-None-Match": etag_day1},
+                )
+            self.assertEqual(spy.call_count, 1)
+
+    async def test_boot_shell_inlines_escaped_bootstrap_versioned_immutable_assets_and_preloads(self):
+        # Inject '</script><img src=x>' into inline sources payload to verify HTML-safe \u003c escaping
+        real_sources = routes_api.sources_payload
+
+        def xss_sources(req):
+            data = dict(real_sources(req))
+            data["xss_probe"] = "</script><img src=x>"
+            return data
+
+        with patch.object(routes_api, "sources_payload", side_effect=xss_sources):
+            shell = await self.client.get(
+                "/?t=secret", headers={"Accept-Encoding": "zstd, gzip"}, follow_redirects=True,
+            )
+        self.assertEqual(shell.status_code, 200)
+        self.assertIn("no-store", shell.headers.get("cache-control", ""))
+        html = shell.text
+        self.assertIn('<script type="application/json" id="peach-bootstrap">', html)
+        self.assertIn('<link rel="modulepreload" href="/dist/peach-app.js?v=', html)
+        self.assertNotIn('rel="preload" href="/api/entity/shapes"', html)
+        self.assertNotIn("</script><img src=x>", html)
+
+        # Extract and validate inline bootstrap JSON schema
+        marker = '<script type="application/json" id="peach-bootstrap">'
+        start = html.index(marker) + len(marker)
+        end = html.index("</script>", start)
+        boot_json = json.loads(html[start:end])
+        self.assertEqual(boot_json["sources"]["xss_probe"], "</script><img src=x>")
+        self.assertEqual(
+            set(boot_json.keys()),
+            {"sources", "settings", "libraries", "tutorial_progress", "configurable", "result_versions"},
+        )
+
+        # Matching ?v= emits immutable, unversioned or mismatched stays no-cache
+        import re
+        match = re.search(r'/dist/peach-app\.js\?v=([0-9a-f-]+)', html)
+        self.assertIsNotNone(match)
+        ver = match.group(1)
+        imm = await self.client.get(f"/dist/peach-app.js?v={ver}&t=secret", headers={"Accept-Encoding": "zstd"})
+        self.assertEqual(imm.status_code, 200)
+        self.assertEqual(imm.headers.get("cache-control"), "private, max-age=31536000, immutable")
+        self.assertEqual(imm.headers.get("content-encoding"), "zstd")
+
+        plain = await self.client.get("/dist/peach-app.js?t=secret")
+        self.assertEqual(plain.headers.get("cache-control"), "no-cache")
+        stale = await self.client.get("/dist/peach-app.js?v=deadbeef&t=secret")
+        self.assertEqual(stale.headers.get("cache-control"), "no-cache")
+
+    async def test_sse_event_bus_emits_baseline_pushes_immediately_and_dedups_throttled_noop(self):
+        import asyncio
+        contract = self.app.state.web_contract
+
+        class _FakeReq:
+            async def is_disconnected(self):
+                return False
+
+        received: list[dict] = []
+
+        async def collect():
+            async for chunk in contract.events.stream(
+                contract,
+                _FakeReq(),
+                include_task_notices=True,
+                heartbeat_seconds=30.0,
+                reconcile_seconds=30.0,
+                coalesce_seconds=0.01,
+                max_events=2,
+            ):
+                if chunk.startswith(b"data: "):
+                    received.append(json.loads(chunk[6:].strip()))
+
+        task = asyncio.create_task(collect())
+        for _ in range(50):
+            if received:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(received), 1)
+        first = received[0]
+        for field in ("ok", "result_versions", "ingest_notices", "busy", "running_tasks",
+                      "task_notices", "tasks_seq", "notices_seq", "migration_seq", "seq"):
+            self.assertIn(field, first)
+
+        # Triggering a task run wakes SSE immediately with incremented tasks_seq
+        run = contract.task_runs.start("batch", trigger="manual")
+        self.assertIsNotNone(run)
+        await asyncio.wait_for(task, timeout=2.0)
+        self.assertEqual(len(received), 2)
+        self.assertGreater(received[1]["tasks_seq"], first["tasks_seq"])
+        self.assertTrue(received[1]["busy"])
+        contract.task_runs.finish(run.id, "succeeded")
+
+    async def test_healthz_reuses_pooled_connection_and_single_database_inspection(self):
+        from peach import api as api_mod
+        with patch.object(sqlite3, "connect", side_effect=AssertionError("healthz must reuse pooled read_connection")), \
+                patch.object(api_mod, "inspect_database", wraps=api_mod.inspect_database) as inspect_spy:
+            resp = await self.client.get("/healthz")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["ok"], True)
+        self.assertEqual(inspect_spy.call_count, 1)
+
+    async def test_bulkhead_fast_local_pool_stays_responsive_under_external_pool_saturation(self):
+        import asyncio
+        from peach import executors
+
+        gate = threading.Event()
+        entered = threading.Event()
+        started_count = 0
+        lock = threading.Lock()
+
+        def block_external():
+            nonlocal started_count
+            with lock:
+                started_count += 1
+                if started_count >= executors.EXTERNAL_NET_THREADS:
+                    entered.set()
+            gate.wait(3.0)
+
+        hog_tasks = [
+            asyncio.create_task(executors.run_in_external_net(block_external))
+            for _ in range(executors.EXTERNAL_NET_THREADS)
+        ]
+        try:
+            await asyncio.to_thread(entered.wait, 2.0)
+            t0 = time.perf_counter()
+            val = await executors.run_in_fast_local(lambda: 42)
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(val, 42)
+            self.assertLess(elapsed, 0.25)
+        finally:
+            gate.set()
+            await asyncio.gather(*hog_tasks)
+
+    async def test_require_auth_cookie_cache_and_instant_revocation(self):
+        import inspect
+        self.assertTrue(inspect.iscoroutinefunction(routes_auth.require_auth))
+        policy_path = self.root / "state" / "access.json"
+        saved = access.save(policy_path, "strong-pass-123")
+        sessions = access.Sessions(access.sessions_path(policy_path))
+        token, _ = access.issue(saved, 1, sessions, device="Chrome", network="loopback")
+        ok, _ = access.verify_request_cookie(policy_path, "", token)
+        self.assertTrue(ok)
+
+        # Warm path hits verified cookie LRU without calling valid_session / HMAC / disk reads
+        with patch.object(access, "valid_session", side_effect=AssertionError("verified cookie LRU must hit")):
+            ok2, _ = access.verify_request_cookie(policy_path, "", token)
+        self.assertTrue(ok2)
+
+        # Instant revocation on session revoke
+        rows = sessions.rows(saved["revision"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(sessions.revoke(saved["revision"], session_id=rows[0]["id"]), 1)
+        ok3, _ = access.verify_request_cookie(policy_path, "", token)
+        self.assertFalse(ok3)
+
+        # Instant revocation on password/policy save
+        token2, _ = access.issue(saved, 1, sessions, device="Chrome", network="loopback")
+        self.assertTrue(access.verify_request_cookie(policy_path, "", token2)[0])
+        access.save(policy_path, "new-pass-456")
+        self.assertFalse(access.verify_request_cookie(policy_path, "", token2)[0])
+
+    def test_m5_nested_snapshot_bucket_cache_and_d6_entity_shape_narrowing(self):
+        from peach import web_router
+
+        contract = self.app.state.web_contract
+        bucket = self.root / "snapshots" / "115" / "ab"
+        bucket.mkdir(parents=True, exist_ok=True)
+        snap = bucket / "abc123.jpg"
+        snap.write_bytes(b"\xff\xd8\xff\xd9")
+        old_ns = time.time_ns() - 60 * 1_000_000_000
+        os.utime(bucket, ns=(old_ns, old_ns))
+        os.utime(snap, ns=(old_ns, old_ns))
+
+        # M5: local nested bucket path resolves cleanly and bypasses media_io.bounded
+        with patch.object(media_io, "bounded", side_effect=AssertionError("nested local snapshot must bypass bounded")):
+            self.assertEqual(contract.snapshot_file(str(snap)), snap)
+            self.assertEqual(contract.snapshot_file(str(snap)), snap)
+            self.assertIsNone(contract.snapshot_file(str(bucket / "missing.jpg")))
+        # Non-snapshot_root external path still falls back safely through media_io.bounded
+        outside = self.root / "covers" / "outside.jpg"
+        outside.write_bytes(b"x")
+        self.assertEqual(contract.snapshot_file(str(outside)), outside)
+
+        # D6: ENTITY_SHAPE_REST_TABLES excludes unrelated tables like play_count / asset_tag
+        self.assertEqual(
+            web_router.ENTITY_SHAPE_REST_TABLES,
+            ("asset_catalog", "asset_entity", "entity", "entity_alias",
+             "entity_classification", "performer_profile", "entity_external_ref"),
+        )
+        with contract.database.write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO asset(id,location,path,name,medium) VALUES(901,'local','R:/p.mp4','p.mp4','video')"
+            )
+        contract.cache_bust()
+        v_before = web_router.route_wire_version(contract, "/api/entity/shapes", {})
+        with contract.database.write_transaction() as conn:
+            conn.execute("UPDATE asset SET play_count=play_count+1 WHERE id=901")
+        contract.cache_bust()
+        v_after_play = web_router.route_wire_version(contract, "/api/entity/shapes", {})
+        self.assertEqual(v_before, v_after_play)
+        with contract.database.write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) "
+                "VALUES('performer','TestStar','teststar','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+            )
+        contract.cache_bust()
+        v_after_entity = web_router.route_wire_version(contract, "/api/entity/shapes", {})
+        self.assertNotEqual(v_before, v_after_entity)
+
+    def test_task_control_o1_cleanup_throttled_prune_and_loudness_queue_cache(self):
+        from peach import loudness_background, task_control
+
+        contract = self.app.state.web_contract
+        run = contract.task_runs.start("batch", trigger="manual")
+        self.assertIsNotNone(run)
+        ctrl_root = task_control._root(self.settings.db_path)
+        ctrl_root.mkdir(parents=True, exist_ok=True)
+        obs = ctrl_root / f"{run.id}.observed.json"
+        res = ctrl_root / f"{run.id}.resources.json"
+        obs.write_text("{}", encoding="utf-8")
+        res.write_text("{}", encoding="utf-8")
+
+        # finish() unlinks observed/resources in O(1) without scanning task-controls/
+        with patch.object(task_control, "prune_controls", side_effect=AssertionError("finish must not glob")):
+            self.assertTrue(contract.task_runs.finish(run.id, "succeeded"))
+        self.assertFalse(obs.exists())
+        self.assertFalse(res.exists())
+
+        # prune_controls_throttled skips redundant scans within min_interval
+        task_control.prune_controls(contract.task_runs)
+        with patch.object(task_control, "prune_controls", side_effect=AssertionError("throttled must skip")):
+            self.assertEqual(task_control.prune_controls_throttled(contract.task_runs, min_interval=60.0), 0)
+
+        # LoudnessQueue caches read path lock-free and refreshes immediately on configure()
+        queue = loudness_background.LoudnessQueue(self.settings.db_path)
+        queue.configure({"loudness_idle": True, "images_idle": True})
+        with patch.object(queue, "lock", side_effect=AssertionError("cached reads must skip FileLock")):
+            prefs = queue.preferences()
+            self.assertTrue(prefs["loudness_idle"])
+            self.assertTrue(prefs["images_idle"])
+            self.assertIsNone(queue.first())
 
 
 if __name__ == "__main__":

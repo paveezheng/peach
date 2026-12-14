@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from contextlib import closing
 
@@ -105,8 +106,34 @@ def configuration(config, configured, *, validate=True):
     return item("configuration", "ok", "configurationReadable")
 
 
-def database_checks(settings, *, known_corruption=False):
-    state = inspect_database(settings.db_path, known_corruption=known_corruption)
+_ORIG_WHICH = shutil.which
+_WHICH_CACHE_TTL = 30.0
+_WHICH_CACHE_LOCK = threading.Lock()
+_WHICH_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
+
+
+def _which_cached(executable: str) -> str | None:
+    if shutil.which is not _ORIG_WHICH:
+        return shutil.which(executable)
+    key = (executable, os.environ.get("PATH", ""))
+    now = time.monotonic()
+    with _WHICH_CACHE_LOCK:
+        hit = _WHICH_CACHE.get(key)
+        if hit is not None and now - hit[0] < _WHICH_CACHE_TTL:
+            return hit[1]
+    found = shutil.which(executable)
+    with _WHICH_CACHE_LOCK:
+        if len(_WHICH_CACHE) >= 32:
+            _WHICH_CACHE.clear()
+        _WHICH_CACHE[key] = (now, found)
+    return found
+
+
+def database_checks(settings, *, known_corruption=False, database=None, inspected=None):
+    state = (
+        inspected if inspected is not None
+        else inspect_database(settings.db_path, known_corruption=known_corruption, database=database)
+    )
     reasons = {"missing": "databaseMissing", "empty": "databaseEmpty", "unavailable": "databaseUnreadable",
                "corrupt": "databaseUnreadable"}
     readable = state["database"] == "available" and state["readable"]
@@ -129,7 +156,7 @@ def tools(settings, *, inspect=True):
         found[name] = (binary_diagnostics(choice, decoders=name == 'ffmpeg') if inspect else
                        {'available': choice is not None, 'source': choice.source if choice else None,
                         'path': str(choice.path) if choice else None})
-    openssl = shutil.which("openssl")
+    openssl = _which_cached("openssl")
     found["openssl"] = {"available": openssl is not None, "source": "path" if openssl else None,
                         "path": openssl}
     missing = [name for name, value in found.items() if not value["available"]]
@@ -171,11 +198,17 @@ def media_mounts(snapshot):
 
 
 def component_checks(settings, snapshot, *, config=None, validate_config=True, inspect_tools=True, migrating=False,
-                     known_corruption=False):
+                     known_corruption=False, database=None, inspected_database=None):
     config = config or settings_file.active()
-    database, schema = ((item("database", "unknown", "databaseMigrating"), item("schema", "unknown", "databaseMigrating"))
-                        if migrating else database_checks(settings, known_corruption=known_corruption))
-    checks = {"database": database, "schema": schema, "configured": configuration(config, settings.configured, validate=validate_config),
+    database_item, schema = (
+        (item("database", "unknown", "databaseMigrating"), item("schema", "unknown", "databaseMigrating"))
+        if migrating
+        else database_checks(
+            settings, known_corruption=known_corruption, database=database, inspected=inspected_database,
+        )
+    )
+    checks = {"database": database_item, "schema": schema,
+              "configured": configuration(config, settings.configured, validate=validate_config),
               "media_mounts": media_mounts(snapshot), "security": security(settings)}
     checks["ffmpeg"] = tools(settings, inspect=inspect_tools)
     return checks
@@ -258,10 +291,12 @@ def report(settings, snapshot, *, config=None, known_corruption=False):
             "sources": library_diagnostics.sources(settings, config)}
 
 
-def health_components(settings, snapshot, *, migrating=False, known_corruption=False):
+def health_components(settings, snapshot, *, migrating=False, known_corruption=False,
+                      database=None, inspected_database=None):
     """公开健康检查的分项。`migrating`：服务启动时正在迁移账本，数据库两项不打开账本，记为正在更新。"""
     checks = component_checks(settings, snapshot, validate_config=False, inspect_tools=False,
-                              migrating=migrating, known_corruption=known_corruption)
+                              migrating=migrating, known_corruption=known_corruption,
+                              database=database, inspected_database=inspected_database)
     # 公开健康检查只保留分项原因与它的 code；工具路径与详细修法由本机诊断提供。
     fields = ("status", "reason", "reason_code", "reason_params", "reason_parts")
     return {key: {name: value[name] for name in fields if name in value} for key, value in checks.items()}

@@ -32,8 +32,13 @@ def inspect_schema(installed, directory) -> dict:
     return result
 
 
-def inspect_database(path, directory=None, *, known_corruption=False, include_schema: bool = True) -> dict:
-    """读取账本与迁移校验结果；错误只输出状态，不携带路径或 SQL。"""
+def inspect_database(path, directory=None, *, known_corruption=False, include_schema: bool = True,
+                     database=None) -> dict:
+    """读取账本与迁移校验结果；错误只输出状态，不携带路径或 SQL。
+
+    提供了池化 `database`（`LedgerDatabase`）时复用其 `read_connection()`，避免每次 `/healthz`
+    重新打开 SQLite 连接并重解析 170+ 触发器；CLI 等无池调用方仍走独立只读连接。
+    """
     result = {"database": "missing", "readable": False, "schema": "unavailable",
               "version": None, "pending": [], "mismatched": [], "unknown_versions": 0}
     if known_corruption:
@@ -42,15 +47,24 @@ def inspect_database(path, directory=None, *, known_corruption=False, include_sc
     if not path.is_file():
         return result
     try:
-        with closing(sqlite3.connect(readonly_uri(path.resolve()), uri=True,
-                                     timeout=1)) as connection:
-            connection.execute("PRAGMA query_only=ON")
-            installed = applied(connection)
-            result["database"] = "available" if installed else "empty"
-            if include_schema:
-                result.update(inspect_schema(installed, directory))
-            connection.execute("SELECT id FROM asset LIMIT 1").fetchone()
-            result["readable"] = True
+        if database is not None:
+            with database.read_connection() as connection:
+                installed = applied(connection)
+                result["database"] = "available" if installed else "empty"
+                if include_schema:
+                    result.update(inspect_schema(installed, directory))
+                connection.execute("SELECT id FROM asset LIMIT 1").fetchone()
+                result["readable"] = True
+        else:
+            with closing(sqlite3.connect(readonly_uri(path.resolve()), uri=True,
+                                         timeout=1)) as connection:
+                connection.execute("PRAGMA query_only=ON")
+                installed = applied(connection)
+                result["database"] = "available" if installed else "empty"
+                if include_schema:
+                    result.update(inspect_schema(installed, directory))
+                connection.execute("SELECT id FROM asset LIMIT 1").fetchone()
+                result["readable"] = True
     except sqlite3.Error as error:
         if is_ledger_corruption(error):
             result.update(database="corrupt", readable=False, schema="unavailable")
@@ -61,8 +75,8 @@ def inspect_database(path, directory=None, *, known_corruption=False, include_sc
     return result
 
 
-def database_status(path) -> str:
-    return inspect_database(path, include_schema=False)["database"]
+def database_status(path, *, database=None) -> str:
+    return inspect_database(path, include_schema=False, database=database)["database"]
 
 
 def _web_ready(settings: PeachSettings) -> bool:
@@ -76,7 +90,7 @@ def _web_ready(settings: PeachSettings) -> bool:
 
 
 def readiness(settings: PeachSettings, *, background_ready: bool | None = None, migrating: bool = False,
-              known_corruption=False) -> dict:
+              known_corruption=False, database=None, inspected_database=None) -> dict:
     """服务能不能用：已配置、页面在、账本可读且结构是最新的，后台任务按需也算进去。
 
     `migrating`：服务启动时正在迁移账本，这时不打开账本，数据库与结构两项直接记为未就绪。
@@ -90,17 +104,21 @@ def readiness(settings: PeachSettings, *, background_ready: bool | None = None, 
     checks = {"configured": bool(settings.configured),
               "web": _web_ready(settings), "database": False, "schema": False}
     if not migrating:
-        inspected = inspect_database(settings.db_path, known_corruption=known_corruption)
+        inspected = (
+            inspected_database if inspected_database is not None
+            else inspect_database(settings.db_path, known_corruption=known_corruption, database=database)
+        )
         checks.update(database=inspected["readable"], schema=inspected["schema"] == "current")
     if background_ready is not None:
         checks["background"] = background_ready
     return {"ready": all(checks.values()), "checks": checks}
 
 
-def app_readiness(app, settings: PeachSettings) -> dict:
+def app_readiness(app, settings: PeachSettings, *, inspected_database=None) -> dict:
     """从正在运行的服务读取与 /healthz?ready=1 相同的就绪状态。"""
     state = app.state
     deferred = getattr(state, 'ledger_background_deferred', False)
     result = readiness(settings, background_ready=None if deferred else getattr(state, "ledger_background_ready", None),
-                       migrating=state.ledger_migration.running, known_corruption=state.database.corrupted)
+                       migrating=state.ledger_migration.running, known_corruption=state.database.corrupted,
+                       database=state.database, inspected_database=inspected_database)
     return {**result, "background_deferred": deferred}

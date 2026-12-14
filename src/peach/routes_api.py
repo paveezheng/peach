@@ -16,6 +16,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -33,11 +34,11 @@ from urllib.parse import unquote
 from browserexport.common import BrowserexportError
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
-from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import web_ai_custom_tasks, web_ai_library, ai_openai_oauth, ai_prompts, web_ai_search, ai_usage, interface_text, push_discovery, web_contract, web_tasks
+from . import web_ai_custom_tasks, web_ai_library, ai_openai_oauth, ai_prompts, web_ai_search, ai_usage, interface_text, push_discovery, web_contract, web_router, web_tasks
 from . import chatgpt_transfer, distribution, web_ai_attachment, web_ai_help
+from .executors import run_in_external_net, run_in_fast_local
 from .field_owners import RevisionConflict
 from .folder_rules import FolderRuleConflict
 from .interaction import reveal_path
@@ -227,7 +228,7 @@ async def _run_ai_attachment_task(request: Request, task, *, assistant_usage=Fal
     try:
         payload = await _read_ai_attachment_payload(request)
         aggregate = assistant_usage and payload.get("assistant") is True
-        result = await run_in_threadpool(
+        result = await run_in_external_net(
             task, request.app.state, payload, allow_oauth=_oauth_client(request), on_usage=receive_usage,
             **({"oauth_only": True} if shared_only else {}),
             prompt_language=_ai_language(request, payload.get("prompt_language")),
@@ -279,7 +280,7 @@ async def ai_help_search(request: Request, _args=Depends(require_auth)):
 
     try:
         payload = await _read_ai_attachment_payload(request)
-        result = await run_in_threadpool(
+        result = await run_in_external_net(
             web_ai_help.search,
             request.app.state, payload, allow_oauth=_oauth_client(request), on_usage=receive_usage,
             **({"oauth_only": True} if shared_only else {}),
@@ -292,15 +293,14 @@ async def ai_help_search(request: Request, _args=Depends(require_auth)):
 
 
 @router.get("/api/ai-library/external-search")
-def ai_external_search(request: Request, q: str, _args=Depends(require_auth)):
+async def ai_external_search(request: Request, q: str, _args=Depends(require_auth)):
     _ai_access(request, subscription=True)
     try:
-        return web_ai_search.external(request.app.state.web_contract, q)
+        return await run_in_external_net(web_ai_search.external, request.app.state.web_contract, q)
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
 
 
-@router.get("/api/ai-library/search-models")
 def ai_search_models(request: Request, provider: str, _args=Depends(require_auth)):
     shared_only = _ai_access(request, subscription=provider == "openai-oauth")
     try:
@@ -315,13 +315,22 @@ def ai_search_models(request: Request, provider: str, _args=Depends(require_auth
         return JSONResponse(message_fields("api.aiLibrary." + exc.code, key="error"), status_code=502)
 
 
-@router.post("/api/ai-library/connections/verify")
+@router.get("/api/ai-library/search-models")
+async def _route_ai_search_models(request: Request, provider: str, _args=Depends(require_auth)):
+    return await run_in_external_net(ai_search_models, request, provider, _args)
+
+
 def ai_verify_connection(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
     _ai_admin(request)
     try:
         return web_ai_library.verify_connection(request.app.state, _ai_key_payload(request, body))
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/connections/verify")
+async def _route_ai_verify_connection(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_verify_connection, request, body, _args)
 
 
 @router.post("/api/ai-library/task-profile")
@@ -333,13 +342,17 @@ def ai_task_profile(request: Request, body: dict = Body(...), _args=Depends(requ
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
 
 
-@router.post("/api/ai-library/connections/models")
 def ai_connection_models(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
     _ai_admin(request)
     try:
         return web_ai_library.connection_models(request.app.state, _ai_key_payload(request, body))
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/connections/models")
+async def _route_ai_connection_models(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_connection_models, request, body, _args)
 
 
 def _nas_owner(request):
@@ -389,7 +402,6 @@ def ai_openai_sign_in(request: Request, body: dict = Body(...), _args=Depends(re
         return JSONResponse(message_fields("api.aiLibrary." + code, key="error"), status_code=400)
 
 
-@router.post("/api/ai-library/openai/oauth/nas")
 def ai_manage_nas(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
     _ai_access(request)
     same_page = (request.headers.get("sec-fetch-site") == "same-origin"
@@ -406,13 +418,18 @@ def ai_manage_nas(request: Request, body: dict = Body(...), _args=Depends(requir
     return JSONResponse(message_fields("api.aiLibrary." + code, key="error"), status_code=400)
 
 
+@router.post("/api/ai-library/openai/oauth/nas")
+async def _route_ai_manage_nas(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_manage_nas, request, body, _args)
+
+
 @router.post("/api/ai-library/openai/oauth/models")
-def ai_openai_models(request: Request, _args=Depends(require_auth)):
+async def ai_openai_models(request: Request, _args=Depends(require_auth)):
     shared_only = _ai_access(request, subscription=True)
     if not _oauth_client(request):
         raise HTTPException(403, message_fields("api.configuration.openOnHost"))
     try:
-        return web_ai_library.oauth_model_catalog(request.app.state, require_shared=shared_only)
+        return await run_in_external_net(web_ai_library.oauth_model_catalog, request.app.state, require_shared=shared_only)
     except web_ai_library.InferenceError as exc:
         return JSONResponse(message_fields("api.aiLibrary." + exc.code, key="error"), status_code=502)
 
@@ -423,17 +440,23 @@ def ai_asset_detail(request: Request, asset_id: int, _args=Depends(require_auth)
     return web_ai_library.detail(request.app.state.web_contract, asset_id)
 
 
-@router.post("/api/ai-library/assets/{asset_id}")
 def ai_asset_suggest(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
     shared_only = _ai_access(request, subscription=True)
     allow_oauth = _oauth_client(request)
     if body.get("provider") == "openai-oauth" and not allow_oauth:
         raise HTTPException(403, message_fields("api.configuration.openOnHost"))
     try:
-        return web_ai_library.suggest(request.app.state, asset_id, body, allow_oauth=allow_oauth, oauth_only=shared_only,
-                                  prompt_language=_ai_language(request, body.get("prompt_language")))
+        return web_ai_library.suggest(
+            request.app.state, asset_id, body, allow_oauth=allow_oauth, oauth_only=shared_only,
+            prompt_language=_ai_language(request, body.get("prompt_language")),
+        )
     except UserFacingError as exc:
         return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/assets/{asset_id}")
+async def _route_ai_asset_suggest(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
+    return await run_in_external_net(ai_asset_suggest, request, asset_id, body, _args)
 
 
 @router.post("/api/ai-library/assets/{asset_id}/approve")
@@ -442,9 +465,7 @@ def ai_asset_approve(request: Request, asset_id: int, body: dict = Body(...), _a
     return web_ai_library.approve(request.app.state.web_contract, asset_id, body)
 
 
-@router.get("/api/sources")
-def source_health(request: Request, args: dict[str, str] = Depends(require_auth)):
-    """无副作用的来源可达性。前端据此把脱盘来源的筛选置灰。"""
+def sources_payload(request: Request) -> dict[str, Any]:
     rows = request.app.state.mount_reachability.sources()
     rows.append({"location": "online", "declared": None, "resolved": None,
                  "mapped": True, "online": True, "state": "ok", "message": ""})
@@ -457,8 +478,7 @@ def source_health(request: Request, args: dict[str, str] = Depends(require_auth)
     }
 
 
-@router.get("/api/libraries")
-def media_library_list(request: Request, args: dict[str, str] = Depends(require_auth)):
+def libraries_payload() -> dict[str, Any]:
     from . import media_libraries, settings_file
     from .media_sources import cost_for
     config = settings_file.active()
@@ -470,16 +490,52 @@ def media_library_list(request: Request, args: dict[str, str] = Depends(require_
                           for row in media_libraries.libraries(config)]}
 
 
+@router.get("/api/sources")
+async def source_health(request: Request, args: dict[str, str] = Depends(require_auth)):
+    """无副作用的来源可达性。前端据此把脱盘来源的筛选置灰。"""
+    payload = await run_in_fast_local(sources_payload, request)
+    return _respond_json(request, payload, cacheable=True)
+
+
+@router.get("/api/libraries")
+async def media_library_list(request: Request, args: dict[str, str] = Depends(require_auth)):
+    payload = await run_in_fast_local(libraries_payload)
+    return _respond_json(request, payload, cacheable=True)
+
+
 @router.get("/api/bootstrap")
-def bootstrap(request: Request, args: dict[str, str] = Depends(require_auth)):
+async def bootstrap(request: Request, args: dict[str, str] = Depends(require_auth)):
     """首屏初始化聚合：一次返回来源可达性、账本设置、媒体库清单与新手教程进度。"""
     contract = request.app.state.web_contract
-    return _json({
-        "sources": source_health(request, args),
-        "settings": web_contract.dispatch_api_get(contract, "/api/settings", {}),
-        "libraries": media_library_list(request, args),
-        "tutorial_progress": web_contract.dispatch_api_get(contract, "/api/tutorial-progress", {}),
-    })
+
+    def _build():
+        from .web_state import revision_snapshot
+        with revision_snapshot():
+            return {
+                "sources": sources_payload(request),
+                "settings": web_contract.dispatch_api_get(contract, "/api/settings", {}),
+                "libraries": libraries_payload(),
+                "tutorial_progress": web_contract.dispatch_api_get(contract, "/api/tutorial-progress", {}),
+            }
+
+    payload = await run_in_fast_local(_build)
+    return _respond_json(request, payload, cacheable=True)
+
+
+@router.get("/api/events")
+async def sse_events_stream(request: Request, args: dict[str, str] = Depends(require_auth)):
+    """多路复用 SSE 事件流：推送结果版本、任务与入库通知，取代 2–10 秒空闲轮询。"""
+    contract = request.app.state.web_contract
+    include_task_notices = args.get("task_notices") == "1"
+    headers = {
+        "Cache-Control": "no-cache, no-store",
+        "X-Accel-Buffering": "no",
+    }
+    return StreamingResponse(
+        contract.events.stream(contract, request, include_task_notices=include_task_notices),
+        media_type="text/event-stream",
+        headers=headers,
+    )
 
 
 def _own_data_path(raw: str) -> Path | None:
@@ -584,9 +640,9 @@ def reveal(request: Request, body: dict[str, Any] = Body(default_factory=dict), 
 
 
 @router.get("/api/providers/opencode-go/models")
-def opencode_go_models(request: Request, args: dict[str, str] = Depends(require_auth)):
+async def opencode_go_models(request: Request, args: dict[str, str] = Depends(require_auth)):
     try:
-        models = request.app.state.opencode_go.list_models()
+        models = await run_in_external_net(request.app.state.opencode_go.list_models)
     except ProviderUnavailable:
         return JSONResponse({"error": "provider unavailable"}, status_code=502)
     return {"ok": True, "provider": "opencode-go", "models": models}
@@ -718,7 +774,6 @@ def _not_found(exc: KeyError) -> JSONResponse:
     return JSONResponse({"error": str(exc.args[0])}, status_code=404)
 
 
-@router.get("/api/tasks/{run_id}")
 def task_run_detail(request: Request, run_id: int,
                     _args: dict[str, str] = Depends(require_auth)):
     """任务中心里的某一轮。带路径参数，所以进不了 `web_router` 那两张精确匹配的表。"""
@@ -726,6 +781,15 @@ def task_run_detail(request: Request, run_id: int,
         return web_tasks.q_task(request.app.state.web_contract, run_id)
     except KeyError as exc:
         return _not_found(exc)
+
+
+@router.get("/api/tasks/{run_id}")
+async def _route_task_run_detail(request: Request, run_id: int,
+                                 _args: dict[str, str] = Depends(require_auth)):
+    result = await run_in_fast_local(task_run_detail, request, run_id, _args)
+    if isinstance(result, Response):
+        return result
+    return _respond_json(request, result, cacheable=True)
 
 
 @router.post('/api/tasks/{run_id}/control')
@@ -790,18 +854,23 @@ def clouddrive_inbox(request: Request, body: dict[str, Any] = Body(default_facto
 
 
 @router.get("/api/background-issues")
-def background_issues(request: Request, _args: dict[str, str] = Depends(require_auth)):
+async def background_issues(request: Request, _args: dict[str, str] = Depends(require_auth)):
     """任务中心「需要处理」：各后台服务此刻存在的问题。只读，不出网，不启动任何服务。"""
     from . import settings_file
-    state = request.app.state
-    try:
-        config = settings_file.load_config()
-    except settings_file.SettingsFileError:
-        # 设置文件本身坏了由配置页报；依赖它的几项这一次读不出来，其余照常。
-        config = None
-    if config is not None and not config.present:
-        config = None
-    return {"issues": state.background_issues.collect(state, state.web_contract, config)}
+
+    def _collect():
+        state = request.app.state
+        try:
+            config = settings_file.load_config()
+        except settings_file.SettingsFileError:
+            # 设置文件本身坏了由配置页报；依赖它的几项这一次读不出来，其余照常。
+            config = None
+        if config is not None and not config.present:
+            config = None
+        return {"issues": state.background_issues.collect(state, state.web_contract, config)}
+
+    payload = await run_in_fast_local(_collect)
+    return _json(payload)
 
 
 @router.get("/api/notification-context")
@@ -853,34 +922,218 @@ def _conflict(error: TaskRunConflict) -> JSONResponse:
 LOCAL_ONLY_ROUTES = frozenset({"/api/media-processing", "/api/thumbnail-jobs"})
 
 
+try:
+    from compression import zstd as _stdlib_zstd
+except ImportError:  # pragma: no cover
+    _stdlib_zstd = None
+
+try:
+    import msgspec as _msgspec
+    _MSGSPEC_ENCODER = _msgspec.json.Encoder()
+except ImportError:  # pragma: no cover
+    _msgspec = None
+    _MSGSPEC_ENCODER = None
+
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover
+    _orjson = None
+
+_ORIG_JSON_DUMPS = json.dumps
+
+#: 64 MiB 线级响应缓存预算：存已编码 JSON 原文与按需压缩的 zstd/gzip 字节及强 ETag。
+_WIRE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_WIRE_CACHE_MAX_ENTRIES = 128
+_WIRE_COMPRESS_MIN_BYTES = 1024
 _SERIALIZED_MIN_BYTES = 32768
-_SERIALIZED_MAX_ENTRIES = 8
 _SERIALIZED_GZIP_LEVEL = 4
-_SERIALIZED_LOCK = threading.Lock()
-_SERIALIZED_CACHE: weakref.WeakKeyDictionary[object, OrderedDict[int, list[Any]]] = weakref.WeakKeyDictionary()
+_SERIALIZED_ZSTD_LEVEL = 3
+_WIRE_LOCK = threading.Lock()
+
+#: 幂等只读接口白名单：发强 ETag + `private, no-cache` 并支持 `If-None-Match` 304。
+#: 凭据、配置、AI、下载、入驻、错误上报与写接口均不在此列，保持 `Cache-Control: no-store`。
+CACHEABLE_GET_ROUTES = frozenset({
+    "/api/items", "/api/item", "/api/parts", "/api/editions",
+    "/api/entity", "/api/entity/shapes", "/api/entity/latest",
+    "/api/facets", "/api/tops", "/api/stats", "/api/stats/items",
+    "/api/index", "/api/folders", "/api/photos", "/api/photo-set",
+    "/api/duplicates", "/api/quality-goals", "/api/ads", "/api/related",
+    "/api/playlists", "/api/playlist", "/api/suggest", "/api/search/recommendations",
+    "/api/taste", "/api/taste/signals", "/api/review", "/api/review/auto-landings",
+    "/api/follow", "/api/follow/tags", "/api/follow/authors",
+    "/api/feeds", "/api/feeds/discoveries", "/api/wants",
+    "/api/jav/discoveries", "/api/jav/releases", "/api/jav/catalog",
+    "/api/settings", "/api/tutorial-progress", "/api/library-shortcuts",
+    "/api/library-shortcuts/queue", "/api/custom-metadata",
+    "/api/post-setup-tutorial", "/api/result-updates", "/api/tasks",
+    "/api/bootstrap", "/api/sources", "/api/libraries",
+})
+
+
+class EncodedEntry:
+    __slots__ = ("etag_base", "raw", "zstd", "gzip", "total_bytes", "owner_ref")
+
+    def __init__(self, etag_base: str, raw: bytes, *, zstd_bytes: bytes | None = None,
+                 gzip_bytes: bytes | None = None, owner_ref: object = None) -> None:
+        self.etag_base = etag_base
+        self.raw = raw
+        self.zstd = zstd_bytes
+        self.gzip = gzip_bytes
+        self.total_bytes = len(raw) + (len(zstd_bytes) if zstd_bytes else 0) + (len(gzip_bytes) if gzip_bytes else 0)
+        self.owner_ref = owner_ref
+
+
+class _WireBucket:
+    __slots__ = ("entries", "fast_refs", "total_bytes")
+
+    def __init__(self) -> None:
+        self.entries: OrderedDict[object, EncodedEntry] = OrderedDict()
+        self.fast_refs: OrderedDict[tuple[str, tuple[tuple[str, str], ...], bool], tuple[tuple, EncodedEntry]] = OrderedDict()
+        self.total_bytes = 0
+
+    def put(self, key: object, entry: EncodedEntry) -> None:
+        previous = self.entries.pop(key, None)
+        if previous is not None:
+            self.total_bytes -= previous.total_bytes
+        self.entries[key] = entry
+        self.total_bytes += entry.total_bytes
+        self.evict()
+
+    def evict(self) -> None:
+        while len(self.entries) > _WIRE_CACHE_MAX_ENTRIES or (
+            self.total_bytes > _WIRE_CACHE_MAX_BYTES and len(self.entries) > 1
+        ):
+            _, removed = self.entries.popitem(last=False)
+            self.total_bytes -= removed.total_bytes
+        while len(self.fast_refs) > _WIRE_CACHE_MAX_ENTRIES:
+            self.fast_refs.popitem(last=False)
+
+
+_WIRE_CACHE: weakref.WeakKeyDictionary[object, _WireBucket] = weakref.WeakKeyDictionary()
+
+
+def _parse_encoding_quality(header: str, name: str) -> float | None:
+    wildcard: float | None = None
+    for item in header.split(","):
+        token, _, params = item.strip().partition(";")
+        token_l = token.strip().lower()
+        if token_l != name and token_l != "*":
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            part = param.strip().lower()
+            if part.startswith("q="):
+                try:
+                    q = float(part[2:])
+                except ValueError:
+                    q = 0.0
+        if token_l == name:
+            return q
+        wildcard = q
+    return wildcard
 
 
 def _accepts_gzip(header: str) -> bool:
-    for item in header.split(","):
-        token, _, params = item.strip().partition(";")
-        if token.strip().lower() not in ("gzip", "*"):
-            continue
-        quality = params.strip().lower()
-        if quality.startswith("q="):
-            try:
-                return float(quality[2:]) > 0
-            except ValueError:
-                return False
+    q = _parse_encoding_quality(header, "gzip")
+    return q is not None and q > 0
+
+
+def _accepts_zstd(header: str) -> bool:
+    if _stdlib_zstd is None:
+        return False
+    q = _parse_encoding_quality(header, "zstd")
+    return q is not None and q > 0
+
+
+def _negotiate_encoding(header: str) -> str | None:
+    if not header:
+        return None
+    if _accepts_zstd(header):
+        return "zstd"
+    if _accepts_gzip(header):
+        return "gzip"
+    return None
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*" or raw == etag:
         return True
+    target = etag.removeprefix("W/")
+    for part in raw.split(","):
+        candidate = part.strip()
+        if candidate == etag or candidate.removeprefix("W/") == target:
+            return True
     return False
 
 
-def _is_cached_aggregate(contract: object, payload: object) -> bool:
-    checker = getattr(contract, "is_cached_object", None)
-    return bool(checker(payload)) if checker is not None else False
+def _rep_etag(etag_base: str, encoding: str | None) -> str:
+    suffix = f"-{encoding}" if encoding else ""
+    return f'"{etag_base}{suffix}"'
+
+
+def _zstd_compress(data: bytes) -> bytes:
+    assert _stdlib_zstd is not None
+    return _stdlib_zstd.compress(data, level=_SERIALIZED_ZSTD_LEVEL)
+
+
+def _reject_nonfinite(
+    root: Any,
+    _isfinite=math.isfinite,
+    _float=float,
+    _dict=dict,
+    _list=list,
+    _tuple=tuple,
+) -> None:
+    """保持与 `json.dumps(..., allow_nan=False)` 一致的非有限浮点拒绝语义。"""
+    stack = [root]
+    pop = stack.pop
+    append = stack.append
+    while stack:
+        cur = pop()
+        t = type(cur)
+        if t is _dict:
+            for value in cur.values():
+                tv = type(value)
+                if tv is _float:
+                    if not _isfinite(value):
+                        raise ValueError("Out of range float values are not JSON compliant")
+                elif tv is _dict or tv is _list or tv is _tuple:
+                    append(value)
+        elif t is _list or t is _tuple:
+            for value in cur:
+                tv = type(value)
+                if tv is _float:
+                    if not _isfinite(value):
+                        raise ValueError("Out of range float values are not JSON compliant")
+                elif tv is _dict or tv is _list or tv is _tuple:
+                    append(value)
+        elif t is _float and not _isfinite(cur):
+            raise ValueError("Out of range float values are not JSON compliant")
 
 
 def _serialize_bytes(payload) -> bytes | Response:
+    if json.dumps is _ORIG_JSON_DUMPS:
+        if _MSGSPEC_ENCODER is not None:
+            try:
+                encoded = _MSGSPEC_ENCODER.encode(payload)
+            except TypeError:
+                encoded = None
+            if encoded is not None:
+                if b"null" in encoded:
+                    _reject_nonfinite(payload)
+                return encoded
+        if _orjson is not None:
+            try:
+                encoded = _orjson.dumps(payload)
+            except TypeError:
+                encoded = None
+            if encoded is not None:
+                if b"null" in encoded:
+                    _reject_nonfinite(payload)
+                return encoded
     try:
         return json.dumps(payload, ensure_ascii=False, allow_nan=False,
                           separators=(",", ":"), default=jsonable_encoder).encode("utf-8")
@@ -889,71 +1142,124 @@ def _serialize_bytes(payload) -> bytes | Response:
         return JSONResponse(jsonable_encoder(payload))
 
 
-def _cached_json_response(contract: object, payload: object, *, accepts_gzip: bool) -> Response | None:
-    if not isinstance(payload, (dict, list)) or not _is_cached_aggregate(contract, payload):
+def _etag_base_for_bytes(raw: bytes) -> str:
+    return "peach-" + hashlib.blake2b(raw, digest_size=12).hexdigest()
+
+
+def _bucket_for(contract: object) -> _WireBucket | None:
+    try:
+        bucket = _WIRE_CACHE.get(contract)
+        if bucket is None:
+            bucket = _WireBucket()
+            _WIRE_CACHE[contract] = bucket
+        return bucket
+    except TypeError:
         return None
-    key = id(payload)
-    with _SERIALIZED_LOCK:
-        bucket = _SERIALIZED_CACHE.get(contract)
-        entry = bucket.get(key) if bucket is not None else None
-        if bucket is not None and entry is not None and entry[0] is payload:
-            bucket.move_to_end(key)
-            raw: bytes = entry[1]
-            packed: bytes | None = entry[2]
+
+
+def _response_from_entry(
+    entry: EncodedEntry,
+    *,
+    encoding: str | None,
+    if_none_match: str | None = None,
+    cache_control: str | None = None,
+    emit_etag: bool = False,
+    bucket: _WireBucket | None = None,
+) -> Response:
+    use_enc = encoding if len(entry.raw) >= _WIRE_COMPRESS_MIN_BYTES else None
+    etag = _rep_etag(entry.etag_base, use_enc) if emit_etag else None
+    if etag is not None and _etag_matches(if_none_match, etag):
+        headers = {"ETag": etag, "Vary": "Accept-Encoding"}
+        if cache_control is not None:
+            headers["Cache-Control"] = cache_control
+        return Response(status_code=304, headers=headers)
+
+    headers: dict[str, str] = {"Vary": "Accept-Encoding"}
+    if etag is not None:
+        headers["ETag"] = etag
+    if cache_control is not None:
+        headers["Cache-Control"] = cache_control
+
+    if use_enc == "zstd" and _stdlib_zstd is not None:
+        body = entry.zstd
+        if body is None:
+            body = _zstd_compress(entry.raw)
+            with _WIRE_LOCK:
+                if entry.zstd is None:
+                    entry.zstd = body
+                    entry.total_bytes += len(body)
+                    if bucket is not None:
+                        bucket.total_bytes += len(body)
+                        bucket.evict()
+        headers["Content-Encoding"] = "zstd"
+        return Response(body, media_type="application/json", headers=headers)
+
+    if use_enc == "gzip":
+        body = entry.gzip
+        if body is None:
+            body = gzip.compress(entry.raw, compresslevel=_SERIALIZED_GZIP_LEVEL, mtime=0)
+            with _WIRE_LOCK:
+                if entry.gzip is None:
+                    entry.gzip = body
+                    entry.total_bytes += len(body)
+                    if bucket is not None:
+                        bucket.total_bytes += len(body)
+                        bucket.evict()
+        headers["Content-Encoding"] = "gzip"
+        return Response(body, media_type="application/json", headers=headers)
+
+    return Response(entry.raw, media_type="application/json", headers=headers)
+
+
+def _cached_json_response(contract: object, payload: object, *, accepts_gzip: bool,
+                          accepts_zstd: bool = False) -> Response | None:
+    """兼容直接传入缓存对象的 `_json(payload, contract=contract)` 调用路径（O(1) 判定，不扫描全表）。"""
+    checker = getattr(contract, "is_cached_object", None)
+    if not isinstance(payload, (dict, list)) or checker is None or not checker(payload):
+        return None
+    encoding = "zstd" if (accepts_zstd and _stdlib_zstd is not None) else ("gzip" if accepts_gzip else None)
+    obj_key = ("obj", id(payload))
+    with _WIRE_LOCK:
+        bucket = _bucket_for(contract)
+        entry = bucket.entries.get(obj_key) if bucket is not None else None
+        if entry is not None and entry.owner_ref is payload:
+            assert bucket is not None
+            bucket.entries.move_to_end(obj_key)
         else:
-            raw = b""
-            packed = None
             entry = None
     if entry is not None:
-        if accepts_gzip:
-            if packed is None:
-                packed = gzip.compress(raw, compresslevel=_SERIALIZED_GZIP_LEVEL, mtime=0)
-                with _SERIALIZED_LOCK:
-                    if entry[0] is payload and entry[2] is None:
-                        entry[2] = packed
-            return Response(packed, media_type="application/json",
-                            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
-        return Response(raw, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+        return _response_from_entry(entry, encoding=encoding, bucket=bucket)
 
     encoded = _serialize_bytes(payload)
     if isinstance(encoded, Response):
         return encoded
     if len(encoded) < _SERIALIZED_MIN_BYTES:
         return Response(encoded, media_type="application/json")
-    packed = gzip.compress(encoded, compresslevel=_SERIALIZED_GZIP_LEVEL, mtime=0) if accepts_gzip else None
-    with _SERIALIZED_LOCK:
-        try:
-            bucket = _SERIALIZED_CACHE.get(contract)
-            if bucket is None:
-                bucket = OrderedDict()
-                _SERIALIZED_CACHE[contract] = bucket
-        except TypeError:
-            bucket = None
+    zstd_bytes = _zstd_compress(encoded) if encoding == "zstd" and _stdlib_zstd is not None else None
+    gzip_bytes = gzip.compress(encoded, compresslevel=_SERIALIZED_GZIP_LEVEL, mtime=0) if encoding == "gzip" else None
+    entry = EncodedEntry(
+        _etag_base_for_bytes(encoded),
+        encoded,
+        zstd_bytes=zstd_bytes,
+        gzip_bytes=gzip_bytes,
+        owner_ref=payload,
+    )
+    with _WIRE_LOCK:
+        bucket = _bucket_for(contract)
         if bucket is not None:
-            stale_keys = [k for k, item in bucket.items() if not _is_cached_aggregate(contract, item[0])]
-            for k in stale_keys:
-                bucket.pop(k, None)
-            bucket[key] = [payload, encoded, packed]
-            bucket.move_to_end(key)
-            while len(bucket) > _SERIALIZED_MAX_ENTRIES:
-                bucket.popitem(last=False)
-    if accepts_gzip and packed is not None:
-        return Response(packed, media_type="application/json",
-                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
-    return Response(encoded, media_type="application/json", headers={"Vary": "Accept-Encoding"})
+            bucket.put(obj_key, entry)
+    return _response_from_entry(entry, encoding=encoding, bucket=bucket)
 
 
-def _json(payload, *, contract: object = None, accepts_gzip: bool = False) -> Response:
-    """契约读接口的 JSON 响应，字节与 FastAPI 默认的那一份相同。
-
-    FastAPI 默认先用 `jsonable_encoder` 把整份结果逐个值走一遍再交给 `json.dumps`；
-    复核队列一份二十多 MB，光这一遍就要近五秒。契约结果本来就是 JSON 原生类型，只把
-    认不出的值（路径、时间等）交给它；大聚合缓存命中时复用已序列化 UTF-8 与 gzip 字节。
-    """
+def _json(payload, *, contract: object = None, accepts_gzip: bool = False,
+          accepts_zstd: bool = False) -> Response:
+    """契约读接口的 JSON 响应，绕过 FastAPI 递归 `jsonable_encoder`，优先使用 msgspec/orjson。"""
     if isinstance(payload, Response):
         return payload
     if contract is not None:
-        cached = _cached_json_response(contract, payload, accepts_gzip=accepts_gzip)
+        cached = _cached_json_response(
+            contract, payload, accepts_gzip=accepts_gzip, accepts_zstd=accepts_zstd,
+        )
         if cached is not None:
             return cached
     encoded = _serialize_bytes(payload)
@@ -962,53 +1268,305 @@ def _json(payload, *, contract: object = None, accepts_gzip: bool = False) -> Re
     return Response(encoded, media_type="application/json")
 
 
-@router.get("/api/{route:path}")
+def _respond_json(request: Request, payload: Any, *, cacheable: bool = False) -> Response:
+    """编码并按需发强 ETag + `private, no-cache` + 304 + Zstd/GZip。"""
+    if isinstance(payload, Response):
+        return payload
+    encoded = _serialize_bytes(payload)
+    if isinstance(encoded, Response):
+        return encoded
+    if not cacheable:
+        return Response(encoded, media_type="application/json")
+    encoding = _negotiate_encoding(request.headers.get("accept-encoding", ""))
+    entry = EncodedEntry(_etag_base_for_bytes(encoded), encoded)
+    return _response_from_entry(
+        entry,
+        encoding=encoding,
+        if_none_match=request.headers.get("if-none-match"),
+        cache_control="private, no-cache",
+        emit_etag=True,
+    )
+
+
+def _stat_sig_fast(path: Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _event_loop_fast_sig(contract, route_path: str) -> tuple | None:
+    """事件循环级 L1 轻量状态签名：未发生任何库或目录写入时 0 SQL、0 线程池跳转直接回 304/缓存字节。"""
+    from . import settings_file
+
+    watcher = getattr(contract, "_dir_watcher", None)
+    db_parent = contract.db_path.parent
+    db_watch_gen = watcher.generation(db_parent) if watcher is not None else -1
+    if db_watch_gen >= 0:
+        db_part: object = ("w", db_watch_gen)
+    else:
+        db_part = ("s", _stat_sig_fast(contract.db_path), _stat_sig_fast(Path(f"{contract.db_path}-wal")))
+
+    def _dir_part(root: Path | None) -> object:
+        if root is None:
+            return None
+        if watcher is not None:
+            gen = watcher.generation(root)
+            if gen >= 0:
+                return ("w", gen)
+        return _stat_sig_fast(root)
+
+    landed_total = sum(contract.cache_landed.values()) if contract.cache_landed else 0
+    if route_path == "/api/entity/shapes":
+        return (contract.cache_generation, landed_total, db_part, _dir_part(contract.cover_root))
+    if route_path == "/api/review":
+        from .review_csv import candidate_root_version
+        return (
+            contract.cache_generation,
+            landed_total,
+            db_part,
+            candidate_root_version(contract.candidate_root),
+            _dir_part(contract.cover_root),
+            _dir_part(contract.avatar_root),
+        )
+    if route_path in ("/api/items", "/api/facets", "/api/index", "/api/duplicates", "/api/ads"):
+        return (
+            contract.cache_generation,
+            landed_total,
+            contract.local_poster_version,
+            db_part,
+            id(settings_file.active()),
+            tuple(contract.database.media_roots),
+            _dir_part(contract.cover_root),
+            _dir_part(contract.avatar_root),
+            _dir_part(contract.logo_root),
+            _dir_part(contract.snapshot_root) if route_path == "/api/items" else None,
+            web_router.daily_ordinal() if route_path == "/api/items" else None,
+        )
+    return None
+
+
+def _l1_wire_hit(contract, route_path: str, args: dict[str, str], *, read_only: bool) -> tuple[EncodedEntry, _WireBucket] | None:
+    fast_sig = _event_loop_fast_sig(contract, route_path)
+    if fast_sig is None:
+        return None
+    clean_args = tuple(sorted((k, v) for k, v in args.items() if k != "t"))
+    ref_key = (route_path, clean_args, read_only)
+    with _WIRE_LOCK:
+        bucket = _WIRE_CACHE.get(contract)
+        if bucket is None:
+            return None
+        hit = bucket.fast_refs.get(ref_key)
+        if hit is not None and hit[0] == fast_sig:
+            bucket.fast_refs.move_to_end(ref_key)
+            return hit[1], bucket
+    return None
+
+
+def _store_wire_entry(
+    contract,
+    route_path: str,
+    args: dict[str, str],
+    *,
+    read_only: bool,
+    version_key: tuple,
+    entry: EncodedEntry,
+) -> _WireBucket | None:
+    fast_sig = _event_loop_fast_sig(contract, route_path)
+    clean_args = tuple(sorted((k, v) for k, v in args.items() if k != "t"))
+    ref_key = (route_path, clean_args, read_only)
+    with _WIRE_LOCK:
+        bucket = _bucket_for(contract)
+        if bucket is not None:
+            bucket.put(version_key, entry)
+            if fast_sig is not None:
+                bucket.fast_refs[ref_key] = (fast_sig, entry)
+                bucket.fast_refs.move_to_end(ref_key)
+                bucket.evict()
+        return bucket
+
+
 def api_get(request: Request, route: str, args: dict[str, str] = Depends(require_auth)):
     from . import product_usage, settings_file
 
-    features = product_usage.catalog_features(route, args)
-    if features:
-        return product_usage.observe_response(settings_file.active(), features, lambda: _api_get(request, route, args))
-    return _api_get(request, route, args)
-
-
-def _api_get(request: Request, route: str, args: dict[str, str]):
-    if f"/api/{route}" in LOCAL_ONLY_ROUTES:
+    route_path = f"/api/{route}"
+    if route_path in LOCAL_ONLY_ROUTES:
         request.app.state.local_only(request)
+    features = product_usage.catalog_features(route, args)
     state = request.app.state
     sync = state.sync
-    try:
-        payload = web_contract.dispatch_api_get(
-            state.web_contract, f"/api/{route}", args)
-        if route == "review" and sync is not None and sync.read_only:
-            payload = state.review_mirror.resolve(payload)
-    except TaskRunConflict as exc:
-        return _conflict(exc)
-    except TaskCancelled:
-        return JSONResponse(message_fields('api.routes.taskCanceled', key='error'), status_code=409)
-    except UpdateBusy as exc:
-        return JSONResponse({'error': 'update in progress', **message_fields(exc.code, exc.params)}, status_code=409)
-    except FolderRuleConflict as exc:
-        return JSONResponse({'error': 'folder rule conflict', **message_fields(exc.code, exc.params)}, status_code=409)
-    except KeyError:
-        return JSONResponse({"error": "not found"}, status_code=404)
-    except UserFacingError as exc:
-        # 带 code 的拒收（含 `UserValueError`）给原句与 code，不加异常类名前缀；5xx 照旧记进日志。
-        status = response_status(exc)
-        if status >= 500:
+    read_only = bool(sync is not None and sync.read_only)
+    cacheable = route_path in CACHEABLE_GET_ROUTES
+    headers = getattr(request, "headers", None)
+    encoding = _negotiate_encoding(headers.get("accept-encoding", "")) if headers else None
+    if_none_match = headers.get("if-none-match") if headers else None
+
+    def _run():
+        return _api_get_sync(
+            request,
+            route,
+            route_path,
+            args,
+            read_only=read_only,
+            cacheable=cacheable,
+            encoding=encoding,
+            if_none_match=if_none_match,
+        )
+
+    if features:
+        return product_usage.observe_response(settings_file.active(), features, _run)
+    return _run()
+
+
+@router.get("/api/{route:path}")
+async def _route_api_get(request: Request, route: str, args: dict[str, str] = Depends(require_auth)):
+    from . import product_usage, settings_file
+
+    route_path = f"/api/{route}"
+    if route_path in LOCAL_ONLY_ROUTES:
+        request.app.state.local_only(request)
+
+    features = product_usage.catalog_features(route, args)
+    state = request.app.state
+    contract = state.web_contract
+    sync = state.sync
+    read_only = bool(sync is not None and sync.read_only)
+    cacheable = route_path in CACHEABLE_GET_ROUTES
+    encoding = _negotiate_encoding(request.headers.get("accept-encoding", ""))
+    if_none_match = request.headers.get("if-none-match")
+
+    # L1 事件循环零跳转快路径：命中 64 MB 线级缓存时无需任何 SQL 或线程池切换。
+    if cacheable:
+        l1 = _l1_wire_hit(contract, route_path, args, read_only=read_only)
+        if l1 is not None:
+            entry, bucket = l1
+            response = _response_from_entry(
+                entry,
+                encoding=encoding,
+                if_none_match=if_none_match,
+                cache_control="private, no-cache",
+                emit_etag=True,
+                bucket=bucket,
+            )
+            if features:
+                product_usage.observe_response(settings_file.active(), features, lambda: response)
+            return response
+
+    def _run_sync():
+        return _api_get_sync(
+            request,
+            route,
+            route_path,
+            args,
+            read_only=read_only,
+            cacheable=cacheable,
+            encoding=encoding,
+            if_none_match=if_none_match,
+        )
+
+    runner = run_in_external_net if route_path in web_router.ACCOUNT_ROUTES else run_in_fast_local
+    if features:
+        return await runner(lambda: product_usage.observe_response(settings_file.active(), features, _run_sync))
+    return await runner(_run_sync)
+
+
+def _api_get_sync(
+    request: Request,
+    route: str,
+    route_path: str,
+    args: dict[str, str],
+    *,
+    read_only: bool,
+    cacheable: bool,
+    encoding: str | None,
+    if_none_match: str | None,
+):
+    from .web_state import revision_snapshot
+
+    state = request.app.state
+    contract = state.web_contract
+    version_key: tuple | None = None
+
+    with revision_snapshot():
+        if cacheable:
+            try:
+                version_key = web_router.route_wire_version(contract, route_path, args, read_only=read_only)
+            except Exception:
+                version_key = None
+            if version_key is not None:
+                with _WIRE_LOCK:
+                    bucket = _WIRE_CACHE.get(contract)
+                    hit = bucket.entries.get(version_key) if bucket is not None else None
+                    if hit is not None:
+                        assert bucket is not None
+                        bucket.entries.move_to_end(version_key)
+                if hit is not None:
+                    # L2 版本键命中：刷新 L1 快签名，跳过处理器计算、JSON 编码与压缩。
+                    _store_wire_entry(
+                        contract, route_path, args, read_only=read_only, version_key=version_key, entry=hit,
+                    )
+                    return _response_from_entry(
+                        hit,
+                        encoding=encoding,
+                        if_none_match=if_none_match,
+                        cache_control="private, no-cache",
+                        emit_etag=True,
+                        bucket=bucket,
+                    )
+        try:
+            payload = web_contract.dispatch_api_get(contract, route_path, args)
+            if route == "review" and read_only:
+                payload = state.review_mirror.resolve(payload)
+        except TaskRunConflict as exc:
+            return _conflict(exc)
+        except TaskCancelled:
+            return JSONResponse(message_fields('api.routes.taskCanceled', key='error'), status_code=409)
+        except UpdateBusy as exc:
+            return JSONResponse({'error': 'update in progress', **message_fields(exc.code, exc.params)}, status_code=409)
+        except FolderRuleConflict as exc:
+            return JSONResponse({'error': 'folder rule conflict', **message_fields(exc.code, exc.params)}, status_code=409)
+        except KeyError:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        except UserFacingError as exc:
+            # 带 code 的拒收（含 `UserValueError`）给原句与 code，不加异常类名前缀；5xx 照旧记进日志。
+            status = response_status(exc)
+            if status >= 500:
+                LOGGER.exception("unhandled GET contract error for /api/%s", route)
+            return JSONResponse(error_fields(exc), status_code=status)
+        except (TypeError, ValueError) as exc:
+            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=400)
+        except Exception:
             LOGGER.exception("unhandled GET contract error for /api/%s", route)
-        return JSONResponse(error_fields(exc), status_code=status)
-    except (TypeError, ValueError) as exc:
-        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=400)
-    except Exception:
-        LOGGER.exception("unhandled GET contract error for /api/%s", route)
-        return JSONResponse({"error": "internal server error"}, status_code=500)
+            return JSONResponse({"error": "internal server error"}, status_code=500)
+
     # 序列化留在 try 外：结果编码失败与以前一样是一个 500，不被上面翻成 400。
-    return _json(payload, contract=state.web_contract,
-                 accepts_gzip=_accepts_gzip(request.headers.get("accept-encoding", "")))
+    if isinstance(payload, Response):
+        return payload
+    encoded = _serialize_bytes(payload)
+    if isinstance(encoded, Response):
+        return encoded
+    if not cacheable:
+        return Response(encoded, media_type="application/json")
+
+    entry = EncodedEntry(_etag_base_for_bytes(encoded), encoded)
+    bucket: _WireBucket | None = None
+    if version_key is not None:
+        bucket = _store_wire_entry(
+            contract, route_path, args, read_only=read_only, version_key=version_key, entry=entry,
+        )
+    return _response_from_entry(
+        entry,
+        encoding=encoding,
+        if_none_match=if_none_match,
+        cache_control="private, no-cache",
+        emit_etag=True,
+        bucket=bucket,
+    )
 
 
-@router.post("/api/{route:path}")
 def api_post(
     request: Request,
     route: str,
@@ -1021,6 +1579,18 @@ def api_post(
     if features:
         return product_usage.observe_response(settings_file.active(), features, lambda: _api_post(request, route, body))
     return _api_post(request, route, body)
+
+
+@router.post("/api/{route:path}")
+async def _route_api_post(
+    request: Request,
+    route: str,
+    body: dict[str, Any] = Body(default_factory=dict),
+    _args: dict[str, str] = Depends(require_auth),
+):
+    route_path = f"/api/{route}"
+    runner = run_in_external_net if route_path in web_router.ACCOUNT_ROUTES else run_in_fast_local
+    return await runner(api_post, request, route, body, _args)
 
 
 def _api_post(request: Request, route: str, body: dict[str, Any]):
@@ -1044,7 +1614,7 @@ def _api_post(request: Request, route: str, body: dict[str, Any]):
             status_code=409,
         )
     try:
-        return web_contract.dispatch_api_post(
+        result = web_contract.dispatch_api_post(
             request.app.state.web_contract, route_path, body)
     except TaskCancelled:
         return JSONResponse(message_fields('api.routes.taskCanceled', key='error'), status_code=409)
@@ -1078,3 +1648,4 @@ def _api_post(request: Request, route: str, body: dict[str, Any]):
     except Exception:
         LOGGER.exception("unhandled POST contract error for /api/%s", route)
         return JSONResponse({"error": "internal server error"}, status_code=500)
+    return _json(result)

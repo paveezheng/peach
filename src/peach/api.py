@@ -34,14 +34,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.datastructures import MutableHeaders
-from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware, IdentityResponder
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import (__version__, browser_transport, distribution, feeds, interface_text, ledger_backups, tunnel, web_contract,
+from . import (__version__, access, browser_transport, distribution, feeds, interface_text, ledger_backups, tunnel, web_contract,
                web_feeds, web_follow, web_settings)
 from . import routes_api, routes_auth, routes_configuration, routes_feedback, routes_jav_browser, routes_media, routes_pages, routes_subtitles
 from .buildinfo import frozen_build
 from .config import LOCATION_ROOT_DECLARATIONS, MEDIA_ROOT_DECLARATIONS, PeachSettings
+from .executors import run_in_fast_local, run_in_media_cpu, shutdown_executors
 from .ffmpeg import FFmpegResolver
 from .follow_scheduler import FEED_JOB_ID, FEED_UNAVAILABLE_CODE, FollowScheduleConfig, FollowUpdateScheduler
 from .follow_covers import FollowCoverService
@@ -108,6 +110,85 @@ BUILD = frozen_build()
 COMPRESSION_EXCLUDED_TYPES = (
     *DEFAULT_EXCLUDED_CONTENT_TYPES, "application/octet-stream", "text/plain",
 )
+
+try:
+    from compression import zstd as _stdlib_zstd
+except ImportError:  # pragma: no cover
+    _stdlib_zstd = None
+
+
+class _ZstdResponder(IdentityResponder):
+    """使用 Python 3.14 标准库 `compression.zstd` 的流式 ASGI 响应压缩器。"""
+
+    content_encoding = "zstd"
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        minimum_size: int,
+        level: int = 3,
+        *,
+        thread_minimum_size: int = 32768,
+        exclude_content_types: tuple[str, ...] = DEFAULT_EXCLUDED_CONTENT_TYPES,
+    ) -> None:
+        super().__init__(app, minimum_size, exclude_content_types=exclude_content_types)
+        self.level = level
+        self.thread_minimum_size = thread_minimum_size
+        self._compressor = None
+
+    @property
+    def compressor(self):
+        if self._compressor is None:
+            assert _stdlib_zstd is not None
+            self._compressor = _stdlib_zstd.ZstdCompressor(level=self.level)
+        return self._compressor
+
+    async def apply_compression(self, body: bytes, *, more_body: bool) -> bytes:
+        if len(body) >= self.thread_minimum_size:
+            return await run_in_media_cpu(self._compress_body, body, more_body)
+        return self._compress_body(body, more_body)
+
+    def _compress_body(self, body: bytes, more_body: bool) -> bytes:
+        assert _stdlib_zstd is not None
+        if more_body:
+            return self.compressor.compress(body, _stdlib_zstd.ZstdCompressor.FLUSH_BLOCK)
+        return self.compressor.compress(body) + self.compressor.flush()
+
+
+class ZstdMiddleware:
+    """协商 Zstd 的轻量 ASGI 中间件，位于 GZipMiddleware 内层；已带 Content-Encoding 的响应直接透传。"""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        minimum_size: int = 1024,
+        level: int = 3,
+        *,
+        thread_minimum_size: int = 32768,
+        exclude_content_types: tuple[str, ...] = (*COMPRESSION_EXCLUDED_TYPES, "text/event-stream"),
+    ) -> None:
+        self.app = app
+        self.minimum_size = minimum_size
+        self.level = level
+        self.thread_minimum_size = thread_minimum_size
+        self.exclude_content_types = exclude_content_types
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or _stdlib_zstd is None:
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if routes_api._accepts_zstd(headers.get("accept-encoding", "")):
+            responder = _ZstdResponder(
+                self.app,
+                self.minimum_size,
+                level=self.level,
+                thread_minimum_size=self.thread_minimum_size,
+                exclude_content_types=self.exclude_content_types,
+            )
+            await responder(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 class ResponseHeadersMiddleware:
@@ -196,6 +277,15 @@ class LedgerMigration:
         self.error: dict | str = ""
         self.stage = "backup"
         self.progress = 0
+        self.on_change = None
+
+    def _notify(self) -> None:
+        cb = self.on_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     @property
     def running(self) -> bool:
@@ -204,15 +294,18 @@ class LedgerMigration:
     def begin(self) -> None:
         self.stage, self.progress = "backup", 0
         self.state = "running"
+        self._notify()
 
     def report(self, stage: str, progress: int | None) -> None:
         """`migrations.upgrade` 的 `progress` 回调。"""
         if progress is not None:
             self.progress = progress
         self.stage = stage
+        self._notify()
 
     def fail(self, error: BaseException) -> None:
         self.state, self.error = "failed", nested_message(error)
+        self._notify()
 
     def payload(self) -> dict:
         """`/healthz` 与 `/api/client-updates` 里的迁移状态；进行中带阶段与备份进度，失败时带原因，页面按界面语言显示。"""
@@ -625,6 +718,7 @@ class _LedgerActivation:
         finally:
             if self.migration.running:
                 self.migration.state = "idle"
+                self.migration._notify()
 
     async def resume(self):
         async with self.lock:
@@ -678,7 +772,19 @@ def _health_payload(request, settings, resolver, browser_transport, *, details: 
     mounts = app.state.mount_reachability.summary()
     corrupted = app.state.database.corrupted
     repairs = getattr(app.state, "upgrade_repairs", None)
-    components = health_components(settings, mounts, migrating=migration.running, known_corruption=corrupted)
+    # 复用连接池做一次账本与迁移检查，在 `health_components` 与 `db` 字段之间共享结果。
+    inspected = (
+        None if migration.running
+        else inspect_database(settings.db_path, known_corruption=corrupted, database=app.state.database)
+    )
+    components = health_components(
+        settings, mounts, migrating=migration.running, known_corruption=corrupted,
+        database=app.state.database, inspected_database=inspected,
+    )
+    db_state = (
+        "migrating" if migration.running
+        else ("corrupt" if corrupted else (inspected["database"] if inspected is not None else "missing"))
+    )
     return {"ok": True, "service": "peach-api", "version": __version__,
             "checks": components if details else {
                 key: {"status": value["status"]} for key, value in components.items()
@@ -690,7 +796,7 @@ def _health_payload(request, settings, resolver, browser_transport, *, details: 
             # 这次请求的发起方能不能改这台机器的配置（独立包、回环地址）。它随调用方
             # 变化，只决定管理菜单里「配置」显不显示；拒绝写入的判定在端点自己那里。
             "configurable": routes_configuration.configurable(request),
-            "db": _database_field(settings, migration, corrupted),
+            "db": db_state,
             "ledger_migration": migration.payload() if details else {"state": migration.state},
             "ffmpeg": ffmpeg.source if ffmpeg else "unavailable",
             "mdns": mdns.status if mdns is not None else "disabled",
@@ -953,6 +1059,9 @@ def create_app(
         mount_report = None
         if settings.configured:
             mount_report = _start_mount_monitor(mount_reachability)
+            # 启用 watchdog 本地目录与 secrets 监视，让热目录索引与 cookie 鉴权走 0-stat 快路径。
+            await asyncio.to_thread(contract.start_dir_watcher)
+            await asyncio.to_thread(access.start_secrets_watcher, settings.access_path)
             # javdb 的节拍和独立采集脚本共用数据根里的同一个文件，两边同时跑也不超过它的速率上限。
             from .library_processing import share_source_limits
             share_source_limits(settings.follow_state_root)
@@ -1005,6 +1114,7 @@ def create_app(
             # 死链检查和资源对账的后台线程是 daemon，本来挡不住进程退出；这里显式收
             # 一下，免得在途的那一轮在解释器拆卸期间还继续查库、往没人读的状态里写。
             contract.stop_background_jobs()
+            access.stop_secrets_watcher(settings.access_path)
             header_repairs.stop()
             from . import face_models
             face_models.detach(contract.task_runs)
@@ -1019,6 +1129,7 @@ def create_app(
             follow_media_resolver.close()
             hls_plan_executor.shutdown(wait=False, cancel_futures=True)
             shutdown_stream_executor()
+            shutdown_executors()
 
     app = FastAPI(
         title="Peach API",
@@ -1031,6 +1142,7 @@ def create_app(
     app.state.settings = settings
     app.state.database = database
     app.state.ledger_migration = LedgerMigration()
+    app.state.ledger_migration.on_change = lambda: contract.events.notify("migration")
     from .runtime_diagnostics import MediaDeliveryTimings, RuntimeDiagnostics
     app.state.runtime_diagnostics = RuntimeDiagnostics()
     app.state.web_contract = contract
@@ -1167,6 +1279,13 @@ def create_app(
     # 排除、跳过 206 与已编码响应、逐块流式压缩，还会把大块丢到工作线程去压，
     # 不占事件循环。只需要把它的排除名单补齐（见 COMPRESSION_EXCLUDED_TYPES）。
     app.add_middleware(
+        ZstdMiddleware,
+        minimum_size=1024,
+        level=3,
+        thread_minimum_size=32768,
+        exclude_content_types=(*COMPRESSION_EXCLUDED_TYPES, "text/event-stream"),
+    )
+    app.add_middleware(
         GZipMiddleware,
         minimum_size=1024,
         compresslevel=4,
@@ -1177,11 +1296,16 @@ def create_app(
     # 健康检查常被 HEAD 探测（`curl -I`、各种 uptime 工具）。本仓库其他公开端点
     # 都显式声明了 GET+HEAD，只有这个漏了，HEAD 会拿到 405。
     @app.api_route("/healthz", methods=["GET", "HEAD"])
-    def healthz(request: Request, ready: bool = False):
-        details = loopback_client(request) or routes_auth.authenticated_client(request)
-        if ready:
-            return _readiness_response(request.app, settings, details=details)
-        return _health_payload(request, settings, resolver, browser_transport, details=details)
+    async def healthz(request: Request, ready: bool = False):
+        def _run():
+            details = loopback_client(request) or routes_auth.authenticated_client(request)
+            if ready:
+                return _readiness_response(request.app, settings, details=details)
+            payload = _health_payload(request, settings, resolver, browser_transport, details=details)
+            resp = routes_api._json(payload)
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        return await run_in_fast_local(_run)
 
     # 顺序即契约：catch-all 最后。`routes_media` 里有 `/api/stream-plan` 与
     # `/api/stream-cancel` 两条具名 API，所以它也要排在 `routes_api` 之前。

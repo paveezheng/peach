@@ -33,9 +33,20 @@ class Migration:
 _DISCOVER_LOCK = threading.Lock()
 _DIR_FILES_CACHE: dict[str, tuple[tuple[int, int], tuple[Path, ...]]] = {}
 _FILE_MIGRATION_CACHE: dict[tuple[str, int, int, int], Migration] = {}
+#: 只读随包迁移目录的整批缓存：目录 `(mtime_ns, ino)` 不变时跳过全部 62 个 `.sql` 的逐文件 stat。
+_PACKAGED_MIGRATIONS_CACHE: dict[str, tuple[tuple[int, int], tuple[Migration, ...]]] = {}
+_DEFAULT_MIGRATIONS_ABS: str | None = None
 
 
-def _migration_paths(directory: Path) -> tuple[Path, ...]:
+def _default_migrations_abs() -> str:
+    global _DEFAULT_MIGRATIONS_ABS
+    if _DEFAULT_MIGRATIONS_ABS is None:
+        from .config import MIGRATIONS_DIR
+        _DEFAULT_MIGRATIONS_ABS = os.path.abspath(os.fspath(MIGRATIONS_DIR))
+    return _DEFAULT_MIGRATIONS_ABS
+
+
+def _migration_paths(directory: Path) -> tuple[tuple[int, int], tuple[Path, ...]]:
     """按目录 `(mtime_ns, ino)` 缓存排序后的迁移脚本列表，目录结构不变时免 glob。"""
     try:
         st = directory.stat()
@@ -48,13 +59,13 @@ def _migration_paths(directory: Path) -> tuple[Path, ...]:
     with _DISCOVER_LOCK:
         cached = _DIR_FILES_CACHE.get(dir_key)
         if cached is not None and cached[0] == dir_sig:
-            return cached[1]
+            return dir_sig, cached[1]
     paths = tuple(sorted(directory.glob("[0-9][0-9][0-9][0-9]_*.sql")))
     with _DISCOVER_LOCK:
         if len(_DIR_FILES_CACHE) >= 32:
             _DIR_FILES_CACHE.clear()
         _DIR_FILES_CACHE[dir_key] = (dir_sig, paths)
-    return paths
+    return dir_sig, paths
 
 
 def discover(directory: Path) -> list[Migration]:
@@ -63,7 +74,15 @@ def discover(directory: Path) -> list[Migration]:
     # 而账本是个 0 字节的空文件。空账本被当成迁移到位的账本是数据完整性问题，所以这里
     # 直接拒绝。目录缺失的真实原因通常是 `pip install .`（非 editable）——wheel 只装
     # `src/` 下的包，仓库根的 `migrations/` 不在里面。
-    paths = _migration_paths(directory)
+    dir_sig, paths = _migration_paths(directory)
+    dir_abs = os.path.abspath(os.fspath(directory))
+    is_packaged = dir_abs == _default_migrations_abs()
+    if is_packaged:
+        with _DISCOVER_LOCK:
+            packaged = _PACKAGED_MIGRATIONS_CACHE.get(dir_abs)
+            if packaged is not None and packaged[0] == dir_sig:
+                return list(packaged[1])
+
     migrations: list[Migration] = []
     for path in paths:
         st = path.stat()
@@ -83,6 +102,9 @@ def discover(directory: Path) -> list[Migration]:
     versions = [m.version for m in migrations]
     if len(versions) != len(set(versions)):
         raise ValueError("duplicate migration versions")
+    if is_packaged:
+        with _DISCOVER_LOCK:
+            _PACKAGED_MIGRATIONS_CACHE[dir_abs] = (dir_sig, tuple(migrations))
     return migrations
 
 

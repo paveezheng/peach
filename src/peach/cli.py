@@ -163,6 +163,7 @@ def _serve_web(args: argparse.Namespace) -> int:
         app, sock,
         ssl_certfile=str(args.ssl_certfile) if args.ssl_certfile else None,
         ssl_keyfile=str(args.ssl_keyfile) if args.ssl_keyfile else None,
+        timeout_keep_alive=listening.DEFAULT_KEEP_ALIVE_SECONDS,
     )
     return 0
 
