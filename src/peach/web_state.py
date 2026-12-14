@@ -882,9 +882,20 @@ class WebContract:
     def has_snapshot(self, raw_path: str | None) -> bool:
         return self.snapshot_file(raw_path) is not None
 
-    def _snapshot_bucket_index(self, bucket_dir: Path) -> _SnapshotBucketEntry:
+    def _snapshot_root_fast_prefixes(self) -> tuple[tuple[str, ...], frozenset[str]]:
+        cached = getattr(self, "_snapshot_fast_prefixes", None)
+        if cached is not None:
+            return cached
+        parents = self._snapshot_root_parents()
+        roots = frozenset(os.fspath(root).rstrip(os.sep) for root in parents)
+        prefixes = tuple(f"{r}{os.sep}" for r in roots)
+        cached = (prefixes, roots)
+        self._snapshot_fast_prefixes = cached
+        return cached
+
+    def _snapshot_bucket_index(self, bucket_dir: Path | str, *, is_abs_key: bool = False) -> _SnapshotBucketEntry:
         """M5：按 `<location>/<h0h1>` 嵌套桶目录 `mtime_ns` 缓存桶内文件，跳过 `media_io.bounded`。"""
-        bucket_key = os.path.abspath(os.fspath(bucket_dir))
+        bucket_key = bucket_dir if (is_abs_key and isinstance(bucket_dir, str)) else os.path.abspath(os.fspath(bucket_dir))
         req_snap = _REVISION_SNAPSHOT.get()
         if req_snap is not None:
             buckets_req = req_snap.get("snapshot_buckets")
@@ -896,8 +907,9 @@ class WebContract:
             if hit is not None:
                 return hit
 
+        bucket_path = Path(bucket_key) if isinstance(bucket_dir, str) else bucket_dir
         watcher = self._dir_watcher
-        watch_gen = watcher.generation(bucket_dir) if watcher is not None else -1
+        watch_gen = watcher.generation(bucket_path) if watcher is not None else -1
         now = time.monotonic()
         with self._snapshot_buckets_lock:
             cached = self._snapshot_buckets.get(bucket_key)
@@ -912,7 +924,7 @@ class WebContract:
                 req_snap["snapshot_buckets"][(id(self), bucket_key, self.cache_generation)] = cached
             return cached
 
-        version = path_version(bucket_dir)
+        version = path_version(bucket_path)
         settling = version is not None and time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
         if cached is not None and cached.mtime_ns == version:
             if version is None:
@@ -934,7 +946,7 @@ class WebContract:
         files: dict[str, Path] = {}
         if version is not None:
             try:
-                base = bucket_dir.resolve() if os.name != "nt" else Path(bucket_key)
+                base = bucket_path.resolve() if os.name != "nt" else Path(bucket_key)
             except OSError:
                 base = Path(bucket_key)
             try:
@@ -961,6 +973,35 @@ class WebContract:
         if self.snapshot_root is None:
             path = Path(raw_path)
             return path if path.is_file() else None
+        # 快路径：本机原生路径直接前缀命中 snapshot_root 时跳过 translate_ledger_path 与 Path 构造。
+        if isinstance(raw_path, str) and ".." not in raw_path and (not os.altsep or os.altsep not in raw_path):
+            prefixes, roots = self._snapshot_root_fast_prefixes()
+            if raw_path.startswith(prefixes):
+                parent_str, _, fname = raw_path.rpartition(os.sep)
+                if parent_str in roots:
+                    hit = self.snapshot_index().get(fname.casefold())
+                    if hit is not None:
+                        return hit
+                    if self._dir_is_settling("snapshot-index", self.snapshot_root):
+                        direct = self.snapshot_root / fname
+                        if direct.is_file():
+                            try:
+                                return direct.resolve() if os.name != "nt" else Path(os.path.abspath(os.fspath(direct)))
+                            except OSError:
+                                return direct
+                    return None
+                bucket = self._snapshot_bucket_index(parent_str, is_abs_key=True)
+                hit = bucket.files.get(fname.casefold())
+                if hit is not None:
+                    return hit
+                if bucket.settling:
+                    abs_path = Path(raw_path)
+                    if abs_path.is_file():
+                        try:
+                            return abs_path.resolve() if os.name != "nt" else abs_path
+                        except OSError:
+                            return abs_path
+                return None
         translated = translate_ledger_path(raw_path)
         abs_path = Path(os.path.abspath(os.fspath(translated)))
         parents = self._snapshot_root_parents()

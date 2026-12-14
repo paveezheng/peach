@@ -189,17 +189,28 @@ def _read_raw(path: Path, attempts: int = 20) -> tuple[tuple[int, int] | None, d
 
 
 def _read(path, attempts=20):
-    target = Path(path)
-    root = target.parent
-    filename = target.name
-    root_key = os.path.abspath(os.fspath(root))
+    full = os.fspath(path)
+    if (os.altsep and os.altsep in full) or ".." in full:
+        target = Path(path)
+        root = target.parent
+        filename = target.name
+        root_key = os.path.abspath(os.fspath(root))
+    else:
+        root_str, sep, filename = full.rpartition(os.sep)
+        if not sep or not root_str:
+            target = Path(path)
+            root = target.parent
+            filename = target.name
+            root_key = os.path.abspath(os.fspath(root))
+        else:
+            root_key = root_str if os.path.isabs(root_str) else os.path.abspath(root_str)
+            target = None
+            root = None
+
     now = time.monotonic()
-
-    with _CACHE_LOCK:
-        cached = _DIR_CACHE.get(root_key)
-        gen = _CONTROL_GEN
-
-    # 稳定目录在复核窗内零系统调用命中内存缓存（进程内写入已同步刷新 cached）。
+    # 稳定目录在复核窗内无锁、零系统调用命中内存缓存（进程内写入已同步刷新 cached）。
+    cached = _DIR_CACHE.get(root_key)
+    gen = _CONTROL_GEN
     if (
         cached is not None
         and cached.gen == gen
@@ -211,6 +222,10 @@ def _read(path, attempts=20):
         hit = cached.files.get(filename)
         if hit is not None:
             return hit[1]
+
+    if root is None:
+        target = Path(path)
+        root = target.parent
 
     mtime = _dir_mtime_ns(root)
     if mtime is None:
