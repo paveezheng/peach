@@ -30,8 +30,10 @@ class SmbResponse(Response):
 
     async def _respond(self, scope, receive, send):
         from .smb_media import SmbResource
-        transport = self.resource._transport() if isinstance(self.resource, SmbResource) else None
+        is_smb = isinstance(self.resource, SmbResource)
+        transport, pooled = self.resource._acquire_transport() if is_smb else (None, False)
         handle = None
+        completed_cleanly = False
         try:
             try:
                 if scope.get('method') != 'HEAD':
@@ -50,6 +52,7 @@ class SmbResponse(Response):
             try:
                 start, end, status = byte_range(raw, size)
             except ValueError:
+                completed_cleanly = True
                 await Response(status_code=416, headers={'Content-Range': f'bytes */{size}'})(scope, receive, send)
                 return
             headers = {'Accept-Ranges': 'bytes', 'Content-Length': str(max(0, end - start + 1)),
@@ -57,6 +60,7 @@ class SmbResponse(Response):
             if status == 206:
                 headers['Content-Range'] = f'bytes {start}-{end}/{size}'
             if scope.get('method') == 'HEAD':
+                completed_cleanly = True
                 await Response(status_code=status, headers=headers, media_type=self.content_type)(scope, receive, send)
                 return
 
@@ -71,9 +75,21 @@ class SmbResponse(Response):
                     yield block
             await StreamingResponse(body(), status_code=status, headers=headers,
                                     media_type=self.content_type)(scope, receive, send)
+            completed_cleanly = True
         finally:
-            if transport is not None:
-                transport.close()
             if handle is not None:
-                # 所属连接已断开，句柄清理不再发网络请求；避免断连取消抢在关闭之前生效。
-                handle.close()
+                # 正常收尾归还连接池前先关闭句柄；客户端断开取消时直接拆连接避免阻塞。
+                if completed_cleanly and transport is not None and pooled:
+                    try:
+                        handle.close()
+                    except Exception:
+                        completed_cleanly = False
+                else:
+                    if transport is not None:
+                        transport.close()
+                    handle.close()
+            if transport is not None:
+                if pooled and completed_cleanly:
+                    SmbResource._release_transport(transport, True, healthy=True)
+                else:
+                    transport.close()
