@@ -244,33 +244,103 @@ def spine_box(image, code: str, title: str = '', match=None, reader=None) -> tup
 
 #: 每个 sidecar 的修改时间与读出的内容（只留记着书脊番号框的）：一批装几百张时不必每张都重读整个目录。
 _SIDECAR_CACHE: dict[Path, tuple[int, dict | None]] = {}
+#: 目录级模板缓存：`resolved_dir -> (dir_mtime_ns, {sidecar_path: (mtime_ns, record)}, learned_templates)`。
+#: 每次 `install_cover` 增量更新缓存并按目录 `mtime_ns` 复验，将批量装封面 O(C²) 降为 O(C)。
+_DIR_TEMPLATES_CACHE: dict[Path, tuple[int, dict[Path, tuple[int, dict | None]], dict]] = {}
 _TEMPLATES_LOCK = threading.Lock()
+
+
+def _learn_from_map(sidecars: dict[Path, tuple[int, dict | None]], suffix: str) -> dict:
+    records = [
+        (side.name[:-len(suffix)], cached[1])
+        for side, cached in sidecars.items()
+        if cached[1] is not None
+    ]
+    return jav_poster_crop.learn_templates(records)
 
 
 def cover_templates(directory: Path) -> dict:
     """封面目录里按书脊番号定了切点的封套学到的模板（`jav_poster_crop.learn_templates`）。
 
-    每次都按当前目录重学，只重读修改时间变了的 sidecar。
+    按目录 `mtime_ns` 命中整目录缓存；目录增删替换文件时增量重读变更项，避免每装一张封面全目录 glob + stat。
     """
     suffix = jav_poster_crop.SIDECAR_SUFFIX
-    records = []
+    target_dir = Path(directory)
+    try:
+        resolved = target_dir.resolve()
+        dir_mtime_ns = resolved.stat().st_mtime_ns
+    except OSError:
+        return {}
     with _TEMPLATES_LOCK:
-        for side in Path(directory).glob(f"*{suffix}"):
-            try:
-                stamp = side.stat().st_mtime_ns
-            except OSError:
-                continue
-            cached = _SIDECAR_CACHE.get(side)
-            if cached is None or cached[0] != stamp:
-                try:
-                    record = json.loads(side.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    record = None
-                cached = (stamp, record if isinstance(record, dict) and "spine" in record else None)
-                _SIDECAR_CACHE[side] = cached
-            if cached[1] is not None:
-                records.append((side.name[:-len(suffix)], cached[1]))
-    return jav_poster_crop.learn_templates(records)
+        cached_dir = _DIR_TEMPLATES_CACHE.get(resolved)
+        if cached_dir is not None and cached_dir[0] == dir_mtime_ns:
+            return cached_dir[2]
+        sidecars: dict[Path, tuple[int, dict | None]] = {}
+        try:
+            with os.scandir(resolved) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(suffix):
+                        continue
+                    try:
+                        stamp = entry.stat().st_mtime_ns
+                    except OSError:
+                        continue
+                    side = Path(entry.path)
+                    cached = _SIDECAR_CACHE.get(side)
+                    if cached is None or cached[0] != stamp:
+                        try:
+                            record = json.loads(side.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            record = None
+                        cached = (stamp, record if isinstance(record, dict) and "spine" in record else None)
+                        _SIDECAR_CACHE[side] = cached
+                    sidecars[side] = cached
+        except OSError:
+            return {}
+        learned = _learn_from_map(sidecars, suffix)
+        _DIR_TEMPLATES_CACHE[resolved] = (dir_mtime_ns, sidecars, learned)
+        return learned
+
+
+def _update_templates_cache_after_install(target: Path, prepared: dict[str, bytes]) -> None:
+    """`install_cover` 原子落盘后 O(1) 增量更新模板缓存，避免下一张封面触发整目录重扫。"""
+    suffix = jav_poster_crop.SIDECAR_SUFFIX
+    try:
+        resolved = target.parent.resolve()
+        dir_mtime_ns = resolved.stat().st_mtime_ns
+    except OSError:
+        return
+    side = _group_member(target, suffix).resolve()
+    raw = prepared.get(suffix)
+    record = None
+    if raw:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict) and "spine" in parsed:
+                record = parsed
+        except (ValueError, UnicodeDecodeError):
+            record = None
+    try:
+        stamp = side.stat().st_mtime_ns
+    except OSError:
+        stamp = None
+    with _TEMPLATES_LOCK:
+        cached_dir = _DIR_TEMPLATES_CACHE.get(resolved)
+        if cached_dir is None:
+            return
+        _old_mtime, sidecars, learned = cached_dir
+        prev = sidecars.get(side)
+        prev_record = prev[1] if prev is not None else None
+        if stamp is None:
+            sidecars.pop(side, None)
+            _SIDECAR_CACHE.pop(side, None)
+        else:
+            entry = (stamp, record)
+            sidecars[side] = entry
+            _SIDECAR_CACHE[side] = entry
+        if record is not None or prev_record is not None:
+            learned = _learn_from_map(sidecars, suffix)
+        _DIR_TEMPLATES_CACHE[resolved] = (dir_mtime_ns, sidecars, learned)
 
 
 def needs_whole_face(code: str, title: str, poster: dict | None, face: dict | None) -> bool:
@@ -441,6 +511,9 @@ def install_cover(target: Path, code: str, payload: bytes, size: tuple[int, int]
                 raise
             for backup in backups.values():
                 backup.unlink(missing_ok=True)
+        _update_templates_cache_after_install(target, prepared)
+        from .previews import prewarm_cover_thumb
+        prewarm_cover_thumb(target.parent, target.stem, target)
     finally:
         for temporary in staged.values():
             temporary.unlink(missing_ok=True)

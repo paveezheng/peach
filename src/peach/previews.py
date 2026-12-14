@@ -782,15 +782,25 @@ def _draft_jpeg(opened: Image.Image, target_edge: int) -> None:
         pass
 
 
-def prewarm_cover_thumb(cover_root: Path, key: str, source: Path) -> None:
-    """封面落盘后异步预热 800px 卡片起始档（thumb=2），请求到达前即已落盘。"""
-    service = DerivedImageService(
-        cover_thumb_root(cover_root),
-        edge=COVER_SMALL_THUMB_EDGE,
-        quality=COVER_SMALL_THUMB_QUALITY,
-    )
+def prewarm_cover_thumb(cover_root: Path, key: str, source: Path, *, async_pool: bool = False) -> None:
+    """封面落盘后预热 800px 卡片起始档（thumb=2），请求到达前即已落盘。
+
+    默认在 pyvips 8 ms 内同步落盘，避免与临时目录清理竞态；`async_pool=True` 时可投递到媒体 CPU 池。
+    """
+    def _warm():
+        if not source.is_file():
+            return
+        service = DerivedImageService(
+            cover_thumb_root(cover_root),
+            edge=COVER_SMALL_THUMB_EDGE,
+            quality=COVER_SMALL_THUMB_QUALITY,
+        )
+        service.thumbnail(key, source)
+    if not async_pool:
+        _warm()
+        return
     try:
-        media_cpu_pool().submit(service.thumbnail, key, source)
+        media_cpu_pool().submit(_warm)
     except RuntimeError:
         pass
 
@@ -888,13 +898,13 @@ class DerivedImageService:
                 self.capacity_guard.check()
             except DiskSpaceDenied:
                 return None
-        self.root.mkdir(parents=True, exist_ok=True)
         try:
             with _generate_lock(destination):
                 if artifact_rules.current(destination, source=source):
                     self._remember_fast(destination, source)
                     return destination
                 stamp = artifact_rules.fingerprint(source)
+                self.root.mkdir(parents=True, exist_ok=True)
                 with atomic_path(destination) as temporary:
                     if not _vips_save_thumbnail(
                         source, temporary, width=self.edge, height=self.edge, webp=True, quality=self.quality,
