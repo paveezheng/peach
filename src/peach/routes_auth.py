@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hmac
+import inspect
 import ipaddress
 from collections import OrderedDict
 import threading
@@ -85,8 +86,14 @@ def _client(request: Request) -> dict:
 
 
 def valid_session(request: Request, policy: dict, *, require_password: bool = False) -> bool:
-    return access.valid_session(policy, request.cookies.get(access.COOKIE, ""), sessions(request),
-                                require_password=require_password, client_info=lambda: _client(request))
+    return access.valid_session(
+        policy,
+        request.cookies.get(access.COOKIE, ""),
+        sessions(request),
+        require_password=require_password,
+        client_info=lambda: _client(request),
+        _policy_path=request.app.state.settings.access_path,
+    )
 
 
 def _first_query_values(request: Request) -> dict[str, str]:
@@ -98,19 +105,51 @@ def _first_query_values(request: Request) -> dict[str, str]:
     return result
 
 
-def _authorized(request: Request, token: str, args: dict[str, str]) -> bool:
+def _authorized_fast(request: Request, token: str, args: dict[str, str]) -> bool | None:
+    """事件循环内的无阻塞鉴权快路径：命中令牌或已验证 cookie LRU 时直接返回，未命中返回 None。"""
     if not token:
         return True
     supplied = args.get("t") or request.headers.get("X-Token")
     if supplied is not None and hmac.compare_digest(str(supplied).encode(), token.encode()):
         return True
-    policy = _policy(request)
-    if policy["mode"] == "open":
+    cookie_value = request.cookies.get(access.COOKIE, "")
+    if cookie_value:
+        cached = access._cached_verified_session(
+            request.app.state.settings.access_path,
+            cookie_value,
+            client_info=lambda: _client(request),
+        )
+        if cached is not None:
+            return cached
+    return None
+
+
+class _AuthResult(dict):
+    """兼容 FastAPI 异步依赖注入与既有同步直接调用的鉴权返回值，消除事件循环到线程池的跳转。"""
+
+    def __await__(self):
+        if False:  # pragma: no cover
+            yield
+        return self
+
+
+def _authorized(request: Request, token: str, args: dict[str, str]) -> bool:
+    fast = _authorized_fast(request, token, args)
+    if fast is not None:
+        return fast
+    cookie_value = request.cookies.get(access.COOKIE, "")
+    ok, mode = access.verify_request_cookie(
+        request.app.state.settings.access_path,
+        token,
+        cookie_value,
+        client_info=lambda: _client(request),
+    )
+    if ok:
         return True
-    if policy["mode"] == "legacy":
+    if mode == "legacy":
         if hmac.compare_digest(request.cookies.get("tok", "").encode(), token.encode()):
             return True
-    return valid_session(request, policy)
+    return False
 
 
 class PageLoginRequired(Exception):
@@ -262,20 +301,22 @@ def same_origin(request: Request) -> None:
         raise HTTPException(403, message_fields("api.auth.submitFromSettings"))
 
 
+@inspect.markcoroutinefunction
 def require_auth(request: Request) -> dict[str, str]:
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         same_origin(request)
     args = _first_query_values(request)
     if not _authorized(request, request.app.state.settings.token, args):
         raise HTTPException(status_code=401, detail="unauthorized")
-    return args
+    return _AuthResult(args)
 
 
+@inspect.markcoroutinefunction
 def require_page_auth(request: Request) -> dict[str, str]:
     args = _first_query_values(request)
     if not _authorized(request, request.app.state.settings.token, args):
         raise PageLoginRequired(request.url.path or "/")
-    return args
+    return _AuthResult(args)
 
 
 def authenticated_client(request: Request) -> bool:
@@ -304,11 +345,12 @@ def require_authenticated_client(request: Request) -> None:
         raise HTTPException(401, 'unauthorized')
 
 
+@inspect.markcoroutinefunction
 def require_asset_auth(request: Request) -> dict[str, str]:
     args = _first_query_values(request)
     if not _authorized(request, request.app.state.settings.token, args):
         raise AssetLoginRequired()
-    return args
+    return _AuthResult(args)
 
 
 def _query_token_matches(request: Request) -> bool:
