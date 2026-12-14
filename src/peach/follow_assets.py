@@ -17,7 +17,9 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import threading
 import time
+from collections import OrderedDict
 from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 from typing import Callable
@@ -83,10 +85,74 @@ def sniff(data: bytes) -> str | None:
     return None
 
 
+_CT_CACHE_MAX = 2048
+_CT_CACHE: OrderedDict[tuple[str, int, int, int], str] = OrderedDict()
+_CT_CACHE_LOCK = threading.Lock()
+
+
 def content_type(path: Path) -> str:
-    """已落盘文件的 MIME。落盘前已经 `sniff` 过，这里认不出只可能是文件被人改了。"""
+    """已落盘文件的 MIME。按 `(path, mtime_ns, size, ino)` 缓存，避免每次请求与 304 重读 2 KB 文件头。"""
+    try:
+        st = path.stat()
+    except OSError:
+        with path.open("rb") as handle:
+            return sniff(handle.read(2048)) or "application/octet-stream"
+    key = (os.fspath(path), st.st_mtime_ns, st.st_size, st.st_ino)
+    with _CT_CACHE_LOCK:
+        cached = _CT_CACHE.get(key)
+        if cached is not None:
+            _CT_CACHE.move_to_end(key)
+            return cached
     with path.open("rb") as handle:
-        return sniff(handle.read(2048)) or "application/octet-stream"
+        detected = sniff(handle.read(2048)) or "application/octet-stream"
+    with _CT_CACHE_LOCK:
+        _CT_CACHE[key] = detected
+        _CT_CACHE.move_to_end(key)
+        while len(_CT_CACHE) > _CT_CACHE_MAX:
+            _CT_CACHE.popitem(last=False)
+    return detected
+
+
+def webp_variant(path: Path, *, quality: int = 85) -> Path | None:
+    """为已落盘的静态位图按需派生同尺寸 WebP 副本，存在 `.webp/` 子目录不污染主目录列举。"""
+    from PIL import Image
+
+    mime = content_type(path)
+    if mime in ("image/webp", "image/avif", "image/gif", "image/svg+xml", "image/x-icon"):
+        return None
+    if not mime.startswith("image/"):
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    target_dir = path.parent / ".webp"
+    target = target_dir / f"{path.stem}.{st.st_mtime_ns:x}.{st.st_size:x}.webp"
+    if target.is_file():
+        return target
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        from .previews import _pyvips
+        if _pyvips is not None:
+            try:
+                vimg = _pyvips.Image.new_from_file(os.fspath(path), access="sequential")
+                pages = int(vimg.get("n-pages")) if vimg.get_typeof("n-pages") else 1
+                if pages <= 1:
+                    with atomic_path(target) as temporary:
+                        vimg.webpsave(os.fspath(temporary), Q=int(quality), effort=2)
+                    return target
+                return None
+            except Exception:  # noqa: BLE001 - 回退 Pillow
+                pass
+        with Image.open(path) as opened:
+            if getattr(opened, "is_animated", False):
+                return None
+            image = opened.convert("RGBA") if opened.mode in ("RGBA", "LA", "PA", "P") else opened.convert("RGB")
+            with atomic_path(target) as temporary:
+                image.save(temporary, "WEBP", quality=quality, method=2)
+        return target
+    except (OSError, ValueError, Image.DecompressionBombError, Image.UnidentifiedImageError):
+        return None
 
 
 def mirror_avatar_url(provider: str, ref: str) -> str | None:

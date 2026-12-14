@@ -409,12 +409,49 @@ class SampleCache:
         folder = self.root / key
         return folder / f"{position}.jpg", folder / f"{position}.thumb.jpg", folder / f"{position}.miss"
 
-    def cached(self, code: str, position: int, *, thumb: bool) -> Path | None:
+    def _webp_thumb_path(self, code: str, position: int) -> Path | None:
+        key = code_key(code)
+        if not key or int(position) < 1:
+            return None
+        return self.root / ".webp" / key / f"{position}.thumb.webp"
+
+    def _build_thumb(self, original: Path, destination: Path, *, webp: bool) -> Path | None:
+        from .previews import _draft_jpeg, _vips_save_thumbnail
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with atomic_path(destination) as temporary:
+                if not _vips_save_thumbnail(
+                    original, temporary, width=THUMB_WIDTH, height=THUMB_WIDTH * 8, webp=webp, quality=82,
+                ):
+                    with Image.open(original) as opened:
+                        _draft_jpeg(opened, THUMB_WIDTH)
+                        image = ImageOps.exif_transpose(opened)
+                        if image.mode not in {"RGB", "L"}:
+                            image = image.convert("RGB")
+                        image.thumbnail((THUMB_WIDTH, THUMB_WIDTH * 8), Image.LANCZOS)
+                        if webp:
+                            image.save(temporary, "WEBP", quality=82, method=2)
+                        else:
+                            image.save(temporary, "JPEG", quality=82, optimize=True)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return None
+        return destination
+
+    def cached(self, code: str, position: int, *, thumb: bool, webp: bool = False) -> Path | None:
         paths = self._paths(code, position)
         if paths is None:
             return None
-        target = paths[1] if thumb else paths[0]
-        return target if target.is_file() else None
+        original, small, _miss = paths
+        if not thumb:
+            return original if original.is_file() else None
+        if webp:
+            webp_path = self._webp_thumb_path(code, position)
+            if webp_path is not None and webp_path.is_file():
+                return webp_path
+            if original.is_file() and webp_path is not None:
+                return self._build_thumb(original, webp_path, webp=True)
+            return None
+        return small if small.is_file() else None
 
     def failed_recently(self, code: str, position: int) -> bool:
         paths = self._paths(code, position)
@@ -426,7 +463,7 @@ class SampleCache:
             return False
 
     def fetch(self, code: str, position: int, url: str, download: Callable[[str], bytes | None],
-              *, thumb: bool) -> Path | None:
+              *, thumb: bool, webp: bool = False) -> Path | None:
         """缓存里有就交缓存；没有就下载一次、验成图片、落盘，再按需缩一份。取不到交 None。
 
         `download` 返回 None 表示这一趟没轮到（冷却、预算），不记失败标记；抛异常或交回的不是
@@ -458,18 +495,16 @@ class SampleCache:
             miss.unlink(missing_ok=True)
         if not thumb:
             return original
+        if webp:
+            webp_path = self._webp_thumb_path(code, position)
+            if webp_path is None:
+                return None
+            if webp_path.is_file():
+                return webp_path
+            return self._build_thumb(original, webp_path, webp=True)
         if small.is_file():
             return small
-        try:
-            with atomic_path(small) as temporary, Image.open(original) as opened:
-                image = ImageOps.exif_transpose(opened)
-                if image.mode not in {"RGB", "L"}:
-                    image = image.convert("RGB")
-                image.thumbnail((THUMB_WIDTH, THUMB_WIDTH * 8), Image.LANCZOS)
-                image.save(temporary, "JPEG", quality=82, optimize=True)
-        except (OSError, ValueError, Image.DecompressionBombError):
-            return None
-        return small
+        return self._build_thumb(original, small, webp=False)
 
 
 def downloader(secrets_root: Path) -> Callable[[str], bytes | None]:

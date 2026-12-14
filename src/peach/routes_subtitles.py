@@ -1,6 +1,7 @@
 """播放器字幕文件转换与中文在线搜索。"""
 from __future__ import annotations
 
+import hashlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -175,8 +176,13 @@ def subtitle_files(subtitle_id: str, language: str = "zh"):
 
 
 @router.get("/api/subtitles/subtitlecat/{subtitle_id}/{index}")
-def online_subtitle(subtitle_id: str, index: int, language: str = "zh"):
+def online_subtitle(request: Request, subtitle_id: str, index: int, language: str = "zh"):
     try:
-        return _track(subtitle_search.load(subtitle_id, index, language))
+        text = subtitle_search.load(subtitle_id, index, language)
     except (subtitle_search.SubtitleSearchError, subtitles.SubtitleUndecodable) as error:
         return _error(error)
+    etag = f'"{hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]}"'
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+    if _STATIC_VALIDATOR.is_not_modified(headers, request.headers):
+        return Response(status_code=304, headers=headers)
+    return PlainTextResponse(text, media_type="text/vtt", headers=headers)

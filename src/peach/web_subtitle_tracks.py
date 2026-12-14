@@ -4,6 +4,11 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
+import os
+import threading
+import time
 from pathlib import Path
 
 from . import interface_text, media_io, subtitles
@@ -15,6 +20,58 @@ from .scan import VIDEO
 #: 单份字幕的读取上限。两小时的片子字幕撑死几百 KB；比这更大的多半不是字幕，
 #: 整份读进内存的代价不该由播放器那一次请求承担。
 SUBTITLE_BYTE_LIMIT = 4 * 1024 * 1024
+#: 短周期字幕字节 LRU 缓存：列字幕刚从 NAS/网盘读完验码后，紧接的取轨请求直接命中内存，避免双倍回源。
+SUBTITLE_CACHE_TTL = 30.0
+SUBTITLE_CACHE_MAX_BYTES = 16 * 1024 * 1024
+SUBTITLE_CACHE_MAX_ENTRIES = 64
+_SUBTITLE_CACHE: OrderedDict[str, tuple[float, tuple[int, int, int] | None, bytes]] = OrderedDict()
+_SUBTITLE_CACHE_BYTES = 0
+_SUBTITLE_CACHE_LOCK = threading.Lock()
+
+
+def subtitle_etag(data: bytes) -> str:
+    return f'"{hashlib.sha256(data).hexdigest()[:32]}"'
+
+
+def clear_subtitle_cache() -> None:
+    global _SUBTITLE_CACHE_BYTES
+    with _SUBTITLE_CACHE_LOCK:
+        _SUBTITLE_CACHE.clear()
+        _SUBTITLE_CACHE_BYTES = 0
+
+
+def _cache_get(path_key: str, now: float) -> tuple[tuple[int, int, int] | None, bytes] | None:
+    global _SUBTITLE_CACHE_BYTES
+    with _SUBTITLE_CACHE_LOCK:
+        entry = _SUBTITLE_CACHE.get(path_key)
+        if entry is None:
+            return None
+        cached_at, stamp, data = entry
+        if now - cached_at >= SUBTITLE_CACHE_TTL:
+            _SUBTITLE_CACHE.pop(path_key, None)
+            _SUBTITLE_CACHE_BYTES -= len(data)
+            return None
+        _SUBTITLE_CACHE.move_to_end(path_key)
+        return stamp, data
+
+
+def _cache_put(path_key: str, stamp: tuple[int, int, int] | None, data: bytes, now: float) -> None:
+    global _SUBTITLE_CACHE_BYTES
+    size = len(data)
+    if size > SUBTITLE_CACHE_MAX_BYTES:
+        return
+    with _SUBTITLE_CACHE_LOCK:
+        prev = _SUBTITLE_CACHE.pop(path_key, None)
+        if prev is not None:
+            _SUBTITLE_CACHE_BYTES -= len(prev[2])
+        while _SUBTITLE_CACHE and (
+            _SUBTITLE_CACHE_BYTES + size > SUBTITLE_CACHE_MAX_BYTES
+            or len(_SUBTITLE_CACHE) >= SUBTITLE_CACHE_MAX_ENTRIES
+        ):
+            _, evicted = _SUBTITLE_CACHE.popitem(last=False)
+            _SUBTITLE_CACHE_BYTES -= len(evicted[2])
+        _SUBTITLE_CACHE[path_key] = (now, stamp, data)
+        _SUBTITLE_CACHE_BYTES += size
 
 
 def _subtitle_rows(state, asset_id: int):
@@ -71,16 +128,28 @@ def _subtitle_bytes(state, asset, row) -> tuple[bytes | None, str]:
         return None, "notFound"
     if path is None:
         return None, "outsideFolder"
-    def read() -> bytes | None:
-        if path.stat().st_size > SUBTITLE_BYTE_LIMIT:
-            return None
-        return path.read_bytes()
+    path_key = os.fspath(path).casefold()
+    now = time.monotonic()
+    cached = _cache_get(path_key, now)
+
+    def read() -> tuple[tuple[int, int, int] | None, bytes | None]:
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+        if cached is not None and cached[0] == stamp:
+            return stamp, cached[1]
+        if st.st_size > SUBTITLE_BYTE_LIMIT:
+            return stamp, None
+        return stamp, path.read_bytes()
 
     try:
-        data = media_io.bounded(media_io.mount_key(path), read)
+        stamp, data = media_io.bounded(media_io.mount_key(path), read)
     except OSError:
         return None, "notFound"
-    return (None, "tooLarge") if data is None else (data, "")
+    if data is None:
+        return None, "tooLarge"
+    if cached is None or cached[0] != stamp:
+        _cache_put(path_key, stamp, data, now)
+    return data, ""
 
 
 def _subtitle_note(state, asset, row) -> str:
