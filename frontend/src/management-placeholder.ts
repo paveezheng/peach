@@ -92,6 +92,13 @@ export function managementSkeletonHtml(path: string, { followLayout, followSort,
 /** 骨架的键：同一个键说明是同一张，不必重画。 */
 export const skeletonKeyOf = (html: string): string => String(html).match(/data-skeleton="([^"]*)"/)?.[1] || '';
 
+/** 与 `#stats` 是否可见且承载 AI 搜索工作区同步到 `<html>` 属性，供 `04-manage.css` 避免整树 `:has()` 失效。 */
+export function syncAiSearchWorkspaceOpen(stats: Element | null = document.getElementById('stats'), exclude?: Element | null): void {
+  const open = Boolean(stats && !(stats as HTMLElement).hidden
+    && [...stats.querySelectorAll('[data-ai-search-workspace]')].some(node => node !== exclude));
+  document.documentElement.toggleAttribute('data-ai-search-workspace-open', open);
+}
+
 /** 把加载态铺进容器。容器里已经是同一张骨架就不动：innerHTML 换新节点会把 shimmer 从头放一遍，
  *  整页刷新看到的就是同一段动画闪两次。 */
 export function paintManagementPlaceholder(container: HTMLElement, placeholder: string): void {
@@ -101,4 +108,5 @@ export function paintManagementPlaceholder(container: HTMLElement, placeholder: 
     container.innerHTML = placeholder;
     fitSkeleton(container);
   }
+  if (container.id === 'stats') syncAiSearchWorkspaceOpen(container);
 }

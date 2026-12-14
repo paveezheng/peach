@@ -4,15 +4,16 @@
     env(safe-area-inset-bottom), var(--selection-dock-space, 0px), var(--miniplayer-space, 0px), var(--feedback-copy-clearance, 0px));
 }
 
-:root:has([data-stage] > [data-feedback-launcher][data-feedback-corner="bottom"]) {
+/* 底部反馈入口与文案工具条由各自组件同步到 `:root` 属性，避免 `:root:has(…)` 让每次 DOM 变更重算整棵文档样式。 */
+:root[data-feedback-stage-bottom] {
   --feedback-frame-bottom: calc(var(--shell-frame-bottom) + var(--feedback-corner-gap));
 }
 
-:root:has([data-copy-bar]) {
+:root[data-copy-bar-open] {
   --feedback-copy-clearance: calc(5rem + env(safe-area-inset-bottom));
 }
 
-:root:has([data-feedback-launcher][data-feedback-corner="bottom"]) {
+:root[data-feedback-launcher-bottom] {
   --feedback-toast-floor: calc(var(--feedback-launcher-bottom) + 2rem + 12px);
 }
 
@@ -96,7 +97,7 @@
   transition: none !important;
 }
 
-body:has([data-feedback-capturing-tab]) :is([data-feedback-launcher], [data-copy-bar], [data-copy-editor]) {
+body[data-feedback-capturing-tab-open] :is([data-feedback-launcher], [data-copy-bar], [data-copy-editor]) {
   visibility: hidden;
 }
 

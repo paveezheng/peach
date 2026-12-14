@@ -72,9 +72,11 @@ function MediaGrid({ children, selectMode }: { children: ReactNode; selectMode?:
     const node = grid.current;
     if (!node) return;
     const measure = () => setSingle(getComputedStyle(node).gridTemplateColumns.split(' ').filter(Boolean).length === 1);
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);measure();
-    return () => observer.disconnect();
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(node); measure();
+    return () => { cancelAnimationFrame(raf); observer.disconnect() };
   }, []);
   return <div ref={grid} data-media-grid="" data-catalog-view-mode="cards" data-single-column={single ? '' : undefined}
     data-select-mode={selectMode ? '' : undefined}>{children}</div>;

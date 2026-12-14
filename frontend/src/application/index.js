@@ -14,6 +14,7 @@ import { buildBars, catalogState, clearCatalogGrid, homePath } from './catalog.j
 import { state, writeShell } from './../shell/index';
 import { setSelectMode } from './selection.js';
 import { showHomeSurfaces } from './layout.js';
+import { syncAiSearchWorkspaceOpen } from './../management-placeholder';
 export const indexState = { peopleIndexLayout: undefined, personAvatar: undefined };
 
 export function followWorkMark([key,label,,icon,focus]){
@@ -38,7 +39,7 @@ export function onlineAuthorRingHtml(item){return avatarForOnline(item)}
 export function indexPath(next){return pathForIndex(next)}
 
 export function showIndexContainer(){
-  $('#stats').hidden=true;$('#index').hidden=false;clearCatalogGrid();catalogState.hideCatalogCombo();
+  $('#stats').hidden=true;syncAiSearchWorkspaceOpen($('#stats'));$('#index').hidden=false;clearCatalogGrid();catalogState.hideCatalogCombo();
   $('#count').textContent='';$('#loadSentinel').hidden=true;
 }
 

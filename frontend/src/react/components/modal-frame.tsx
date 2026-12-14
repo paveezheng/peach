@@ -23,6 +23,40 @@ const WIDTH = {
   tutorial: 'max-w-2xl',
 } as const;
 
+const BODY_MODAL_ATTRS = [
+  'data-dialog-modal-open',
+  'data-ai-agent-settings-open',
+  'data-feedback-capturing-tab-open',
+] as const;
+
+type BodyModalAttr = (typeof BODY_MODAL_ATTRS)[number];
+
+/** 按已挂载的弹层节点计数同步 `body` 属性，避免 `body:has([data-…])` 让每次 DOM 变更重算整棵文档样式。 */
+const bodyModalElements = new Map<BodyModalAttr, Set<HTMLDivElement>>();
+
+function syncBodyModalAttr(attr: BodyModalAttr, element: HTMLDivElement, active: boolean): void {
+  let set = bodyModalElements.get(attr);
+  if (set) {
+    for (const node of set) if (!node.isConnected) set.delete(node);
+  }
+  if (active && element.isConnected) {
+    if (!set) { set = new Set(); bodyModalElements.set(attr, set); }
+    set.add(element);
+  } else if (set) {
+    set.delete(element);
+  }
+  if (set && set.size > 0) {
+    document.body.setAttribute(attr, '');
+  } else {
+    bodyModalElements.delete(attr);
+    document.body.removeAttribute(attr);
+  }
+}
+
+function clearBodyModalAttrs(element: HTMLDivElement): void {
+  for (const attr of BODY_MODAL_ATTRS) syncBodyModalAttr(attr, element, false);
+}
+
 /** 调用方在退场完成后卸载正文，输入与滚动位置保留到最后一帧。 */
 export function useModalExit(onClose: () => void) {
   const [isOpen, setOpen] = useState(true);
@@ -59,11 +93,25 @@ export function ModalFrame({ isOpen, onOpenChange, width, label, children, surfa
   const { isFocusVisible } = useFocusVisible();
   const overlay = useRef<HTMLDivElement>(null);
   const exited = useRef(onExited);
+  const confirmOrForm = surfaceData?.['data-confirm-modal'] !== undefined || surfaceData?.['data-form-modal'] !== undefined;
+  const aiAgentSettings = surfaceData?.['data-ai-agent-settings'] !== undefined;
+  const capturingTab = surfaceData?.['data-feedback-capturing-tab'] !== undefined;
   useLayoutEffect(() => { exited.current = onExited }, [onExited]);
   const setOverlay = useCallback((element: HTMLDivElement | null) => {
     const previous = overlay.current;
     overlay.current = element;
+    if (previous && previous !== element) clearBodyModalAttrs(previous);
     if (!element && previous) queueMicrotask(() => { if (!overlay.current) exited.current?.() });
+  }, []);
+  useLayoutEffect(() => {
+    const element = overlay.current;
+    if (!element) return;
+    syncBodyModalAttr('data-dialog-modal-open', element, confirmOrForm);
+    syncBodyModalAttr('data-ai-agent-settings-open', element, aiAgentSettings);
+    syncBodyModalAttr('data-feedback-capturing-tab-open', element, capturingTab);
+  }, [isOpen, portalContainer, confirmOrForm, aiAgentSettings, capturingTab]);
+  useLayoutEffect(() => () => {
+    if (overlay.current) clearBodyModalAttrs(overlay.current);
   }, []);
   useLayoutEffect(() => {
     const element = overlay.current;

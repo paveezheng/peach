@@ -1,7 +1,7 @@
 body.peach-react:has([data-setup-page]) { margin: 0; box-sizing: border-box; }
 .peach-react [data-setup-page] { min-height: 100dvh; display: grid; place-items: center; padding: 32px 24px; --color-button-ghost-background: transparent; --color-button-ghost-foreground: var(--color-text-secondary); --color-button-ghost-hover: var(--color-background-primary-hover); --color-button-ghost-active: var(--color-background-primary-active); }
-body:has([data-copy-bar]) [data-setup-page] { min-height: calc(100dvh - 108px); }
-body:has([data-copy-bar]) [data-setup-window] { height: min(720px, calc(100dvh - 172px)); }
+:root[data-copy-bar-open] [data-setup-page] { min-height: calc(100dvh - 108px); }
+:root[data-copy-bar-open] [data-setup-window] { height: min(720px, calc(100dvh - 172px)); }
 .peach-react [data-setup-window] { width: min(100%, 960px); height: min(720px, calc(100dvh - 64px)); min-height: 520px; display: grid; grid-template-columns: 36% minmax(0, 1fr); overflow: hidden; border: 1px solid var(--color-separator-border); border-radius: 24px; background: var(--color-background-secondary-default); box-shadow: 0 24px 80px #00000012; }
 .peach-react [data-setup-scene] { position: relative; overflow: hidden; display: flex; flex-direction: column; padding: 28px; color: #483d38; background: radial-gradient(ellipse at 5% 10%, #f3b3a4 0%, transparent 55%), radial-gradient(ellipse at 90% 75%, #a8b8a1 0%, transparent 55%), #e7dac8; }
 .peach-react [data-setup-scene-brand] { display: flex; align-items: center; gap: 8px; font-weight: 600; }

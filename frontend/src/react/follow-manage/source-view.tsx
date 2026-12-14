@@ -85,10 +85,12 @@ export function ErrorLine({ text, prefix = '' }: { text: string; prefix?: string
     const node = line.current;
     if (!node || open) return undefined;
     const measure = () => setCut(node.scrollWidth > node.clientWidth + 1);
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
     measure();
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(schedule);
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect() };
   }, [head, open]);
   const more = cut || head !== String(text || '').trim();
   return (

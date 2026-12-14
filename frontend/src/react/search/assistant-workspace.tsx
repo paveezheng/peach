@@ -5,6 +5,7 @@ import { IconButton } from '@/components/base/buttons/icon-button';
 import { ComposerLoader } from '@/components/application/composer-loader/composer-loader';
 import { cx } from '@/utils/cx';
 import { t } from '../../i18n';
+import { syncAiSearchWorkspaceOpen } from '../../management-placeholder';
 import { ModalFrame, ModalHeader } from '../components/modal-frame';
 import { useOverlayScrollbar } from '../components/overlay-scrollbar';
 import { AssistantMascot } from './assistant-mascot';
@@ -33,21 +34,39 @@ export function AssistantWorkspace({ focusKey, resultKey, active, edgeAligned, c
     const panel = workspace.current;
     if (!panel) return;
     const measure = () => {
-      panel.style.setProperty('--ai-workspace-top', `${Math.max(0, panel.getBoundingClientRect().top + window.scrollY)}px`);
+      const next = `${Math.max(0, Math.round(panel.getBoundingClientRect().top + window.scrollY))}px`;
+      if (panel.style.getPropertyValue('--ai-workspace-top') !== next) panel.style.setProperty('--ai-workspace-top', next);
     };
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
     measure();
-    window.addEventListener('resize', measure);
-    const observer = new ResizeObserver(measure);
+    window.addEventListener('resize', schedule, { passive: true });
+    const observer = new ResizeObserver(schedule);
     for (const element of document.querySelectorAll('.top, [data-network-banner]')) observer.observe(element);
-    return () => { window.removeEventListener('resize', measure); observer.disconnect(); };
+    const stats = panel.closest<HTMLElement>('#stats');
+    const syncSurface = () => syncAiSearchWorkspaceOpen(stats);
+    syncSurface();
+    const statsObserver = stats ? new MutationObserver(syncSurface) : null;
+    statsObserver?.observe(stats!, { attributes: true, attributeFilter: ['hidden'] });
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', schedule);
+      observer.disconnect();
+      statsObserver?.disconnect();
+      if (stats) syncAiSearchWorkspaceOpen(stats, panel);
+    };
   }, []);
   useEffect(() => {
     if (!historyOpen || !workspace.current) return;
+    let raf = 0;
     const observer = new ResizeObserver(() => {
-      if (!historyTrigger.current?.getClientRects().length) setHistoryOpen(false);
+      if (!raf) raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (!historyTrigger.current?.getClientRects().length) setHistoryOpen(false);
+      });
     });
     observer.observe(workspace.current);
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect(); };
   }, [historyOpen]);
   useEffect(() => {
     const panel = scroll.current;

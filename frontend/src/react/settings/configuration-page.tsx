@@ -83,11 +83,16 @@ function ConfigurationGroups(
   useLayoutEffect(() => {
     const nav = primaryNav.current!;
     const root = workspace.current!;
-    const measure = () => root.style.setProperty('--settings-nav-height', `${nav.offsetHeight}px`);
+    const measure = () => {
+      const next = `${nav.offsetHeight}px`;
+      if (root.style.getPropertyValue('--settings-nav-height') !== next) root.style.setProperty('--settings-nav-height', next);
+    };
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
     measure();
-    const resize = new ResizeObserver(measure);
+    const resize = new ResizeObserver(schedule);
     resize.observe(nav);
-    return () => resize.disconnect();
+    return () => { cancelAnimationFrame(raf); resize.disconnect() };
   }, []);
   useLayoutEffect(() => {
     if (previous.current === chosen) return;

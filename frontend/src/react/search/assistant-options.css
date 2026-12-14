@@ -30,7 +30,7 @@
   [data-ai-copy-reply] { transition: opacity 150ms ease-out; }
 }
 [data-ai-agent-settings] { max-width: min(26rem, calc(100vw - 1rem)); }
-body:has([data-ai-agent-settings]) [data-feedback-launcher] { visibility: hidden; }
+body[data-ai-agent-settings-open] [data-feedback-launcher] { visibility: hidden; }
 [data-ai-avatar-stage] {
   position: relative;
   width: min(100%, 22rem);

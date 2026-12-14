@@ -32,6 +32,7 @@ export function ProcessingNoticePanel({ state, problem = '', measure = false, on
   /* 通知栈里展开的卡连同底下的小窗、多选条和上面的回执装不进视口时，先收起明细；不记进会话，
      腾出空间后按原来的开合显示。这时用户再点展开就照办，直到装不下的情形过去又重来。 */
   const [crowded, setCrowded] = useState(false);
+  const crowdedRef = useRef(crowded); crowdedRef.current = crowded;
   const override = useRef(false);
   const fullHeight = useRef(0);
   const open = expanded && !crowded;
@@ -58,12 +59,21 @@ export function ProcessingNoticePanel({ state, problem = '', measure = false, on
     const node = panel.current;
     const root = document.documentElement;
     let disposed = false;
+    let frame = 0;
+    let lastSpace = '';
+    const floorVars = () => `${root.style.getPropertyValue('--feedback-toast-floor')}|${root.style.getPropertyValue('--selection-dock-space')}|${root.style.getPropertyValue('--miniplayer-space')}`;
+    let lastFloorVars = floorVars();
     const px = (name: string) => parseFloat(getComputedStyle(root).getPropertyValue(name)) || 0;
     const update = () => {
       if (disposed || !node.isConnected) return;
-      const height = node.getBoundingClientRect().height;
+      // 用布局高度并向上取整，避开进出场缩放与亚像素小数抖动；测试桩无布局时回退 rect。
+      const measured = node.offsetHeight || node.getBoundingClientRect().height;
+      const height = Math.ceil(measured);
       const space = `${height + 12}px`;
-      if (root.style.getPropertyValue('--processing-toast-space') !== space) root.style.setProperty('--processing-toast-space', space);
+      if (space !== lastSpace) {
+        lastSpace = space;
+        if (root.style.getPropertyValue('--processing-toast-space') !== space) root.style.setProperty('--processing-toast-space', space);
+      }
       /* 展开时的高度按上次展开时量到的实高算：收起后折叠区是 0，量不到。 */
       if (openRef.current) fullHeight.current = height;
       const full = Math.max(height, fullHeight.current);
@@ -72,22 +82,41 @@ export function ProcessingNoticePanel({ state, problem = '', measure = false, on
       const floor = stack ? parseFloat(getComputedStyle(stack).bottom) || 0 : 0;
       const receipts = Math.max(0, ...[...document.querySelectorAll('#toasts [data-sonner-toast]:not(.processing-task-toast)')]
         .map(toast => toast.getBoundingClientRect().height));
-      const tight = floor + full + 12 + (receipts ? receipts + 8 : 0) > innerHeight - (px('--topH') || 56);
+      const limit = innerHeight - (px('--topH') || 56);
+      const needed = floor + full + 12 + (receipts ? receipts + 8 : 0);
+      // 退出拥挤态留出 16px 回滞带，防止窗口高度卡在边界时反复开合。
+      const tight = crowdedRef.current ? needed > limit - 16 : needed > limit;
       if (!tight) override.current = false;
       setCrowded(tight && !override.current);
     };
+    // 测量与状态写回合并到下一帧，不在 ResizeObserver 回调里同步改动自身或根节点样式。
+    const schedule = () => {
+      if (disposed || frame) return;
+      frame = requestAnimationFrame(() => { frame = 0; update(); });
+    };
     update();
-    const observer = new ResizeObserver(update);
+    const observer = new ResizeObserver(schedule);
     observer.observe(node);
-    /* 小窗、多选条与任务卡自己都把占位写在根节点的 style 上；回执进出看通知栈的子节点。 */
-    const changes = new MutationObserver(update);
+    /* 只关注其它浮层写入的占位变量以及回执栈增删，跳过自身写回与卡内读数跳动。 */
+    const changes = new MutationObserver((records) => {
+      let relevant = false;
+      for (const record of records) {
+        if (record.target === root) {
+          const next = floorVars();
+          if (next !== lastFloorVars) { lastFloorVars = next; relevant = true }
+        } else if (!node.contains(record.target)) {
+          relevant = true;
+        }
+      }
+      if (relevant) schedule();
+    });
     changes.observe(root, { attributes: true, attributeFilter: ['style'] });
     const toasts = document.getElementById('toasts');
     if (toasts) changes.observe(toasts, { childList: true, subtree: true });
-    window.addEventListener('resize', update);
+    window.addEventListener('resize', schedule, { passive: true });
     return () => {
-      disposed = true; observer.disconnect(); changes.disconnect();
-      window.removeEventListener('resize', update);
+      disposed = true; cancelAnimationFrame(frame); observer.disconnect(); changes.disconnect();
+      window.removeEventListener('resize', schedule);
       root.style.removeProperty('--processing-toast-space');
     };
   }, [measure]);

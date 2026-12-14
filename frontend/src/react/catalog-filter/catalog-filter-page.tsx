@@ -63,6 +63,7 @@ function Glass(props: CatalogFilterProps) {
   const scroll = useRef<HTMLDivElement>(null);
   const bottomRow = useRef<HTMLDivElement>(null);
   const [singleRow, setSingleRow] = useState(false);
+  const singleRowRef = useRef(singleRow); singleRowRef.current = singleRow;
   const scope = useFilterScope(props.state, viewRow);
   const tags = props.tags.map(tag => ({ id: tag.k, label: tag.label, count: tag.n, selected: tag.selected }));
   const selectedPerformer = props.combo.find(item => item.key === 'performer')?.value;
@@ -90,12 +91,19 @@ function Glass(props: CatalogFilterProps) {
       return [...element.children].reduce((total, child) => total + child.getBoundingClientRect().width, 0)
         + Math.max(0, element.children.length - 1) * (parseFloat(style.columnGap) || 0);
     };
-    const measure = () => setSingleRow(frame.clientWidth >= width(viewRow.current)
-      + width(bottomRow.current) + (tags.length ? 160 : 64));
-    const observer = new ResizeObserver(measure);
+    const measure = () => {
+      const needed = width(viewRow.current) + width(bottomRow.current) + (tags.length ? 160 : 64);
+      // 合并／拆行交界留出 ±8px 回滞带，避免临界宽度下两态振荡。
+      const threshold = singleRowRef.current ? needed - 8 : needed + 8;
+      setSingleRow(frame.clientWidth >= threshold);
+    };
+    // 合行会改变浮层高度与整页高度，尺寸观察回调合并到下一帧执行，避开同帧循环报错。
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
+    const observer = new ResizeObserver(schedule);
     observer.observe(frame);
     measure();
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect(); };
   }, [loading, props.trash, props.tiersPending, props.count, props.layout, props.sorts, tags.length]);
 
   return (

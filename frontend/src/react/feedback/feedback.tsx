@@ -701,9 +701,21 @@ function Feedback() {
     setSession({ ...job, portal });
     setOpen(true);
   };
+  const corner = target.closest('[data-photo-lightbox], :fullscreen, .peach-guide-popover') ? 'top' : 'bottom';
+  const launcherBottom = enabled && corner === 'bottom';
+  const stageBottom = launcherBottom && target.matches('[data-stage]');
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.toggleAttribute('data-feedback-launcher-bottom', launcherBottom);
+    root.toggleAttribute('data-feedback-stage-bottom', stageBottom);
+    return () => {
+      root.removeAttribute('data-feedback-launcher-bottom');
+      root.removeAttribute('data-feedback-stage-bottom');
+    };
+  }, [launcherBottom, stageBottom]);
   return <>
     {enabled && createPortal(<div ref={launcherLayer} popover="manual" hidden={!!session}
-      data-feedback-corner={target.closest('[data-photo-lightbox], :fullscreen, .peach-guide-popover') ? 'top' : 'bottom'}
+      data-feedback-corner={corner}
       data-peach-feedback="" data-feedback-launcher="" className="peach-react">
       <Button ref={launcher} type="button" variant="secondary" data-feedback-action="" size="small" leadingIcon={RiChat3Line}
         onClick={event => begin(event.detail > 0)} onPointerEnter={warmPageCapture} onFocus={warmPageCapture}
@@ -728,9 +740,14 @@ function Feedback() {
   </>;
 }
 
-export function mountFeedback(): void {
+export function mountFeedback(): () => void {
   const host = document.createElement('div');
   host.dataset.peachFeedback = '';
   document.body.append(host);
-  createRoot(host).render(<Providers><InterfaceLocale><Feedback /></InterfaceLocale></Providers>);
+  const root = createRoot(host);
+  root.render(<Providers><InterfaceLocale><Feedback /></InterfaceLocale></Providers>);
+  return () => {
+    root.unmount();
+    host.remove();
+  };
 }

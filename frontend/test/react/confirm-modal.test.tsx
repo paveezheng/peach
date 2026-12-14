@@ -106,3 +106,19 @@ it('危险弹窗按 Escape 会关闭并取消未完成的长按', async () => {
   expect(await pending).toEqual({confirmed:false});
   expect(write).not.toHaveBeenCalled();
 });
+
+it('确认框打开时在 body 上登记弹窗属性，多层叠加直到全部关掉才清除', async () => {
+  expect(document.body.hasAttribute('data-dialog-modal-open')).toBe(false);
+  const first = await open({title:'外层确认',body:'第一层',confirmLabel:'继续'});
+  expect(document.body.hasAttribute('data-dialog-modal-open')).toBe(true);
+  const second = await open({title:'内层确认',body:'第二层',confirmLabel:'确认'});
+  expect(document.body.hasAttribute('data-dialog-modal-open')).toBe(true);
+  const cancels = [...document.querySelectorAll<HTMLButtonElement>('[data-confirm-modal] [data-modal-cancel]')];
+  expect(cancels).toHaveLength(2);
+  await click(cancels[1]!);
+  expect((await second.pending).confirmed).toBe(false);
+  expect(document.body.hasAttribute('data-dialog-modal-open')).toBe(true);
+  await click(cancels[0]!);
+  expect((await first.pending).confirmed).toBe(false);
+  expect(document.body.hasAttribute('data-dialog-modal-open')).toBe(false);
+});

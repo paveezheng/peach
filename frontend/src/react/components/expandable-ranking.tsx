@@ -29,13 +29,17 @@ export function ExpandableRanking(
     const measure = () => {
       const row = element.children[Math.min(previewCount, element.children.length) - 1] as HTMLElement | undefined;
       if (!row || !element.offsetWidth) return;
-      element.style.setProperty('--ranking-collapsed-height', `${row.offsetTop - element.offsetTop + row.offsetHeight}px`);
-      element.style.setProperty('--ranking-expanded-height', `${element.scrollHeight}px`);
+      const collapsed = `${row.offsetTop - element.offsetTop + row.offsetHeight}px`;
+      const full = `${element.scrollHeight}px`;
+      if (element.style.getPropertyValue('--ranking-collapsed-height') !== collapsed) element.style.setProperty('--ranking-collapsed-height', collapsed);
+      if (element.style.getPropertyValue('--ranking-expanded-height') !== full) element.style.setProperty('--ranking-expanded-height', full);
     };
+    let raf = 0;
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure(); }) };
     measure();
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(schedule);
     observer.observe(element);
-    return () => observer.disconnect();
+    return () => { cancelAnimationFrame(raf); observer.disconnect() };
   }, [expandable, previewCount, rows.length]);
 
   const visibleRows = rows.map((row, index) => {

@@ -73,22 +73,30 @@ export const Miniplayer = memo(function Miniplayer() {
    通知栈（`../toaster.tsx`）落在它上沿之上，不盖住画面。手机上通知栈占满整行，下面两角都算。
    `hidden` 与 `data-corner` 是命令式改的，所以盯属性变化，不靠重画。 */
 function publishBottomSpace(root: HTMLElement): () => void {
+  const html = document.documentElement;
   const measure = () => {
     const corner = root.dataset.corner || '';
     const below = !root.hidden && corner.startsWith('b') && (corner === 'br' || innerWidth <= 600);
-    if (below) document.documentElement.style.setProperty('--miniplayer-space', `${Math.ceil(root.offsetHeight + 16 + 12)}px`);
-    else document.documentElement.style.removeProperty('--miniplayer-space');
+    if (below) {
+      const next = `${Math.ceil(root.offsetHeight + 16 + 12)}px`;
+      if (html.style.getPropertyValue('--miniplayer-space') !== next) html.style.setProperty('--miniplayer-space', next);
+    } else if (html.style.getPropertyValue('--miniplayer-space')) {
+      html.style.removeProperty('--miniplayer-space');
+    }
   };
-  const attributes = new MutationObserver(measure);
+  let frame = 0;
+  const schedule = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; measure(); }) };
+  const attributes = new MutationObserver(schedule);
   attributes.observe(root, { attributes: true, attributeFilter: ['hidden', 'data-corner'] });
-  const size = new ResizeObserver(measure);
+  const size = new ResizeObserver(schedule);
   size.observe(root);
-  window.addEventListener('resize', measure);
+  window.addEventListener('resize', schedule, { passive: true });
   measure();
   return () => {
+    cancelAnimationFrame(frame);
     attributes.disconnect(); size.disconnect();
-    window.removeEventListener('resize', measure);
-    document.documentElement.style.removeProperty('--miniplayer-space');
+    window.removeEventListener('resize', schedule);
+    html.style.removeProperty('--miniplayer-space');
   };
 }
 
