@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -55,6 +56,16 @@ from .follow_stream import (
     FollowMediaUnavailable, FollowProxyError, ResolvedFollowMedia, open_upstream,
 )
 from .media import MediaOffline, MediaUnavailable
+from .media_executors import (
+    CachedFileResponse,
+    HOT_MEDIA_CACHE,
+    HOT_MEDIA_MAX_ENTRY_BYTES,
+    http_last_modified,
+    media_cpu_pool,
+    run_media_cpu,
+    run_media_net,
+    starlette_etag,
+)
 from .previews import ENTITY_IMAGE_KINDS, ENTITY_THUMB_TYPE, PreviewUnavailable, entity_image_key
 from .remote_media_cache import AVATAR_REFRESH_SECONDS, FAVICON_REFRESH_SECONDS, cache_for
 from .preview_cache import PreviewCache
@@ -67,7 +78,7 @@ from .streaming import (
 from .remote_media_cache import MEDIA_SECURITY_HEADERS
 from .transcodes import TranscodeCancelled, TranscodeNeedsSession, TranscodeUnavailable, parse_decode
 from .user_messages import UserFacingError, UserValueError, error_detail, error_fields, message_fields
-from .web_subtitle_tracks import _subtitle_bytes, _subtitle_rows, subtitle_tracks
+from .web_subtitle_tracks import _subtitle_bytes, _subtitle_rows, subtitle_etag, subtitle_tracks
 
 router = APIRouter()
 
@@ -137,6 +148,12 @@ def _version_matches(request: Request | None, stat: os.stat_result, version: str
     return bool(version) and requested == version
 
 
+def _accepts_webp(request: Request | None) -> bool:
+    if request is None:
+        return False
+    return "image/webp" in request.headers.get("accept", "").lower()
+
+
 def _conditional_file_response(
     request: Request | None,
     path: Path,
@@ -146,30 +163,72 @@ def _conditional_file_response(
     version: str | None = None,
     security_headers: bool = True,
     background: BackgroundTask | None = None,
+    stat_result: os.stat_result | None = None,
+    source_token: tuple[int, int, int] | None = None,
+    vary: str | None = None,
 ) -> Response:
-    stat = path.stat()
+    stat = stat_result if stat_result is not None else path.stat()
     scope = "public" if public else "private"
     cache_control = (
         f"{scope}, max-age={MEDIA_CACHE_SECONDS}, immutable"
         if _version_matches(request, stat, version)
         else f"{scope}, no-cache"
     )
-    response = FileResponse(path, media_type=media_type, stat_result=stat, background=background)
-    if security_headers:
-        response.headers.update(MEDIA_SECURITY_HEADERS)
-    response.headers["Cache-Control"] = cache_control
-    if request is not None and _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
+    etag = starlette_etag(stat)
+    last_modified = http_last_modified(stat)
+    is_range = request is not None and bool(request.headers.get("range"))
+    if (request is not None and not is_range
+            and _STATIC_VALIDATOR.is_not_modified({"etag": etag, "last-modified": last_modified}, request.headers)):
         headers = {
-            "ETag": response.headers["etag"],
+            "ETag": etag,
             "Cache-Control": cache_control,
         }
         if security_headers:
             headers.update(MEDIA_SECURITY_HEADERS)
+        if vary:
+            headers["Vary"] = vary
         return Response(status_code=304, headers=headers, background=background)
+    if (request is not None and not is_range
+            and stat.st_size <= HOT_MEDIA_MAX_ENTRY_BYTES
+            and request.method in ("GET", "HEAD")):
+        entry = HOT_MEDIA_CACHE.get_or_load(path, stat, media_type, source_token=source_token)
+        if entry is not None:
+            headers = {
+                "ETag": entry.etag,
+                "Last-Modified": entry.last_modified,
+                "Cache-Control": cache_control,
+                "Content-Length": str(entry.size),
+            }
+            if security_headers:
+                headers.update(MEDIA_SECURITY_HEADERS)
+            if vary:
+                headers["Vary"] = vary
+            return CachedFileResponse(
+                path,
+                b"" if request.method == "HEAD" else entry.data,
+                media_type=media_type,
+                headers=headers,
+                background=background,
+            )
+    response = BufferedFileResponse(path, media_type=media_type, stat_result=stat, background=background)
+    if security_headers:
+        response.headers.update(MEDIA_SECURITY_HEADERS)
+    response.headers["Cache-Control"] = cache_control
+    if vary:
+        response.headers["Vary"] = vary
     return response
 
 
-def _image_response(request: Request, path: Path, media_type: str | None = None, *, version: str | None = None):
+def _image_response(
+    request: Request,
+    path: Path,
+    media_type: str | None = None,
+    *,
+    version: str | None = None,
+    stat_result: os.stat_result | None = None,
+    source_token: tuple[int, int, int] | None = None,
+    vary: str | None = None,
+):
     """固定图片 URL 使用私有缓存并按 ETag 复验；匹配 `?v=` 版本戳时可长期强缓存。"""
     from .smb_media import SmbResource
     if isinstance(path, SmbResource):
@@ -177,6 +236,7 @@ def _image_response(request: Request, path: Path, media_type: str | None = None,
         return SmbResponse(path, media_type=media_type)
     return _conditional_file_response(
         request, path, media_type=media_type, public=False, version=version, security_headers=True,
+        stat_result=stat_result, source_token=source_token, vary=vary,
     )
 
 
@@ -728,8 +788,8 @@ async def _hls_segment(request: Request, id: int, index: int, session: str, tran
         LOGGER.exception("HLS segment failed for asset %s", id)
         return JSONResponse({"error": "segment unavailable"}, status_code=503)
     # 片段现在留在缓存里而不是随响应删除：回放、重连和多设备都会重复请求同一段，
-    # 每次重跑 FFmpeg 等于让 CloudDrive 再预取一次块。
-    response = FileResponse(path, media_type="video/mp2t")
+    # 每次重跑 FFmpeg 等于让 CloudDrive 再预取一次块。改用 1 MiB 块与独立送流线程池。
+    response = BufferedFileResponse(path, media_type="video/mp2t")
     response.headers["Cache-Control"] = f"private, max-age={MEDIA_CACHE_SECONDS}"
     response.headers["X-Peach-HLS-Segment"] = "1"
     return response
@@ -772,13 +832,15 @@ def asset_subtitle_track(request: Request, id: int, index: int,
     data, _note = _subtitle_bytes(state, asset, row)
     if data is None:
         return JSONResponse({"error": "subtitle unavailable"}, status_code=404)
+    etag = subtitle_etag(data)
+    headers = {"Cache-Control": "private, no-cache", "ETag": etag}
+    if _STATIC_VALIDATOR.is_not_modified(headers, request.headers):
+        return Response(status_code=304, headers=headers)
     try:
         text = subtitles.to_webvtt(data, row["format"])
     except subtitles.SubtitleUndecodable as error:
         return JSONResponse(error_fields(error), status_code=415)
-    response = PlainTextResponse(text, media_type="text/vtt; charset=utf-8")
-    response.headers["Cache-Control"] = "private, no-cache"
-    return response
+    return PlainTextResponse(text, media_type="text/vtt; charset=utf-8", headers=headers)
 
 
 @router.api_route("/thumb", methods=["GET", "HEAD"])
@@ -795,68 +857,77 @@ def photo(request: Request, id: int, args: dict[str, str] = Depends(require_auth
 
 
 @router.api_route("/photo-thumb", methods=["GET", "HEAD"])
-def photo_thumb(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
-    """图片墙的缩略图。缓存复用前核对源文件代际。
-
-    本地文件用保存的来源签名检查；网络资源由媒体层解析后核对。来源发生变化时生成对应缩略图。
-    """
+async def photo_thumb(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
+    """图片墙的缩略图。缓存复用前核对源文件代际；支持 WebP 协商并在隔离媒体 CPU 池生成。"""
     state = request.app.state
-    path = state.photo_service.cached(id)
+    webp = _accepts_webp(request)
+    path = state.photo_service.cached(id, webp=webp)
     if path is None:
+        def build():
+            try:
+                return state.photo_service.thumbnail(id, state.media_engine.file_for(id), webp=webp)
+            except MediaOffline:
+                cached = state.photo_service.cached(id, offline=True, webp=webp)
+                if cached is None:
+                    raise
+                return cached
         try:
-            path = state.photo_service.thumbnail(id, state.media_engine.file_for(id))
-        except MediaOffline:
-            path = state.photo_service.cached(id, offline=True)
-            if path is None:
-                raise
+            path = await run_media_cpu(build)
         except PreviewUnavailable:
             return JSONResponse({"error": "unavailable"}, status_code=404)
-    return _image_response(request, path, media_type="image/jpeg")
+    return _image_response(
+        request, path, media_type="image/webp" if webp else "image/jpeg", vary="Accept",
+    )
 
 
-def _sample_response(request: Request, code: str, n: int, *, thumb: bool):
-    """番号样张的一张图（ADR-0068）。先问缓存；没有才按账本里那条地址下载一次。
-
-    只接受番号与序号，地址由服务端从账本查：页面递不进上游地址。取不到一律 404，页面
-    显示占位；下载失败在缓存里记一个标记，一天内不再为这一张出网。
-    """
+async def _sample_response(request: Request, code: str, n: int, *, thumb: bool):
+    """番号样张的一张图（ADR-0068）。先问缓存；没有才在隔离网络池按账本地址下载一次。"""
     from . import sample_images
 
     state = request.app.state
     cache = state.sample_cache
-    path = cache.cached(code, n, thumb=thumb)
+    webp = thumb and _accepts_webp(request)
+    path = cache.cached(code, n, thumb=thumb, webp=webp)
     if path is None:
-        contract = state.web_contract
-        with contract.read_connection() as connection:
-            url = sample_images.sample_url(connection, code, n)
-        if url is not None and not cache.failed_recently(code, n):
-            path = cache.fetch(code, n, url, sample_images.downloader(contract.follow_secrets_root),
-                               thumb=thumb)
+        def fetch():
+            contract = state.web_contract
+            with contract.read_connection() as connection:
+                url = sample_images.sample_url(connection, code, n)
+            if url is not None and not cache.failed_recently(code, n):
+                return cache.fetch(
+                    code, n, url, sample_images.downloader(contract.follow_secrets_root),
+                    thumb=thumb, webp=webp,
+                )
+            return None
+        path = await run_media_net(fetch)
     if path is None:
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    return _image_response(request, path, media_type="image/jpeg")
+    return _image_response(
+        request, path,
+        media_type="image/webp" if webp else "image/jpeg",
+        vary="Accept" if thumb else None,
+    )
 
 
 @router.api_route("/sample-thumb", methods=["GET", "HEAD"])
-def sample_thumb(request: Request, code: str = "", n: int = 0,
-                 args: dict[str, str] = Depends(require_auth)):
+async def sample_thumb(request: Request, code: str = "", n: int = 0,
+                       args: dict[str, str] = Depends(require_auth)):
     """照片墙上那一档样张缩略图，宽度与 `/photo-thumb` 相同。"""
-    return _sample_response(request, code, n, thumb=True)
+    return await _sample_response(request, code, n, thumb=True)
 
 
 @router.api_route("/sample-image", methods=["GET", "HEAD"])
-def sample_image(request: Request, code: str = "", n: int = 0,
-                 args: dict[str, str] = Depends(require_auth)):
+async def sample_image(request: Request, code: str = "", n: int = 0,
+                       args: dict[str, str] = Depends(require_auth)):
     """灯箱里看的样张原图。"""
-    return _sample_response(request, code, n, thumb=False)
+    return await _sample_response(request, code, n, thumb=False)
 
 
 @router.api_route("/poster", methods=["GET", "HEAD"])
-def poster(request: Request, id: int, c: int = 4, args: dict[str, str] = Depends(require_auth)):
-    """作品卡的预览格。取不到时 `reason_code` 交出卡在哪一步（`errors.previews.*`），卡片据此写原因、
-    决定给哪颗按钮；`reason` 是同一步的协议值，留给还按它认的旧页面。"""
+async def poster(request: Request, id: int, c: int = 4, args: dict[str, str] = Depends(require_auth)):
+    """作品卡的预览格。在隔离媒体 CPU 池用进程内 Pillow 裁切，热命中直接走内存字节缓存。"""
     try:
-        path = request.app.state.preview_service.poster(id, c)
+        path = await run_media_cpu(request.app.state.preview_service.poster, id, c)
     except PreviewUnavailable as exc:
         return JSONResponse({"error": "unavailable", "reason": exc.reason, "reason_code": exc.code,
                              "reason_params": exc.params}, status_code=404)
@@ -888,44 +959,151 @@ def timeline(request: Request, id: int, s: int = 0, source: str = '', args: dict
         if _STATIC_VALIDATOR.is_not_modified(response.headers, request.headers):
             return Response(status_code=304, headers=headers)
         return response
+    webp_path = timeline_sheets.sheet_dir(contract.timeline_root, id) / f"sheet-{int(s):03d}.webp"
+    if webp_path.is_file():
+        return _image_response(request, webp_path, media_type="image/webp")
     path = timeline_sheets.sheet_path(contract.timeline_root, id, s)
-    if id <= 0 or s < 0 or not path.is_file():
+    if not path.is_file():
         return JSONResponse({"error": "unavailable"}, status_code=404)
     return _image_response(request, path, media_type="image/jpeg")
 
 
-@router.api_route("/cover", methods=["GET", "HEAD"])
-def cover(request: Request, code: str = "", thumb: int = 0, front: int = 0,
-          args: dict[str, str] = Depends(require_auth)):
-    """官方封套原图。存原图不裁：4:3 与 16:9 两种版式在界面上按比例取景。
+_HOVER_PREVIEW_INFLIGHT: set[int] = set()
+_HOVER_PREVIEW_LOCK = threading.Lock()
 
-    `thumb` 是派生档的档次：`1` 是长边 1600 那一档（`COVER_THUMB_EDGE`），`2` 是卡片网格
-    的起始档、长边 800（`COVER_SMALL_THUMB_EDGE`）；不带就是原件，详情与裁切取原件。
-    档次而不是像素数，理由同 `/entity-image`：尺寸由服务端定死，页面只挑档。
 
-    `front=1` 取封面旁装好的 DMM 竖版正封（`jav_poster_crop.front_path`），卡片大图位用它；
-    没装就是 404，页面只在取景提示带 `front` 时才来取。
+def _hover_preview_path(contract, asset_id: int) -> Path:
+    return Path(contract.candidate_root) / "hover-previews" / f"{int(asset_id)}.mp4"
+
+
+def _schedule_hover_preview_build(state, asset_id: int, destination: Path) -> bool:
+    """确认本地可读非计费视频并在后台 CPU 池去重生成 480px 9.8s 静音悬停预览片段。"""
+    from . import artifact_rules, frame_capture, library_processing, settings_file
+    from .ffmpeg import FFmpegResolver
+    from .media import MediaNotFound
+
+    try:
+        asset = state.media_engine.asset(asset_id)
+    except (MediaNotFound, MediaOffline, MediaUnavailable):
+        return False
+    if asset is None or not asset.path:
+        return False
+    config = settings_file.active()
+    row = {
+        "id": asset_id,
+        "location": getattr(asset, "location", "local") or "local",
+        "path": asset.path,
+    }
+    if not library_processing.preview_readable(row, config, allow_metered=False):
+        return False
+    try:
+        source = state.media_engine.file_for(asset_id)
+    except (MediaNotFound, MediaOffline, MediaUnavailable, OSError):
+        return False
+    from .smb_media import SmbResource
+    if isinstance(source, SmbResource):
+        return False
+    duration = float(getattr(asset, "duration", 0) or 0)
+    resolver = FFmpegResolver(config.directory("tools") / "ffmpeg")
+    choice = resolver.ffmpeg()
+    if choice is None:
+        return False
+    with _HOVER_PREVIEW_LOCK:
+        if asset_id in _HOVER_PREVIEW_INFLIGHT:
+            return True
+        _HOVER_PREVIEW_INFLIGHT.add(asset_id)
+
+    def worker():
+        try:
+            if destination.is_file() and artifact_rules.current(destination, source=source):
+                return
+            ok = frame_capture.build_hover_preview(
+                str(choice.path), str(source), duration, destination,
+            )
+            if ok:
+                artifact_rules.remember(destination, source=source)
+        except Exception:
+            LOGGER.debug("hover preview build failed for asset %s", asset_id, exc_info=True)
+        finally:
+            with _HOVER_PREVIEW_LOCK:
+                _HOVER_PREVIEW_INFLIGHT.discard(asset_id)
+
+    try:
+        media_cpu_pool().submit(worker)
+    except RuntimeError:
+        with _HOVER_PREVIEW_LOCK:
+            _HOVER_PREVIEW_INFLIGHT.discard(asset_id)
+        return False
+    return True
+
+
+@router.api_route("/hover-preview", methods=["GET", "HEAD"])
+async def hover_preview(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
+    """卡片悬停用的 480px 9.8s 静音分段预览片段（对齐前端 SEG 7 段 1.4s 跳跃）。
+
+    已生成直接返回 200（支持 Range / ETag / immutable）；未生成时非阻塞排队后台构建并回 202，
+    让前端无缝回退 `/stream?id=X`，下次悬停即享 ~400 KB 零寻道瞬时起播。
     """
-    path = request.app.state.web_contract.cover_path(code)
+    if id <= 0:
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    state = request.app.state
+    destination = _hover_preview_path(state.web_contract, id)
+    try:
+        st = destination.stat()
+    except OSError:
+        st = None
+    if st is not None and st.st_size > 0:
+        return _conditional_file_response(
+            request, destination, media_type="video/mp4", public=False, security_headers=True,
+            stat_result=st,
+        )
+    queued = await run_media_cpu(_schedule_hover_preview_build, state, id, destination)
+    if not queued:
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    return Response(
+        status_code=202,
+        headers={"Cache-Control": "no-store", "X-Peach-Hover-Preview": "building"},
+    )
+
+
+@router.api_route("/cover", methods=["GET", "HEAD"])
+async def cover(request: Request, code: str = "", thumb: int = 0, front: int = 0,
+                args: dict[str, str] = Depends(require_auth)):
+    """官方封套原图与 WebP 派生档。热命中走事件循环零线程池切换，未命中落入媒体 CPU 池。"""
+    state = request.app.state
+    path = state.web_contract.cover_path(code)
     if path is None:
         return JSONResponse({"error": "no cover"}, status_code=404)
     try:
-        source_version = f"{path.stat().st_mtime_ns:x}"
+        cover_stat = path.stat()
+        source_version = f"{cover_stat.st_mtime_ns:x}"
     except OSError:
+        cover_stat = None
         source_version = None
     key = path.stem
+    target_stat = cover_stat
     if front:
         path = jav_poster_crop.front_path(path)
         key = f"{key}.{jav_poster_crop.FRONT_DIRECTORY}"
-        if not path.is_file():
+        try:
+            target_stat = path.stat()
+        except OSError:
             return JSONResponse({"error": "no cover"}, status_code=404)
     if thumb:
-        state = request.app.state
         service = state.cover_small_thumb_service if thumb == 2 else state.cover_thumb_service
-        derived = service.thumbnail(key, path)
+        fast = service.fast_cached(key, path, source_stat=target_stat)
+        if fast is not None:
+            derived, st_dest, s_tok = fast
+            return _image_response(
+                request, derived, media_type=ENTITY_THUMB_TYPE, version=source_version,
+                stat_result=st_dest, source_token=s_tok,
+            )
+        derived = await run_media_cpu(service.thumbnail, key, path)
         if derived is not None:
             return _image_response(request, derived, media_type=ENTITY_THUMB_TYPE, version=source_version)
-    return _image_response(request, path, media_type="image/jpeg", version=source_version)
+    return _image_response(
+        request, path, media_type="image/jpeg", version=source_version, stat_result=target_stat,
+    )
 
 
 @router.post("/api/cover-crop")
@@ -1004,26 +1182,18 @@ def endcard_frame(request: Request, id: int, name: str, args: dict[str, str] = D
 
 
 @router.api_route("/avatar", methods=["GET", "HEAD"])
-def avatar(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
+async def avatar(request: Request, id: int, args: dict[str, str] = Depends(require_auth)):
     try:
-        path = request.app.state.preview_service.avatar(id)
+        path = await run_media_cpu(request.app.state.preview_service.avatar, id)
     except PreviewUnavailable:
         return JSONResponse({"error": "unavailable"}, status_code=404)
     return _image_response(request, path, media_type="image/jpeg")
 
 
-@router.api_route("/follow-avatar", methods=["GET", "HEAD"])
 def follow_avatar(request: Request, service: str = "", id: str = "",
                   provider: str = "", ref: str = "",
                   args: dict[str, str] = Depends(require_auth)):
-    """作者头像：官方资料页的那张（`service`+`id`）或归档站的那张（`provider`+`ref`）。
-
-    两种都由服务端取回存在本机再交给页面，浏览器不直接碰对方站点。地址只从固定主机
-    拼：官方那条由 `resolve_official_avatar` 认 pixiv.pximg.net 一个主机、
-    `profile_avatar_tiers` 认 X、Patreon 与 FANBOX 各自的图床，归档那条由
-    `follow_assets.mirror_avatar_url` 按 provider 查表；前端递不进任何 URL。
-    查官方资料与取图共用应用那一条 client，不每次请求另开连接池。
-    """
+    """作者头像核心同步逻辑：保留同步接口供内部调用与测试复用，HTTP 入口经隔离网络池执行。"""
     state = request.app.state
     transport = state.http_transport
     client = transport.client
@@ -1036,7 +1206,6 @@ def follow_avatar(request: Request, service: str = "", id: str = "",
         def fetch():
             return follow_assets.fetch_image(client, target)
     elif service == "profile":
-        # 名片上的 X、Patreon 与 pixiv：每家取到能用的最大一档，几家之间留像素最多的那张。
         identities = profile_identities(id)
         if not identities:
             return _asset_response(request, None, placeholder=False)
@@ -1054,9 +1223,6 @@ def follow_avatar(request: Request, service: str = "", id: str = "",
                     continue
             return follow_assets.largest_image(client, tier_lists)
     else:
-        # 官方身份有两种写法：归档 ref 带的 pixiv 数字 id，和论坛名片链接里的
-        # FANBOX 创作者 id（`jul3dnsfw.fanbox.cc`）。两种的合法形状都由
-        # `resolve_official_avatar` 把关，这里只挡住明显不是身份的串。
         if service != "fanbox" or not _FANBOX_IDENTITY_RE.fullmatch(id):
             return _asset_response(request, None, placeholder=False)
 
@@ -1075,6 +1241,13 @@ def follow_avatar(request: Request, service: str = "", id: str = "",
     response = _asset_response(request, path, placeholder=False)
     response.background = background
     return response
+
+
+@router.api_route("/follow-avatar", methods=["GET", "HEAD"])
+async def follow_avatar_route(request: Request, service: str = "", id: str = "",
+                              provider: str = "", ref: str = "",
+                              args: dict[str, str] = Depends(require_auth)):
+    return await run_media_net(follow_avatar, request, service, id, provider, ref, args)
 
 
 def _avatar_failure(failures: list[UserFacingError]) -> dict:
@@ -1212,19 +1385,9 @@ def _stored_icon(body: bytes, record: dict | None) -> tuple[bytes, dict | None]:
 
 
 @router.api_route("/work-icon", methods=["GET", "HEAD"])
-def work_icon(request: Request, work: str = "",
-              args: dict[str, str] = Depends(require_auth)):
-    """题材的代表图。
-
-    `work` 只是题材的身份，不是地址：服务端按它在账本里排出按热度排好的几个候选，
-    再核对图床主机是不是 `web_follow` 登记的那个。排这一步在缓存回调里做，本机那份
-    还新鲜时一行账本都不读；取回的字节照样要先能认成图片才落盘。
-
-    候选顺着往下取，停在第一张看得清脸的，判据见 `_pick_work_icon`。人脸记录跟着落盘
-    的那张图写在旁边，页面据它把取景挪到脸上、按脸框放大：圆标只有 28px，按几何中心
-    裁一张全身图出来常常只剩一截身子，而挪到哪、放多大都要看这张图里脸在哪、有多少
-    像素，猜不出来。
-    """
+async def work_icon(request: Request, work: str = "",
+                    args: dict[str, str] = Depends(require_auth)):
+    """题材的代表图。未命中在隔离外部网络池拉取并检脸；支持 WebP 协商。"""
     state = request.app.state
     root = web_follow.work_root(work)
     if not root:
@@ -1232,27 +1395,34 @@ def work_icon(request: Request, work: str = "",
     client = state.http_transport.client
     cache_root = _asset_root(state)
     cached = follow_assets.cache_path(cache_root, "works", root)
+    webp = _accepts_webp(request)
 
-    picked: dict | None = None
-    replaced = False
+    def resolve_icon():
+        picked: dict | None = None
+        replaced = False
 
-    def fetch():
-        nonlocal picked, replaced
-        with state.database.read_connection() as connection:
-            store = FollowStore(lambda: connection)
-            targets = web_follow.work_icon_urls(store, root)
-            tag = web_follow.work_icon_tag(store, root)
-        body, picked = _pick_work_icon(client, _work_icon_targets(state, targets, tag))
-        replaced = bool(body)
-        return body
+        def fetch():
+            nonlocal picked, replaced
+            with state.database.read_connection() as connection:
+                store = FollowStore(lambda: connection)
+                targets = web_follow.work_icon_urls(store, root)
+                tag = web_follow.work_icon_tag(store, root)
+            body, picked = _pick_work_icon(client, _work_icon_targets(state, targets, tag))
+            replaced = bool(body)
+            return body
 
-    path = follow_assets.cached_image(cache_root, "works", root, None, fetch)
-    if replaced:
-        # 换了图，旧的脸记录必须一起换：留着它页面会拿上一张的脸心给这一张取景，
-        # 而那在界面上和「这张图本来就该这么摆」看不出区别。
-        avatar_face.drop_sidecar(cached)
-        if path is not None and picked is not None:
-            avatar_face.write_sidecar(path, picked)
+        path = follow_assets.cached_image(cache_root, "works", root, None, fetch)
+        if replaced:
+            avatar_face.drop_sidecar(cached)
+            if path is not None and picked is not None:
+                avatar_face.write_sidecar(path, picked)
+        return path
+
+    path = cached if follow_assets.is_fresh(cached, None) else await run_media_net(resolve_icon)
+    if path is not None and webp:
+        derived = await run_media_cpu(follow_assets.webp_variant, path, quality=85)
+        if derived is not None:
+            return _image_response(request, derived, media_type="image/webp", vary="Accept")
     return _asset_response(request, path)
 
 
@@ -1336,7 +1506,7 @@ def follow_qualities(request: Request, id: int, args: dict[str, str] = Depends(r
 
 @router.api_route("/follow-stream", methods=["GET", "HEAD"])
 def follow_stream(request: Request, id: int, media: int | None = None,
-                  quality: int | None = None, download: int = 0,
+                  quality: int | None = None, download: int = 0, thumb: int = 0,
                   args: dict[str, str] = Depends(require_auth)):
     """Play a remote follow candidate through Peach without exposing its upstream URL."""
     state = request.app.state
@@ -1347,27 +1517,24 @@ def follow_stream(request: Request, id: int, media: int | None = None,
     if request.method == "GET":
         state.playback_loudness.note_activity()
     phase = "resolve"
+    effective_thumb = 0 if download else (thumb if thumb in (1, 2) else 0)
     try:
         key = _follow_cache_key(item.id, media, quality)
         cache = cache_for(state.web_contract)
         extra = {"content-disposition": _attachment_disposition(item.title, item.media_url or item.url)} if download else None
-        cached = cache.response(key, request, headers=extra)
+        cached = cache.response(key, request, headers=extra, thumb=effective_thumb)
         if cached is not None:
             return cached
         target = state.follow_media_resolver.resolve(item, media, quality)
         phase = "upstream"
-        # 跟重定向、逐跳过白名单、非 2xx 一律不转发，都在 follow_stream 里；
-        # 这里只负责把 Peach 的请求接到那个流上。
         extra = {"content-disposition": _attachment_disposition(item.title, target.url)} if download else None
         return cache.stream(key, request,
             lambda: open_upstream(state.http_transport.client, request.method, target, incoming=request.headers),
-            headers=extra, on_complete=lambda: state.loudness_queue.enqueue((key,)))
+            headers=extra, on_complete=lambda: state.loudness_queue.enqueue((key,)), thumb=effective_thumb)
     except FollowMediaUnavailable as error:
         _report_follow_media_failure(item, error, operation="stream", phase=phase, media_index=media)
         return JSONResponse(error_fields(error), status_code=404)
     except FollowProxyError as error:
-        # 上游的状态码与正文不转发：403 页面、限流提示、错误 JSON 交给播放器
-        # 没有用处，还会把上游主机和提示语抄给浏览器。对外统一是 502。
         _report_follow_media_failure(item, error, operation="stream", phase=phase, media_index=media)
         return JSONResponse({"error": "follow media unavailable"}, status_code=502)
     except (OSError, httpx.HTTPError) as error:
@@ -1375,98 +1542,177 @@ def follow_stream(request: Request, id: int, media: int | None = None,
         _report_follow_media_failure(item, error, operation="stream", phase=phase, media_index=media)
         return JSONResponse({"error": "follow media unavailable"}, status_code=502)
 
+
 @router.api_route("/follow-image", methods=["GET", "HEAD"])
-def follow_image(request: Request, id: int, media: int | None = None,
-                 args: dict[str, str] = Depends(require_auth)):
+async def follow_image(request: Request, id: int, media: int | None = None, thumb: int = 0,
+                       args: dict[str, str] = Depends(require_auth)):
     state = request.app.state
-    with state.database.read_connection() as connection:
-        item = FollowStore(lambda: connection).item(id)
-    if item is None:
-        return Response(status_code=404)
-    cache = cache_for(state.web_contract)
-    phase = "resolve"
-    try:
-        if media is None:
-            url = web_follow._remote_thumb_url(item)
-        else:
-            rows = web_follow._raw_media_items(item)
-            if media < 0 or media >= len(rows):
-                raise UserValueError("api.media.mediaIndexMissing")
-            url = rows[media].get("thumb_url") or rows[media].get("url")
-        from .http import public_https_url
-        if not public_https_url(url or ""):
-            raise UserValueError("api.media.imageSourceUnavailable")
-        key = f"image:{url}"
-        hit = cache.response(key, request)
-        if hit is not None:
-            return hit
-        target = ResolvedFollowMedia(url, item.url,
-            allowed_hosts=follow_providers.hosts().get(item.provider, ()), public_hosts=True)
-        if media is not None:
-            resolved = state.follow_media_resolver.resolve(item, media)
-            if resolved.headers:
-                target = replace(resolved, url=url)
-        phase = "upstream"
-        return cache.stream(key, request, lambda: open_upstream(
-            state.http_transport.client, request.method, target, incoming=request.headers))
-    except (ValueError, FollowMediaUnavailable, FollowProxyError, OSError, httpx.HTTPError) as error:
-        _report_follow_media_failure(item, error, operation="image", phase=phase, media_index=media)
-        return Response(status_code=404, headers={"cache-control": "no-store"})
+    effective_thumb = thumb if thumb in (1, 2) else 0
+
+    def handle():
+        with state.database.read_connection() as connection:
+            item = FollowStore(lambda: connection).item(id)
+        if item is None:
+            return Response(status_code=404)
+        cache = cache_for(state.web_contract)
+        phase = "resolve"
+        try:
+            if media is None:
+                url = web_follow._remote_thumb_url(item)
+            else:
+                rows = web_follow._raw_media_items(item)
+                if media < 0 or media >= len(rows):
+                    raise UserValueError("api.media.mediaIndexMissing")
+                url = rows[media].get("thumb_url") or rows[media].get("url")
+            from .http import public_https_url
+            if not public_https_url(url or ""):
+                raise UserValueError("api.media.imageSourceUnavailable")
+            key = f"image:{url}"
+            version = hashlib.sha256(url.encode()).hexdigest()[:16]
+            hit = cache.response(key, request, version=version, thumb=effective_thumb)
+            if hit is not None:
+                return hit
+            target = ResolvedFollowMedia(url, item.url,
+                allowed_hosts=follow_providers.hosts().get(item.provider, ()), public_hosts=True)
+            if media is not None:
+                resolved = state.follow_media_resolver.resolve(item, media)
+                if resolved.headers:
+                    target = replace(resolved, url=url)
+            phase = "upstream"
+            return cache.stream(key, request, lambda: open_upstream(
+                state.http_transport.client, request.method, target, incoming=request.headers),
+                version=version, thumb=effective_thumb)
+        except (ValueError, FollowMediaUnavailable, FollowProxyError, OSError, httpx.HTTPError) as error:
+            _report_follow_media_failure(item, error, operation="image", phase=phase, media_index=media)
+            return Response(status_code=404, headers={"cache-control": "no-store"})
+
+    return await run_media_net(handle)
 
 
 @router.api_route("/cover-image", methods=["GET", "HEAD"])
-def cover_image(request: Request, code: str = "", catalog: str = "", args: dict[str, str] = Depends(require_auth)):
-    """库外作品的官方封面：按番号在服务端查地址，经 Peach 的出网设置取图并落盘缓存。
-
-    取不到一律回 404 且不缓存：卡片按 `data-drop` 换成占位，网络恢复后下一次加载重取。
-    DMM 缺图时 302 到同一主机族上的「NOW PRINTING」占位图，跟到那一跳也算取不到。
-    """
+async def cover_image(request: Request, code: str = "", catalog: str = "", thumb: int = 0,
+                      args: dict[str, str] = Depends(require_auth)):
+    """库外作品的官方封面：支持 `thumb=2`（800px WebP）/ `thumb=1`（1600px WebP）与 304/immutable 缓存。"""
     from .jav_cover_fetch import COVER_PROXY_HOSTS, PLACEHOLDER, candidate_for
     from .web_jav_detail import detail_code, stored_cover_url
     from .web_jav_catalog import catalog_cover_target
     state = request.app.state
-    try:
-        url = catalog_cover_target(catalog) if catalog else stored_cover_url(state.web_contract, detail_code({"code": code}))
-        if not url:
-            raise UserValueError("api.media.coverNotFound")
-        cache = cache_for(state.web_contract)
-        key = f"cover:{url}"
-        hit = cache.response(key, request)
-        if hit is not None:
-            return hit
-        target = ResolvedFollowMedia(url, candidate_for(url).referer, allowed_hosts=COVER_PROXY_HOSTS)
-        def fetch():
-            upstream = open_upstream(state.http_transport.client, request.method, target, incoming=request.headers)
-            if PLACEHOLDER.search(str(upstream.url)):
-                upstream.close()
-                raise FollowProxyError("upstream returned the not-ready placeholder image", status_code=404)
-            return upstream
-        return cache.stream(key, request, fetch)
-    except (ValueError, FollowProxyError, OSError, httpx.HTTPError) as error:
-        probe = catalog and request.method == "HEAD"
-        missing = isinstance(error, FollowProxyError) and error.status_code in (404, 410)
-        return Response(status_code=502 if probe and not missing and not isinstance(error, ValueError) else 404,
-                        headers={"cache-control": "no-store"})
+    effective_thumb = thumb if thumb in (1, 2) else 0
+
+    def handle():
+        try:
+            url = catalog_cover_target(catalog) if catalog else stored_cover_url(state.web_contract, detail_code({"code": code}))
+            if not url:
+                raise UserValueError("api.media.coverNotFound")
+            cache = cache_for(state.web_contract)
+            key = f"cover:{url}"
+            version = hashlib.sha256(url.encode()).hexdigest()[:16]
+            hit = cache.response(key, request, version=version, thumb=effective_thumb)
+            if hit is not None:
+                return hit
+            target = ResolvedFollowMedia(url, candidate_for(url).referer, allowed_hosts=COVER_PROXY_HOSTS)
+            def fetch():
+                upstream = open_upstream(state.http_transport.client, request.method, target, incoming=request.headers)
+                if PLACEHOLDER.search(str(upstream.url)):
+                    upstream.close()
+                    raise FollowProxyError("upstream returned the not-ready placeholder image", status_code=404)
+                return upstream
+            return cache.stream(key, request, fetch, version=version, thumb=effective_thumb)
+        except (ValueError, FollowProxyError, OSError, httpx.HTTPError) as error:
+            probe = catalog and request.method == "HEAD"
+            missing = isinstance(error, FollowProxyError) and error.status_code in (404, 410)
+            return Response(status_code=502 if probe and not missing and not isinstance(error, ValueError) else 404,
+                            headers={"cache-control": "no-store"})
+
+    return await run_media_net(handle)
 
 
 #: 来源图片只按位图回给浏览器：同源下发 SVG 等于让来源在 Peach 的源里跑脚本。
 _JAV_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"})
 
 
-@router.api_route("/jav-image", methods=["GET", "HEAD"])
-def jav_image(request: Request, code: str, image: str = "cover", args: dict[str, str] = Depends(require_auth)):
-    """库外作品的来源图片（样张、来源封面、来源头像），以图片本身回给 `<img>`。
+def _cached_jav_image_path(contract, code: str, image: str, background: BackgroundTasks) -> tuple[Path, int] | None:
+    """已落盘的 `/jav-image` 直接返回文件路径，避免每次整份读入内存并重算 SHA-256。"""
+    from .javdb_public import PUBLIC_API
+    from .web_jav_detail import (
+        JAV_ACTOR_IMAGE_MAX_AGE,
+        JAV_IMAGE_MAX_AGE,
+        detail_code,
+        discovery_metadata,
+        jav_image as source_image,
+    )
+    if getattr(source_image, "__module__", "") != "peach.web_jav_detail":
+        return None
+    try:
+        canonical = detail_code({"code": code})
+    except ValueError:
+        return None
+    cache = cache_for(contract)
+    if image.startswith("actor:"):
+        actor_id = image.removeprefix("actor:")
+        if not re.fullmatch(r"[A-Za-z0-9]{1,64}", actor_id):
+            return None
+        path = cache.stored_bytes_path(f"jav:actor:{actor_id}")
+        if path is None:
+            return None
+        try:
+            if time.time() - path.stat().st_mtime >= AVATAR_REFRESH_SECONDS:
+                background.add_task(source_image, contract, {"code": code, "image": image})
+        except OSError:
+            return None
+        return path, JAV_ACTOR_IMAGE_MAX_AGE
+    if image != "cover" and (not image.isdigit() or not 0 <= int(image) < 30):
+        return None
+    stored, _ = discovery_metadata(contract).peek(canonical)
+    PUBLIC_API.remember_movie_identity(canonical, stored or {})
+    identity = PUBLIC_API.peek_movie_identity(canonical)
+    if identity is None:
+        return None
+    path = cache.stored_bytes_path(f"jav:{canonical}:{identity}:image:{image}")
+    return (path, JAV_IMAGE_MAX_AGE) if path is not None else None
 
-    字节来自远程媒体缓存，过期来源头像先返回已有图并在响应后刷新。
-    内容摘要 ETag 与 `private, max-age` 供浏览器复用；取不到回 404 且不缓存。
-    """
-    import hashlib
+
+@router.api_route("/jav-image", methods=["GET", "HEAD"])
+async def jav_image(request: Request, code: str, image: str = "cover", args: dict[str, str] = Depends(require_auth)):
+    """库外作品的来源图片（样张、来源封面、来源头像），热命中走 stat ETag 流式响应，冷未命中走外部网络池。"""
     from .follow_assets import sniff
     from .web_jav_detail import jav_image as source_image
     background = BackgroundTasks()
+    fast = _cached_jav_image_path(request.app.state.web_contract, code, image, background)
+    if fast is not None:
+        path, max_age = fast
+        media_type = follow_assets.content_type(path)
+        if media_type not in _JAV_IMAGE_TYPES:
+            return Response(status_code=404, headers={"cache-control": "no-store"})
+        try:
+            st = path.stat()
+        except OSError:
+            st = None
+        if st is not None:
+            etag = starlette_etag(st)
+            headers = {"etag": etag, "cache-control": f"private, max-age={max_age}"}
+            if etag in request.headers.get("if-none-match", ""):
+                return Response(status_code=304, headers=headers, background=background)
+            if st.st_size <= HOT_MEDIA_MAX_ENTRY_BYTES and request.method in ("GET", "HEAD"):
+                entry = HOT_MEDIA_CACHE.get_or_load(path, st, media_type)
+                if entry is not None:
+                    return Response(
+                        b"" if request.method == "HEAD" else entry.data,
+                        media_type=media_type,
+                        headers={**headers, "content-length": str(entry.size)},
+                        background=background,
+                    )
+            response = BufferedFileResponse(
+                path, media_type=media_type, stat_result=st, background=background,
+            )
+            response.headers["etag"] = etag
+            response.headers["cache-control"] = f"private, max-age={max_age}"
+            return response
     options = {'defer': background.add_task} if image.startswith('actor:') else {}
     try:
-        body, max_age = source_image(request.app.state.web_contract, {"code": code, "image": image}, **options)
+        body, max_age = await run_media_net(
+            source_image, request.app.state.web_contract, {"code": code, "image": image}, **options,
+        )
     except (ValueError, OSError):
         return Response(status_code=404, headers={"cache-control": "no-store"})
     media_type = sniff(body)
@@ -1532,38 +1778,46 @@ def jav_preview(request: Request, code: str, ref: str, args: dict[str, str] = De
 
 
 @router.api_route("/follow-cover", methods=["GET", "HEAD"])
-def follow_cover(request: Request, id: int, media: int | None = None,
-                 args: dict[str, str] = Depends(require_auth)):
+async def follow_cover(request: Request, id: int, media: int | None = None,
+                       args: dict[str, str] = Depends(require_auth)):
     """Return a cached clear still for a follow video; keep its URL server-side.
 
-    `media` 与 `/follow-stream` 同义，按原始媒体清单的序号点名帖子里的某个视频。
+    未命中走隔离外部网络池，支持 WebP 协商。
     """
     state = request.app.state
-    with state.database.read_connection() as connection:
-        item = FollowStore(lambda: connection).item(id)
-    if item is None:
-        return JSONResponse({"error": "no such follow item"}, status_code=404)
-    try:
+    webp = _accepts_webp(request)
+
+    def resolve_cover():
+        with state.database.read_connection() as connection:
+            item = FollowStore(lambda: connection).item(id)
+        if item is None:
+            return None, True
         if item.provider == "rule34video":
-            # 同作品别的版本只在磁盘缓存未命中时才去查：命中的请求不该先算一遍整库分组。
-            path = state.follow_cover_service.cover(
-                item, media, alternatives=lambda: web_follow.cover_alternatives(state.web_contract, item.id))
-        else:
-            path = state.follow_cover_service.cover(item, media)
+            return state.follow_cover_service.cover(
+                item, media, alternatives=lambda: web_follow.cover_alternatives(state.web_contract, item.id)), False
+        return state.follow_cover_service.cover(item, media), False
+
+    try:
+        path, missing_item = await run_media_net(resolve_cover)
     except FollowCoverUnavailable:
-        # 失败响应不包含可解码图像，图片组件以 error 状态显示占位并允许重试。
         return Response(status_code=404, headers={"cache-control": "no-store"})
+    if missing_item or path is None:
+        return JSONResponse({"error": "no such follow item"}, status_code=404)
+    if webp:
+        derived = await run_media_cpu(follow_assets.webp_variant, path, quality=85)
+        if derived is not None:
+            return _image_response(request, derived, media_type="image/webp", vary="Accept")
     return _image_response(request, path, media_type="image/jpeg")
 
 
 @router.api_route("/logo", methods=["GET", "HEAD"])
-def logo(request: Request, studio: str = "", variant: str = "",
-         args: dict[str, str] = Depends(require_auth)):
+async def logo(request: Request, studio: str = "", variant: str = "",
+               args: dict[str, str] = Depends(require_auth)):
     try:
         path, content_type = request.app.state.preview_service.logo(studio, variant)
     except PreviewUnavailable:
         return JSONResponse({"error": "unavailable"}, status_code=404)
-    # Logo 固定 URL 走 ETag 304 复验；携带与当前版本匹配的 `?v=` 时可强缓存。
+    # Logo 固定 URL 走事件循环热字节缓存与 ETag 304 复验；携带与当前版本匹配的 `?v=` 时可强缓存。
     version = request.app.state.web_contract.logo_version(studio)
     return _conditional_file_response(
         request, path, media_type=content_type, public=True, version=version, security_headers=False,
@@ -1652,48 +1906,31 @@ def _site_mark_response(state, url: str, root: Path, *, allow_fetch: bool = True
 
 
 @router.api_route("/link-mark", methods=["GET", "HEAD"])
-def link_mark(request: Request, id: int = 0, args: dict[str, str] = Depends(require_auth)):
-    """资料页外链的圆标：站点自己最好的那份图标资产，能上色就上色。
-
-    地址只从账本按链接 id 解析，绝不接受前端递过来的 URL——和 `/follow-stream`
-    同一条规矩，否则这就是一个任意地址抓取的口子。取哪一份交给 `site_icons`：
-    先读首页声明的 apple-touch-icon / SVG / manifest，都没有才落到 favicon.ico。
-
-    失效链接只读已有圆标：停放域名的首页可能已经换成跳转脚本。
-    """
+async def link_mark(request: Request, id: int = 0, args: dict[str, str] = Depends(require_auth)):
+    """资料页外链的圆标：热命中走内存缓存，未命中在隔离外部网络池拉取。"""
     state = request.app.state
-    with state.database.read_connection() as connection:
-        row = connection.execute(
-            "SELECT url, metadata_json FROM entity_link WHERE id=?", (id,)).fetchone()
-    if row is None:
-        return JSONResponse({"error": "no such link"}, status_code=404)
-    return _site_mark_response(state, row["url"], GENERATED_DIR / "link-marks",
-                               allow_fetch=link_status.gone_mark(row["metadata_json"]) is None,
-                               request=request)
+
+    def handle():
+        with state.database.read_connection() as connection:
+            row = connection.execute(
+                "SELECT url, metadata_json FROM entity_link WHERE id=?", (id,)).fetchone()
+        if row is None:
+            return JSONResponse({"error": "no such link"}, status_code=404)
+        return _site_mark_response(state, row["url"], GENERATED_DIR / "link-marks",
+                                   allow_fetch=link_status.gone_mark(row["metadata_json"]) is None,
+                                   request=request)
+
+    return await run_media_net(handle)
 
 
 @router.api_route("/site-mark", methods=["GET", "HEAD"])
-def site_mark(request: Request, source: str = "", domain: str = "",
-              args: dict[str, str] = Depends(require_auth)):
-    """采集来源的已核对 favicon 与口味排行的站点圆标。
-
-    两个参数都不是地址，是键：`source` 查 `scraping_access.SOURCES`，`domain` 查
-    `taste_history.TASTE_DOMAIN_SUFFIXES`，都不在表里就是 404。和 `/link-mark`
-    同一条规矩——服务端只取自己已经知道的地址，绝不取前端递来的任意 URL。
-
-    图标由服务端取有三样浏览器拿不到的东西：`site_icons` 会问站点自己声明的
-    apple-touch-icon、SVG 和 manifest，而直连只够拿一枚 16px 的 `/favicon.ico`；
-    要代理才通的站点在这里照样有图；浏览器不必向对方站点发请求，也就不必按站
-    报出「在看哪些站」。
-
-    `domain` 只认白名单里那条后缀本身，不认它的子域：子域是浏览历史里带进来的
-    任意值，放行等于按前端给的主机名去连——正是上面那条规矩要挡的。
-    """
+async def site_mark(request: Request, source: str = "", domain: str = "",
+                    args: dict[str, str] = Depends(require_auth)):
+    """采集来源的已核对 favicon 与口味排行的站点圆标。"""
     if source:
         spec = scraping_access.SOURCES.get(source)
         if spec is None:
             return JSONResponse({"error": "no such source"}, status_code=404)
-        # 来源身份使用已核对的原图，保留站点 favicon 的颜色和画布。
         icon = PROJECT_ROOT / "resources" / "site-marks" / f"{source}.png"
         if icon.is_file():
             return _conditional_file_response(
@@ -1705,38 +1942,43 @@ def site_mark(request: Request, source: str = "", domain: str = "",
         if host not in taste_history.TASTE_DOMAIN_SUFFIXES:
             return JSONResponse({"error": "no such site"}, status_code=404)
         target = f"https://{host}/"
-    return _site_mark_response(request.app.state, target, GENERATED_DIR / "site-marks", request=request)
+    return await run_media_net(_site_mark_response, request.app.state, target, GENERATED_DIR / "site-marks", request=request)
 
 
 @router.api_route("/entity-image", methods=["GET", "HEAD"])
-def entity_image(request: Request, kind: str, id: int, thumb: int = 0,
-                 args: dict[str, str] = Depends(require_auth)):
-    """实体图。`thumb=1` 要的是索引页那一档派生件，不带就是资料页用的原件。
-
-    开关是布尔而不是像素数：尺寸由服务端一处定死，页面递多少像素进来就等于让每个
-    调用点各存一份尺寸，改一次得追七处，而缓存目录里会长出一堆只差几十像素的派生件。
-    """
+async def entity_image(request: Request, kind: str, id: int, thumb: int = 0,
+                       args: dict[str, str] = Depends(require_auth)):
+    """实体图。`thumb=1`（640px 保持 faceZoom 无损放大）热命中走事件循环零线程池切换。"""
     state = request.app.state
     try:
         path, content_type = state.preview_service.entity_image(kind, id)
     except PreviewUnavailable:
-        # 并入别人的实体没有自己的图：按墓碑跳到现在那一条。只在取不到时查库，
-        # 索引页一屏几百张图的常规路径不多一次查询。
-        target = current_entity_id(state.web_contract, id)
+        target = await run_media_cpu(current_entity_id, state.web_contract, id)
         if target != id:
-            # 只换 id，其余参数（缩略图开关、口令）原样带上；写相对地址，不依赖反代给的主机名。
             moved = request.url.include_query_params(id=target)
             return RedirectResponse(f"{moved.path}?{moved.query}", status_code=307)
         return JSONResponse({"error": "unavailable"}, status_code=404)
     try:
-        source_version = f"{path.stat().st_mtime_ns:x}"
+        st_src = path.stat()
+        source_version = f"{st_src.st_mtime_ns:x}"
     except OSError:
+        st_src = None
         source_version = None
     if thumb:
-        derived = state.entity_thumb_service.thumbnail(entity_image_key(kind, id), path)
+        key = entity_image_key(kind, id)
+        fast = state.entity_thumb_service.fast_cached(key, path, source_stat=st_src)
+        if fast is not None:
+            derived, st_dest, s_tok = fast
+            return _image_response(
+                request, derived, media_type=ENTITY_THUMB_TYPE, version=source_version,
+                stat_result=st_dest, source_token=s_tok,
+            )
+        derived = await run_media_cpu(state.entity_thumb_service.thumbnail, key, path)
         if derived is not None:
-            path, content_type = derived, ENTITY_THUMB_TYPE
-    return _image_response(request, path, media_type=content_type, version=source_version)
+            return _image_response(request, derived, media_type=ENTITY_THUMB_TYPE, version=source_version)
+    return _image_response(
+        request, path, media_type=content_type, version=source_version, stat_result=st_src,
+    )
 
 
 def current_entity_id(contract, entity_id: int) -> int:
