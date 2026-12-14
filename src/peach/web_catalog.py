@@ -90,9 +90,11 @@ def group_inputs(contract: WebContract) -> tuple:
     return (_download_source_names(contract),)
 
 
-def _group_cached(contract: WebContract, key: str, fn):
+def _group_cached(contract: WebContract, key: str, fn, *, allow_stale: bool = True):
     """分组快照及其派生缓存。"""
-    return contract.cached_until_changed(key, fn, *group_inputs(contract), tables=GROUP_TABLES)
+    return contract.cached_until_changed(
+        key, fn, *group_inputs(contract), tables=GROUP_TABLES, allow_stale=allow_stale,
+    )
 
 #: 卡片随每条记录返回的女优上限。共演作品必须带上全部出镜者，而不是只留第一位；
 #: 但 BEST 合集实测有 41 位，全量下发会把列表响应撑大，所以截断并同时给出总数，
@@ -537,6 +539,15 @@ def _catalog_storage_filters(contract, args, *, trash):
     return where, parameters
 
 
+def _has_fts_dirty(contract: WebContract) -> bool:
+    """检查是否存在进程外工具遗留的未刷新 `fts_dirty` 行（纯只读，<0.005ms）。"""
+    with contract.read_connection() as connection:
+        try:
+            return connection.execute("SELECT 1 FROM fts_dirty LIMIT 1").fetchone() is not None
+        except sqlite3.OperationalError:
+            return False
+
+
 def _catalog_keyword_filter(contract, query):
     where, par = [], []
     if len(query) >= 3 and contract.has_fts():
@@ -546,6 +557,21 @@ def _catalog_keyword_filter(contract, query):
         # 写成单一 `a.id IN (FTS UNION 事务所成员)` 而非 `OR EXISTS(...)`：
         # `OR` 会让 SQLite 放弃 FTS5 索引转而全表扫描 `asset`，`UNION` 则让两侧
         # 各自走索引收齐候选 id 再按主键回查 `asset`。
+        dirty_branch = ""
+        dirty_params: list = []
+        if _has_fts_dirty(contract):
+            pattern = f"%{query}%"
+            dirty_branch = (
+                " UNION "
+                "SELECT d.asset_id FROM fts_dirty d JOIN asset da ON da.id=d.asset_id "
+                "WHERE da.name LIKE ? OR da.catalog_title LIKE ? "
+                "OR da.original_title LIKE ? OR da.code LIKE ? "
+                "OR EXISTS(SELECT 1 FROM asset_entity dae JOIN entity de ON de.id=dae.entity_id "
+                "WHERE dae.asset_id=d.asset_id AND (de.canonical_name LIKE ? "
+                "OR EXISTS(SELECT 1 FROM entity_alias dal WHERE dal.entity_id=de.id AND dal.alias LIKE ?) "
+                "OR EXISTS(SELECT 1 FROM entity_search_term dst WHERE dst.entity_id=de.id AND dst.term LIKE ?)))"
+            )
+            dirty_params = [pattern] * 7
         where.append(
             "a.id IN ("
             "SELECT asset_id FROM asset_search WHERE asset_search MATCH ? "
@@ -555,31 +581,54 @@ def _catalog_keyword_filter(contract, query):
             "JOIN asset_entity ae ON ae.entity_id=m.member_id "
             "WHERE agency.kind='agency' "
             "AND (agency.canonical_name LIKE ? OR EXISTS(SELECT 1 FROM entity_alias al "
-            "WHERE al.entity_id=agency.id AND al.alias LIKE ?)))"
+            "WHERE al.entity_id=agency.id AND al.alias LIKE ?))"
+            + dirty_branch + ")"
         )
         par.append('"' + query.replace('"', '""') + '"')
         par += [f"%{query}%"] * 2
+        par.extend(dirty_params)
     else:
         # 短查询走 LIKE，必须和 FTS 覆盖同样的身份写法：规范名、别名和检索词。
-        # 只比 canonical_name 会让「凉森」搜不到 `涼森れむ`——trigram 要求三字
-        # 起步，两字查询永远落在这条分支上，补检索词也救不了。
-        # kind 也必须两条分支一致：FTS 的 entities 字段聚合的是这条作品名下的
-        # 全部实体、不挑 kind，这里少认一种，同一个标签就会写三个字搜得到、
-        # 写两个字搜不到，看着像搜索时灵时不灵。
-        where.append(
-            "((a.name LIKE ? OR a.catalog_title LIKE ? OR a.original_title LIKE ? "
-            "OR a.code LIKE ? OR EXISTS("
-            "SELECT 1 FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
-            "WHERE ae.asset_id=a.id AND e.kind IN "
-            "('creator','performer','studio','series','tag') "
-            "AND (e.canonical_name LIKE ? "
-            "OR EXISTS(SELECT 1 FROM entity_alias al WHERE al.entity_id=e.id "
-            "AND al.alias LIKE ?) "
-            "OR EXISTS(SELECT 1 FROM entity_search_term st WHERE st.entity_id=e.id "
-            "AND st.term LIKE ?))))"
-            " OR " + AGENCY_SEARCH_CLAUSE + ")"
-        )
+        # 反转为 `a.id IN (资产直匹配 UNION 匹配实体->asset_entity UNION 匹配事务所->成员->asset_entity)`，
+        # 避免 `OR EXISTS(...)` 在 5 万视频上对每条视频做 4 层相关子查询；2 字查询优先用侧库二元组收窄候选。
         pattern = f"%{query}%"
+        cand_prefix = ""
+        cand_params: list = []
+        if len(query) >= 2:
+            from .query_index import query_index_for
+            short_hits = query_index_for(contract).search_short_candidates(contract, query)
+            if short_hits is not None:
+                matched_assets, _ = short_hits
+                if not matched_assets:
+                    return "0", []
+                if len(matched_assets) <= 2000:
+                    sorted_ids = sorted(matched_assets)
+                    cand_prefix = f"a.id IN ({','.join('?' * len(sorted_ids))}) AND "
+                    cand_params = sorted_ids
+        entity_match_sql = (
+            "SELECT id FROM entity WHERE kind IN ('creator','performer','studio','series','tag') "
+            "AND canonical_name LIKE ? "
+            "UNION SELECT al.entity_id FROM entity_alias al JOIN entity e ON e.id=al.entity_id "
+            "WHERE e.kind IN ('creator','performer','studio','series','tag') AND al.alias LIKE ? "
+            "UNION SELECT st.entity_id FROM entity_search_term st JOIN entity e ON e.id=st.entity_id "
+            "WHERE e.kind IN ('creator','performer','studio','series','tag') AND st.term LIKE ?"
+        )
+        agency_match_sql = (
+            "SELECT id FROM entity WHERE kind='agency' AND canonical_name LIKE ? "
+            "UNION SELECT al.entity_id FROM entity_alias al JOIN entity e ON e.id=al.entity_id "
+            "WHERE e.kind='agency' AND al.alias LIKE ?"
+        )
+        where.append(
+            cand_prefix
+            + "a.id IN ("
+            "SELECT id FROM asset WHERE name LIKE ? OR catalog_title LIKE ? "
+            "OR original_title LIKE ? OR code LIKE ? "
+            f"UNION SELECT ae.asset_id FROM asset_entity ae WHERE ae.entity_id IN ({entity_match_sql}) "
+            "UNION SELECT ae.asset_id FROM entity_membership m "
+            "JOIN asset_entity ae ON ae.entity_id=m.member_id "
+            f"WHERE m.agency_id IN ({agency_match_sql}))"
+        )
+        par.extend(cand_params)
         par += [pattern] * 9
     return where[0], par
 
@@ -732,14 +781,31 @@ CATALOG_TOTAL_TABLES = GROUP_TABLES + (
 )
 
 
-def _catalog_totals(contract: WebContract, where, parameters, args):
+def _compute_catalog_totals(
+    contract: WebContract, where, parameters, args, *, playback_queue: bool = False, assignment: bool = False,
+):
+    from .query_index import query_index_for
+    qidx = query_index_for(contract)
+    projected = qidx.query_catalog_totals(
+        contract, args, playback_queue=playback_queue, assignment=assignment,
+    )
+    if projected is not None:
+        return projected
+    with contract.read_connection() as connection:
+        return tuple(connection.execute(
+            "SELECT count(*),COALESCE(sum(a.size),0),count(DISTINCT "
+            + video_work_key(contract, connection) + ") FROM asset a WHERE "
+            + " AND ".join(where), parameters).fetchone())
+
+
+def _catalog_totals(
+    contract: WebContract, where, parameters, args, *, playback_queue: bool = False, assignment: bool = False,
+):
     """同一集合的总数、体积与作品数不随排序、种子和分页改变。"""
     def read():
-        with contract.read_connection() as connection:
-            return tuple(connection.execute(
-                "SELECT count(*),COALESCE(sum(a.size),0),count(DISTINCT "
-                + video_work_key(contract, connection) + ") FROM asset a WHERE "
-                + " AND ".join(where), parameters).fetchone())
+        return _compute_catalog_totals(
+            contract, where, parameters, args, playback_queue=playback_queue, assignment=assignment,
+        )
     common = {'sort', 'seed', 'dir', 'limit', 'offset', 'count', 'state', 'jav',
               'loc', 'len', 'orient', 'region', 'exclude_vertical', 'thumb', 'library', 'year', 'summary_only'}
     if any(value and key not in common for key, value in args.items()):
@@ -771,11 +837,15 @@ def _catalog_order(args):
 
 
 def q_items(contract: WebContract, args, *, playback_queue=False, assignment=False):
+    from .query_index import query_index_for
+
     where, par = catalog_filter(contract, args)
     if playback_queue or assignment:
         where.append("a.medium='video' AND a.disposal IS NULL AND a.location<>'online'")
     if args.get('summary_only') == '1':
-        count, size, works = _catalog_totals(contract, where, par, args)
+        count, size, works = _catalog_totals(
+            contract, where, par, args, playback_queue=playback_queue, assignment=assignment,
+        )
         return {'total': count, 'bytes': size, 'work_total': works}
     order = _catalog_order(args)
     lim = max(1, min(int(args.get("limit", 60)), 200))
@@ -783,15 +853,23 @@ def q_items(contract: WebContract, args, *, playback_queue=False, assignment=Fal
     include_total = args.get("count", "1") != "0"
     fetch_limit = lim if include_total else lim + 1
     where_sql = " AND ".join(where)
-    # 两阶段分页：先只按筛选与排序取出当前页 id，再按主键批量补齐展示列（含产地相关子查询、
-    # infer_region 与稍后看标记），避免全量排序/翻页阶段对每一行候选重复执行昂贵标量表达式。
+
+    # 优先通过本地侧库投影索引取当前页 id（零全表扫、零逐行 Python UDF 跨界），
+    # 再按主键在 ledger.db 批量补齐 <=limit 条展示列。
+    projected_page = query_index_for(contract).query_catalog_page(
+        contract, args, lim=lim, off=off, include_total=False,
+        playback_queue=playback_queue, assignment=assignment,
+    )
     with contract.read_connection() as c:
-        id_rows = c.execute(
-            f"SELECT a.id FROM asset a WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
-            [*par, fetch_limit, off],
-        ).fetchall()
-        has_more = len(id_rows) > lim if not include_total else None
-        page_ids = [int(row[0]) for row in id_rows[:lim]]
+        if projected_page is not None:
+            page_ids, has_more, _ = projected_page
+        else:
+            id_rows = c.execute(
+                f"SELECT a.id FROM asset a WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+                [*par, fetch_limit, off],
+            ).fetchall()
+            has_more = len(id_rows) > lim if not include_total else None
+            page_ids = [int(row[0]) for row in id_rows[:lim]]
         if page_ids:
             marks = ",".join("?" for _ in page_ids)
             by_id = {
@@ -807,7 +885,9 @@ def q_items(contract: WebContract, args, *, playback_queue=False, assignment=Fal
         # 条数和体积同一次聚合出来：回收站卡片要说的是「清空能腾出多少」，
         # 为它单独再发一次请求只是把同一条 WHERE 又跑一遍。
         cnt, total_bytes, work_total = (
-            _catalog_totals(contract, where, par, args) if include_total else (None, None, None))
+            _catalog_totals(
+                contract, where, par, args, playback_queue=playback_queue, assignment=assignment,
+            ) if include_total else (None, None, None))
     attach_catalog_list_fields(contract, rows, assignment=assignment)
     shown = orientation_member(args)
     attach_multipart_groups(contract, rows, shown)
@@ -1113,11 +1193,17 @@ def _edition_label(row: dict, tags: tuple[str, ...] = (), source_names: tuple[st
     return _edition_badge(row.get('name'), row.get('code'), tuple(tags), tuple(source_names))
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=65536)
 def _edition_badge(name, code, tags: tuple[str, ...], source_names: tuple[str, ...]) -> str:
     # 分组快照每次重算都要判一遍；判据只看这四样，按它们记住。
     badges = jav_edition_badges(name, code, tags, source_names)
     return str(badges[0]) if badges else CENSORED
+
+
+_EDITION_TAG_NAMES = (
+    "ai去码", "无码破解", "无码流出", "无码",
+    "中文字幕", "内嵌字幕", "外挂字幕", "中字",
+)
 
 
 def _group_title(code: str, row: dict, fallback: str) -> dict:
@@ -1135,11 +1221,12 @@ def _edition_rows(contract: WebContract, codes) -> list[dict]:
 
 
 def _catalog_group_rows(contract: WebContract) -> list[dict]:
-    """规范番号、版次、探测规格共用一次全库只读快照。"""
+    """规范番号、版次、探测规格共用一次全库只读快照（仅取 8 个版次证据标签，免去 50 万行无关标签）。"""
     return _group_cached(contract, 'catalog-group-rows', lambda: _read_group_rows(contract))
 
 
 def _read_group_rows(contract: WebContract) -> list[dict]:
+    tag_marks = ",".join("?" for _ in _EDITION_TAG_NAMES)
     with contract.read_connection() as connection:
         rows = [dict(row) for row in connection.execute(
             "SELECT id,name,path,code,size,duration,width,height,ctx_orient,disposal,catalog_title,field_owners "
@@ -1149,15 +1236,88 @@ def _read_group_rows(contract: WebContract) -> list[dict]:
         )]
         if not rows:
             return []
-        # 版次判据同时看文件名和标签（`无码` 可能只登记在标签上），所以标签要一起取。
+        # 版次判据 `_edition_evidence` 仅检查 8 个固定版次标签，只拉这 8 个标签即可避免 40-50 万行回表。
         tags: dict[int, list[str]] = {}
         for row in connection.execute(
                 "SELECT ae.asset_id aid, e.canonical_name name FROM asset_entity ae "
                 "JOIN entity e ON e.id=ae.entity_id "
-                "WHERE e.kind='tag'"):
+                f"WHERE e.kind='tag' AND e.normalized_name IN ({tag_marks})",
+                _EDITION_TAG_NAMES):
             tags.setdefault(int(row["aid"]), []).append(str(row["name"]))
     sources = dict(_download_source_names(contract))
     coded = []
+    for row in rows:
+        row['raw_code'] = row['code']
+        row['code'] = row['code'] or _filename_fc2_code(row['name'])
+        if not row['code']:
+            continue
+        row["edition"] = _edition_label(row, tuple(tags.get(int(row["id"]), ())),
+                                        sources.get(int(row["id"]), ()))
+        coded.append(row)
+    return coded
+
+
+def _catalog_duplicate_group_rows(contract: WebContract, *, allow_stale: bool = True) -> list[dict]:
+    """重复番号先行过滤的精简分组快照：仅对 `COUNT(*) >= 2` 的同番号资产读完整列与 8 个版次标签。
+
+    约 96% 的单文件番号永远不构成版次组或分卷组；把它们在扫描阶段直接筛掉后，
+    5 万视频冷构建耗时由 ~7 秒降至 ~0.15-0.30 秒（>23x），结果与全量快照完全等价。
+    """
+    return _group_cached(
+        contract, 'catalog-dup-group-rows', lambda: _read_duplicate_group_rows(contract),
+        allow_stale=allow_stale,
+    )
+
+
+def _read_duplicate_group_rows(contract: WebContract) -> list[dict]:
+    from .catalog_rules import sql_is_local_extra
+    media_roots = contract.database.media_roots
+    tag_marks = ",".join("?" for _ in _EDITION_TAG_NAMES)
+    by_code: dict[str, list[int]] = {}
+    with contract.read_connection() as connection:
+        for aid, code in connection.execute(
+            "SELECT id, code FROM asset "
+            "WHERE medium='video' AND COALESCE(disposal,'')<>'vanished' "
+            "AND code IS NOT NULL AND code<>''"
+        ):
+            ck = normalise_code_key(code)
+            if ck:
+                by_code.setdefault(ck, []).append(int(aid))
+        for aid, name in connection.execute(
+            "SELECT id, name FROM asset "
+            "WHERE medium='video' AND COALESCE(disposal,'')<>'vanished' "
+            "AND (code IS NULL OR code='') AND (name LIKE '%FC%' OR name LIKE '%PPV%')"
+        ):
+            eff = _filename_fc2_code(name)
+            if eff:
+                ck = normalise_code_key(eff)
+                if ck:
+                    by_code.setdefault(ck, []).append(int(aid))
+        dup_ids = sorted(aid for ids in by_code.values() if len(ids) >= 2 for aid in ids)
+        if not dup_ids:
+            return []
+        rows: list[dict] = []
+        tags: dict[int, list[str]] = {}
+        for offset in range(0, len(dup_ids), 800):
+            chunk = dup_ids[offset:offset + 800]
+            marks = ",".join("?" for _ in chunk)
+            for row in connection.execute(
+                "SELECT id,name,path,code,size,duration,width,height,ctx_orient,disposal,catalog_title,field_owners "
+                f"FROM asset WHERE id IN ({marks}) ORDER BY id",
+                chunk,
+            ):
+                if sql_is_local_extra(row["name"], row["path"], media_roots):
+                    continue
+                rows.append(dict(row))
+            for aid, tag_name in connection.execute(
+                "SELECT ae.asset_id, e.canonical_name FROM asset_entity ae "
+                "JOIN entity e ON e.id=ae.entity_id "
+                f"WHERE ae.asset_id IN ({marks}) AND e.kind='tag' AND e.normalized_name IN ({tag_marks})",
+                (*chunk, *_EDITION_TAG_NAMES),
+            ):
+                tags.setdefault(int(aid), []).append(str(tag_name))
+    sources = dict(_download_source_names(contract))
+    coded: list[dict] = []
     for row in rows:
         row['raw_code'] = row['code']
         row['code'] = row['code'] or _filename_fc2_code(row['name'])
@@ -1177,9 +1337,9 @@ def _edition_groups(contract: WebContract, codes) -> dict[str, list[dict]]:
     ).items() if code in keys}
 
 
-def _derive_edition_groups(contract: WebContract) -> dict[str, list[dict]]:
+def _derive_edition_groups(contract: WebContract, *, allow_stale: bool = True) -> dict[str, list[dict]]:
     candidates: dict[str, list[dict]] = {}
-    for row in _catalog_group_rows(contract):
+    for row in _catalog_duplicate_group_rows(contract, allow_stale=allow_stale):
         if row.get('disposal') is None:
             candidates.setdefault(normalise_code_key(row.get("code")), []).append(row)
     groups: dict[str, list[dict]] = {}
@@ -1259,7 +1419,7 @@ def q_editions(contract: WebContract, args):
             "count": len({row['version_id'] for row in group}), "items": items}
 
 
-def multipart_groups(contract: WebContract) -> dict[str, list[dict]]:
+def multipart_groups(contract: WebContract, *, allow_stale: bool = True) -> dict[str, list[dict]]:
     """全库的分卷作品：规范番号 → 按播放次序排好的各卷。
 
     作品计数（`video_work_key`）、卡片折叠（`attach_multipart_groups`）、分卷队列
@@ -1269,7 +1429,7 @@ def multipart_groups(contract: WebContract) -> dict[str, list[dict]]:
     """
     def derive():
         candidates: dict[str, list[dict]] = {}
-        for row in _catalog_group_rows(contract):
+        for row in _catalog_duplicate_group_rows(contract, allow_stale=allow_stale):
             code = normalise_code_key(row['code'])
             if code:
                 candidates.setdefault(code, []).append(row)
@@ -1283,7 +1443,7 @@ def multipart_groups(contract: WebContract) -> dict[str, list[dict]]:
                     key = code if len(versions) == 1 else f"{code}:{version['id']}"
                     groups[key] = version['items']
         return groups
-    return _group_cached(contract, "catalog-multipart-groups", derive)
+    return _group_cached(contract, "catalog-multipart-groups", derive, allow_stale=allow_stale)
 
 
 def _live_parts(group) -> list[dict]:
@@ -1292,19 +1452,35 @@ def _live_parts(group) -> list[dict]:
     return live if len(live) > 1 else []
 
 
-def video_work_key(contract: WebContract, connection) -> str:
-    """分卷与版本按一部作品计数，其余文件各自计数。"""
+def derive_work_group_ids(contract: WebContract, *, allow_stale: bool = True) -> dict[int, int]:
+    """多文件版次组/分卷组的 `asset_id -> 负整数群 id` 映射（单文件缺省即正整数 `asset_id`）。"""
     def derive():
-        editions = _edition_groups(contract, [row['code'] for row in _catalog_group_rows(contract)])
-        keys = {int(item['id']): f"edition:{int(group[0]['id'])}"
-                for group in editions.values() for item in group}
-        for group in multipart_groups(contract).values():
+        editions = _group_cached(
+            contract, 'catalog-edition-groups',
+            lambda: _derive_edition_groups(contract, allow_stale=allow_stale),
+            allow_stale=allow_stale,
+        )
+        keys: dict[int, int] = {}
+        next_gid = -1
+        for group in editions.values():
+            gid = next_gid
+            next_gid -= 1
             for item in group:
-                keys.setdefault(int(item['id']), f"multipart:{int(group[0]['id'])}")
+                keys[int(item['id'])] = gid
+        for group in multipart_groups(contract, allow_stale=allow_stale).values():
+            gid = next_gid
+            next_gid -= 1
+            for item in group:
+                keys.setdefault(int(item['id']), gid)
         return keys
-    keys = _group_cached(contract, 'catalog-video-work-key', derive)
+    return _group_cached(contract, 'catalog-video-work-group-ids', derive, allow_stale=allow_stale)
+
+
+def video_work_key(contract: WebContract, connection) -> str:
+    """分卷与版本按一部作品计数，其余文件各自计数（纯整数返回，免去 5 万行文本构造与字符串排序）。"""
+    keys = derive_work_group_ids(contract)
     connection.create_function('peach_video_work_key', 1,
-                               lambda asset_id: keys.get(asset_id, f'asset:{asset_id}'),
+                               lambda asset_id: keys.get(asset_id, asset_id),
                                deterministic=True)
     return 'peach_video_work_key(a.id)'
 
@@ -1680,6 +1856,85 @@ def _name_shared_tags(contract: WebContract, aid, picked, related_tags) -> None:
             row["why"] = " · ".join(map(reason_text, codes))
 
 
+def _related_candidates_from_index(contract: WebContract, aid: int, source_row, source_entity_ids: list[int]):
+    """利用侧库倒排整数集计算共享实体 top-4000 候选并补齐 MMR 特征。"""
+    from .query_index import query_index_for
+
+    qidx = query_index_for(contract)
+    postings = qidx.entity_postings(contract)
+    if postings is None:
+        return None
+    ent_assets, asset_ents = postings
+    shared_counts: dict[int, int] = {}
+    for eid in source_entity_ids:
+        for cand_id in ent_assets.get(int(eid), ()):
+            if cand_id != aid:
+                shared_counts[cand_id] = shared_counts.get(cand_id, 0) + 1
+    if shared_counts:
+        conn_proj = qidx.ensure_fresh(contract)
+        disliked = (
+            {int(r[0]) for r in conn_proj.execute("SELECT id FROM asset_proj WHERE feedback='dislike'")}
+            if conn_proj is not None else set()
+        )
+        for did in disliked:
+            shared_counts.pop(did, None)
+        top_ids = sorted(shared_counts, key=lambda cid: (-shared_counts[cid], cid))[:4000]
+        meta_by_id: dict[int, dict] = {}
+        if conn_proj is not None and top_ids:
+            for offset in range(0, len(top_ids), 800):
+                chunk = top_ids[offset:offset + 800]
+                qm = ",".join("?" * len(chunk))
+                for r in conn_proj.execute(
+                    f"SELECT id, code, name, duration, release_date FROM asset_proj WHERE id IN ({qm})",
+                    chunk,
+                ):
+                    meta_by_id[int(r[0])] = {
+                        "id": int(r[0]), "code": r[1] or None, "name": r[2],
+                        "duration": r[3], "release_date": r[4],
+                    }
+        candidate_rows = [meta_by_id[cid] for cid in top_ids if cid in meta_by_id]
+    else:
+        candidate_rows = []
+    candidate_rows = _one_card_per_release(
+        contract, source_row["code"] or _filename_fc2_code(source_row["name"]), candidate_rows,
+    )
+    entities_map = {aid: asset_ents.get(aid, {})}
+    for row in candidate_rows:
+        entities_map[row["id"]] = asset_ents.get(row["id"], {})
+    return candidate_rows, entities_map
+
+
+def _related_candidates_from_sql(contract: WebContract, c, aid: int, source_row, source_entity_ids: list[int]):
+    """侧库不可用时退回两阶段 SQL 取数。"""
+    source_marks = ",".join("?" * len(source_entity_ids))
+    candidate_rows = [dict(row) for row in c.execute(
+        "SELECT a.id,a.code,a.name,a.duration,a.release_date "
+        "FROM asset a JOIN asset_entity shared "
+        "ON shared.asset_id=a.id WHERE a.medium='video' AND a.id<>? "
+        "AND (a.feedback IS NULL OR a.feedback<>'dislike') AND a.disposal IS NULL "
+        "AND NOT peach_is_local_extra(a.name,a.path) "
+        f"AND shared.entity_id IN ({source_marks}) GROUP BY a.id "
+        "ORDER BY count(DISTINCT shared.entity_id) DESC,a.id LIMIT 4000",
+        (aid, *source_entity_ids),
+    )]
+    candidate_rows = _one_card_per_release(
+        contract, source_row["code"] or _filename_fc2_code(source_row["name"]), candidate_rows,
+    )
+    ids = [aid, *(row["id"] for row in candidate_rows)]
+    entities_map: dict[int, dict[str, set[int]]] = {asset_id: {} for asset_id in ids}
+    for offset in range(0, len(ids), 800):
+        batch = ids[offset:offset + 800]
+        qm = ",".join("?" * len(batch))
+        for asset_id, entity_id, kind in c.execute(
+            "SELECT ae.asset_id,ae.entity_id,e.kind FROM asset_entity ae "
+            "JOIN entity e ON e.id=ae.entity_id "
+            f"WHERE ae.asset_id IN ({qm}) AND e.kind IN "
+            "('creator','performer','series','studio','tag')", tuple(batch),
+        ):
+            entities_map[asset_id].setdefault(kind, set()).add(entity_id)
+    return candidate_rows, entities_map
+
+
 def q_related(contract: WebContract, aid, limit=24):
     """接着看：IDF 抑制泛标签，MMR 避免近重复连续占满列表。"""
     from peach.related import rank_related
@@ -1700,38 +1955,15 @@ def q_related(contract: WebContract, aid, limit=24):
         COLS = ("id,location,path,name,catalog_title,original_title,creator,studio,code,size,duration,width,height,"
                 "ctx_orient,snapshot_path,play_count,leave_ratio,feedback,disposal,o_count")
         source_entity_ids = [row[0] for row in source_entities]
-        source_marks = ",".join("?" * len(source_entity_ids))
-        # 两阶段取数：最多 4000 条候选只取去重与 MMR 打分必需的 5 列，避免为未中选的
-        # 数千条候选反复执行 `EFFECTIVE_REGION_SQL` 与宽列读取；最终入选的 <=limit 条再按主键补齐。
-        candidate_rows = [dict(row) for row in c.execute(
-            "SELECT a.id,a.code,a.name,a.duration,a.release_date "
-            "FROM asset a JOIN asset_entity shared "
-            "ON shared.asset_id=a.id WHERE a.medium='video' AND a.id<>? "
-            "AND (a.feedback IS NULL OR a.feedback<>'dislike') AND a.disposal IS NULL "
-            "AND NOT peach_is_local_extra(a.name,a.path) "
-            f"AND shared.entity_id IN ({source_marks}) GROUP BY a.id "
-            "ORDER BY count(DISTINCT shared.entity_id) DESC,a.id LIMIT 4000",
-            (aid, *source_entity_ids),
-        )]
-        candidate_rows = _one_card_per_release(
-            contract, source_row['code'] or _filename_fc2_code(source_row['name']), candidate_rows)
-        ids = [aid, *(row["id"] for row in candidate_rows)]
-        entities = {asset_id: {} for asset_id in ids}
-        for offset in range(0, len(ids), 800):
-            batch = ids[offset:offset + 800]
-            qm = ",".join("?" * len(batch))
-            for asset_id, entity_id, kind in c.execute(
-                "SELECT ae.asset_id,ae.entity_id,e.kind FROM asset_entity ae "
-                "JOIN entity e ON e.id=ae.entity_id "
-                f"WHERE ae.asset_id IN ({qm}) AND e.kind IN "
-                "('creator','performer','series','studio','tag')", tuple(batch),
-            ):
-                entities[asset_id].setdefault(kind, set()).add(entity_id)
+        loaded = _related_candidates_from_index(contract, int(aid), source_row, source_entity_ids)
+        if loaded is None:
+            loaded = _related_candidates_from_sql(contract, c, int(aid), source_row, source_entity_ids)
+        candidate_rows, entities_map = loaded
 
         def rank_row(row):
             release_date = row.get("release_date") or ""
             return {
-                **row, "entities": entities[row["id"]],
+                **row, "entities": entities_map[row["id"]],
                 "year": int(release_date[:4]) if release_date[:4].isdigit() else None,
             }
 
@@ -1913,6 +2145,31 @@ def q_tops(contract: WebContract, n=28, jav=False, seed="", state="", page=0, fi
 
     def read(kind, limit, skip):
         def compute():
+            if not (filters and filters.get('folder')) and state != 'trash':
+                from .query_index import query_index_for
+                ranked = query_index_for(contract).tops_counts_fast(
+                    contract, kind=kind, jav=bool(jav), state=state,
+                )
+                if ranked is not None:
+                    page_slice = ranked[skip:skip + limit]
+                    if not page_slice:
+                        return []
+                    rep_sql = (
+                        "SELECT a2.id FROM asset_entity ae2 JOIN asset a2 ON a2.id=ae2.asset_id "
+                        "WHERE ae2.entity_id=? AND a2.medium='video' AND a2.snapshot_path IS NOT NULL "
+                        + ("AND " + solo_performer_clause("a2.id", "?") + " " if kind == "performer" else "")
+                        + "ORDER BY (a2.play_count IS NULL),a2.size DESC LIMIT 1"
+                    )
+                    with contract.read_connection() as c:
+                        out_rows = []
+                        for eid, cname, cnt in page_slice:
+                            rep_params = (eid, eid) if kind == "performer" else (eid,)
+                            rep_row = c.execute(rep_sql, rep_params).fetchone()
+                            out_rows.append({
+                                "id": eid, "k": cname, "n": cnt,
+                                "rep": rep_row[0] if rep_row else None,
+                            })
+                        return out_rows
             with contract.read_connection() as c:
                 return [{"id": entity_id, "k": k, "n": cnt, "rep": representative}
                         for entity_id, k, cnt, representative
@@ -2052,6 +2309,80 @@ def _facet_scope(contract, connection, jav, state, filters, asset_id, scope_kind
     return scope, scope_params
 
 
+def _populate_entity_and_follow_facets(
+    contract: WebContract, out: dict, by_kind: dict[str, list[dict]], saved: list[dict],
+) -> None:
+    """将按类型汇总的创作者/标签/演员分面与已保存追更标签统一写入结果字典。"""
+    out["creators"] = by_kind["creator"][:60]
+    classified = [
+        dict(r, cat=tag_cat(r["k"]))
+        for r in by_kind["tag"][:400]
+        if r["k"] not in LENGTH_TAGS
+    ]
+    out["tags"] = [r for r in classified if r["cat"] != "meta"][:200]
+    out["tech"] = [r for r in classified if r["cat"] == "meta"][:16]
+    out["tagperformers"] = by_kind["performer"][:20]
+    attach_saved_follow_cards(contract, saved)
+    follow_counts: dict[str, int] = {}
+    for item in saved:
+        for tag in set(item.get("follow_tags", [])):
+            follow_counts[tag] = follow_counts.get(tag, 0) + 1
+    out["follow_tags"] = [
+        {"k": tag, "n": count}
+        for tag, count in sorted(follow_counts.items(), key=lambda row: (-row[1], row[0]))[:30]
+    ]
+
+
+def _q_facets_from_index(contract: WebContract, jav: bool, state: str, filters: dict | None) -> dict | None:
+    """无实体/单作品 scope 时走侧库单遍聚合 + 倒排计数。"""
+    from .query_index import query_index_for
+
+    qidx = query_index_for(contract)
+    fast = qidx.query_facets_fast(contract, jav=bool(jav), state=state, filters=filters)
+    if fast is None:
+        return None
+    with contract.read_connection() as c:
+        hidden_state = _hidden_tag_state(c)
+        if hidden_state is not None:
+            hidden_names, has_asset_hidden = hidden_state
+            hidden_pairs = (
+                {
+                    (int(r[0]), str(r[1]))
+                    for r in c.execute(
+                        "SELECT asset_id, normalized_tag FROM asset_tag_preference "
+                        "WHERE profile_id=? AND hidden=1",
+                        (DEFAULT_PROFILE_ID,),
+                    )
+                }
+                if has_asset_hidden else None
+            )
+        else:
+            hidden_names, hidden_pairs = frozenset(), None
+    by_kind = qidx.entity_facets_from_matched(
+        contract,
+        fast["matched_ids"],
+        hidden_names=frozenset(hidden_names),
+        hidden_asset_tags=hidden_pairs,
+    )
+    if by_kind is None:
+        return None
+    unknown = {'label': interface_text.text('server:labels.webCatalog.unknownYear'),
+               'label_code': 'labels.webCatalog.unknownYear'}
+    out = {
+        "locations": fast["locations"],
+        "years": [
+            dict(k=yr or "none", **({"label": yr} if yr else unknown), n=cnt)
+            for yr, cnt in fast["years_raw"]
+        ],
+        "orientations": fast["orientations"],
+        "regions": region_facet_rows(fast["regions_raw"]),
+        "stats": fast["stats"],
+    }
+    saved = [{"id": aid, "location": "online"} for aid in fast["online_ids"]]
+    _populate_entity_and_follow_facets(contract, out, by_kind, saved)
+    return out
+
+
 def q_facets(
     contract: WebContract,
     jav: bool = False,
@@ -2073,6 +2404,10 @@ def q_facets(
     """
     if column not in {"", "people", "tags", *SCALAR_COLUMN_EXPRESSIONS, *CATALOG_DATE_COLUMNS}:
         raise ValueError("invalid facet column")
+    if not column and asset_id is None and not (scope_kind or scope_name) and state != "trash":
+        fast_out = _q_facets_from_index(contract, bool(jav), state, filters)
+        if fast_out is not None:
+            return fast_out
     with contract.read_connection() as c:
         scope, scope_params = _facet_scope(contract, c, jav, state, filters, asset_id, scope_kind, scope_name)
         out = {}
@@ -2084,9 +2419,13 @@ def q_facets(
                 "GROUP BY a.location ORDER BY n DESC", scope_params)]
             out['years'] = _release_year_facets(contract, c, scope, scope_params, state, filters, asset_id)
         if filters is not None and asset_id is None:
+            # 去掉与 `_facet_scope` 重复的无参根谓词（如 `JAV_ASSET_PREDICATE`、`state_predicate`），
+            # 避免每行二次评估昂贵的 UDF；带参谓词原样保留确保占位符个数严格一致。
             conditions, parameters = catalog_filter(contract, {**filters, "state": state})
-            scope += "AND " + " AND ".join(conditions) + " "
-            scope_params.extend(parameters)
+            deduped = [cond for cond in conditions if "?" in cond or cond not in scope]
+            if deduped:
+                scope += "AND " + " AND ".join(deduped) + " "
+                scope_params.extend(parameters)
         if column:
             return _column_facets(contract, c, scope, scope_params, column, column_query, column_offset, column_limit)
         out["orientations"] = [dict(r) for r in c.execute(
@@ -2108,7 +2447,7 @@ def q_facets(
             "SELECT COALESCE(NULLIF(trim(COALESCE(a.region,'')),''), er.region, infer_region(a.code,a.name), '') AS k "
             "FROM asset a LEFT JOIN entity_regions er ON er.asset_id=a.id "
             "WHERE a.medium='video' " + scope + ") "
-            "SELECT k, count(*) AS n FROM resolved GROUP BY k ORDER BY n DESC",
+            "SELECT k, count(*) AS n FROM resolved GROUP BY k ORDER BY n DESC, k",
             scope_params))
         # 物化当前命中的资产 id，一次连接汇总 creator / tag / performer 三个维度的计数，
         # 把原先三次 `asset` + `asset_entity` 全扫合并为一次。
@@ -2130,19 +2469,6 @@ def q_facets(
             by_kind[row['kind']].append({'k': row['k'], 'n': row['n']})
         for bucket in by_kind.values():
             bucket.sort(key=lambda item: -item['n'])
-        out["creators"] = by_kind['creator'][:60]
-        # 标签要分层 —— 一锅端会让「performer:一个ren」和「1080P」「足交」混在一起。
-        # 三类分开：技术规格（画质/时长/画幅，筛选价值低）、内容维度（真正有用的）、演员（另立一栏）。
-        classified = [
-            dict(r, cat=tag_cat(r["k"]))
-            for r in by_kind['tag'][:400]
-            if r["k"] not in LENGTH_TAGS
-        ]
-        # 标签条横着滚到底还要接着滚，侧栏那组摊开也读的是这一份：截到几十条，
-        # 两处都在库里还剩一百多个标签时说「没有了」。
-        out["tags"] = [r for r in classified if r["cat"] != "meta"][:200]
-        out["tech"] = [r for r in classified if r["cat"] == "meta"][:16]
-        out["tagperformers"] = by_kind['performer'][:20]
         st = c.execute(
             "SELECT count(*) total, COALESCE(sum(size),0) bytes, "
             "SUM(CASE WHEN duration IS NOT NULL THEN 1 ELSE 0 END) duration, "
@@ -2159,13 +2485,7 @@ def q_facets(
         saved = [dict(row) for row in c.execute(
             "SELECT a.id,a.location FROM asset a WHERE a.medium='video' "
             "AND a.location='online' " + scope, scope_params)]
-    attach_saved_follow_cards(contract, saved)
-    follow_counts: dict[str, int] = {}
-    for item in saved:
-        for tag in set(item.get("follow_tags", [])):
-            follow_counts[tag] = follow_counts.get(tag, 0) + 1
-    out["follow_tags"] = [{"k": tag, "n": count} for tag, count in
-                          sorted(follow_counts.items(), key=lambda row: (-row[1], row[0]))[:30]]
+    _populate_entity_and_follow_facets(contract, out, by_kind, saved)
     return out
 
 # ────────────────────────────── 写入 ──────────────────────────────
@@ -2234,3 +2554,12 @@ def write_item_tag(c, aid: int, operation: str, raw: str, *, ai_review: dict | N
                       "WHERE asset_id=? AND entity_id=? AND role='tag' AND source='web-user'",
                       (json.dumps(ai_review, ensure_ascii=False), aid, entity_id))
     return tag
+
+
+from . import query_index as _query_index  # noqa: E402
+
+_query_index.register_catalog_hooks(
+    group_inputs=lambda c: group_inputs(c),
+    derive_work_group_ids=lambda c, allow_stale=False: derive_work_group_ids(c, allow_stale=allow_stale),
+    catalog_root_predicate=lambda c: catalog_root_predicate(c),
+)

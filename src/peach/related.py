@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import math
 from collections.abc import Iterable, Mapping
 from collections.abc import Callable
@@ -27,17 +28,22 @@ def _idf(items: Iterable[Mapping]) -> dict[int, float]:
     total = max(1, len(rows))
     counts: dict[int, int] = {}
     for row in rows:
-        for entity_id in _sets(row)["tag"]:
-            counts[entity_id] = counts.get(entity_id, 0) + 1
+        raw = row.get("entities") or {}
+        tags = raw.get("tag")
+        if tags:
+            for entity_id in tags:
+                counts[entity_id] = counts.get(entity_id, 0) + 1
     return {entity_id: math.log((total + 1) / (count + 1)) + 1
             for entity_id, count in counts.items()}
 
 
 def _weighted_jaccard(left: set[int], right: set[int], weights: Mapping[int, float]) -> float:
-    union = left | right
-    if not union:
+    if not left and not right:
+        return 0.0
+    if not left or not right or left.isdisjoint(right):
         return 0.0
     shared = left & right
+    union = left | right
     return sum(weights.get(value, 1.0) for value in shared) / sum(
         weights.get(value, 1.0) for value in union
     )
@@ -46,24 +52,37 @@ def _weighted_jaccard(left: set[int], right: set[int], weights: Mapping[int, flo
 def _feature(item: Mapping):
     """打分只用得到这三样。抽出来是因为 MMR 会对同一条候选反复算 closeness，
     每次都从 `entities` 重建五个集合的话，集合构造本身就成了主要开销。"""
-    return _sets(item), item.get("year"), item.get("duration")
+    sets = _sets(item)
+    year = item.get("year")
+    duration = item.get("duration")
+    return (
+        sets,
+        int(year) if year else None,
+        float(duration) if duration else None,
+    )
 
 
 def _closeness_features(left, right, weights: Mapping[int, float]) -> float:
     a, left_year, left_duration = left
     b, right_year, right_duration = right
     score = 0.55 * _weighted_jaccard(a["tag"], b["tag"], weights)
-    score += 0.45 if a["creator"] & b["creator"] else 0.0
-    score += 0.24 if a["series"] & b["series"] else 0.0
-    score += 0.18 if a["performer"] & b["performer"] else 0.0
-    score += 0.12 if a["studio"] & b["studio"] else 0.0
+    if a["creator"] and b["creator"] and not a["creator"].isdisjoint(b["creator"]):
+        score += 0.45
+    if a["series"] and b["series"] and not a["series"].isdisjoint(b["series"]):
+        score += 0.24
+    if a["performer"] and b["performer"] and not a["performer"].isdisjoint(b["performer"]):
+        score += 0.18
+    if a["studio"] and b["studio"] and not a["studio"].isdisjoint(b["studio"]):
+        score += 0.12
     if left_year and right_year:
-        score += max(0.0, 0.04 - 0.01 * abs(int(left_year) - int(right_year)))
+        diff = abs(left_year - right_year)
+        if diff < 4:
+            score += 0.04 - 0.01 * diff
     if left_duration and right_duration:
-        ratio = min(float(left_duration), float(right_duration)) / max(
-            float(left_duration), float(right_duration)
-        )
-        score += 0.05 * ratio
+        if left_duration <= right_duration:
+            score += 0.05 * (left_duration / right_duration)
+        else:
+            score += 0.05 * (right_duration / left_duration)
     return score
 
 
@@ -82,7 +101,11 @@ def reason_text(code: str) -> str:
 
 
 def _reason_codes(a: Mapping[str, set[int]], b: Mapping[str, set[int]]) -> list[str]:
-    return [code for kind, code in REASON_CODES if a[kind] & b[kind]]
+    return [code for kind, code in REASON_CODES if a[kind] and b[kind] and not a[kind].isdisjoint(b[kind])]
+
+
+def _has_any_reason(a: Mapping[str, set[int]], b: Mapping[str, set[int]]) -> bool:
+    return any(a[kind] and b[kind] and not a[kind].isdisjoint(b[kind]) for kind, _ in REASON_CODES)
 
 
 def _reasons_features(a: Mapping[str, set[int]], b: Mapping[str, set[int]]) -> list[str]:
@@ -96,26 +119,108 @@ class _Entry:
     relevance: float
     key: str
     redundancy: float = 0.0
+    evaluated_upto: int = 0
+
+
+def _attach_selected_metadata(
+    entry: _Entry,
+    source_sets: Mapping[str, set[int]],
+    weights: Mapping[int, float],
+) -> dict:
+    row = entry.row
+    feat_sets = entry.feature[0]
+    reasons = _reason_codes(source_sets, feat_sets)
+    row["why"] = " · ".join(map(reason_text, reasons[:2]))
+    row["why_codes"] = reasons[:2]
+    # 「标签接近」本身说不出接近在哪：共同标签按 IDF 从稀有到常见交出去，由调用方换成名字。
+    row["shared_tags"] = sorted(
+        source_sets["tag"] & feat_sets["tag"],
+        key=lambda tag: (-weights.get(tag, 1.0), tag),
+    )
+    row["related_score"] = round(entry.relevance, 4)
+    return row
+
+
+def _select_celf_mmr(
+    entries: list[_Entry],
+    want: int,
+    diversity: float,
+    source_sets: dict[str, set],
+    weights: dict[tuple[str, object], float],
+) -> list[dict]:
+    """用惰性上界最大堆（CELF）求解精确 MMR（`diversity >= 0`）。"""
+    heap: list[tuple[float, str, int]] = [
+        (-entry.relevance, entry.key, idx) for idx, entry in enumerate(entries)
+    ]
+    heapq.heapify(heap)
+    selected_features: list[tuple] = []
+    selected: list[dict] = []
+    while heap and len(selected) < want:
+        _neg_score, key, idx = heapq.heappop(heap)
+        entry = entries[idx]
+        cur_len = len(selected_features)
+        if entry.evaluated_upto < cur_len:
+            red = entry.redundancy
+            feat = entry.feature
+            for sel_feat in selected_features[entry.evaluated_upto:cur_len]:
+                closeness = _closeness_features(feat, sel_feat, weights)
+                if closeness > red:
+                    red = closeness
+            entry.redundancy = red
+            entry.evaluated_upto = cur_len
+            new_neg = -(entry.relevance - diversity * red)
+            if heap and (new_neg, key) > (heap[0][0], heap[0][1]):
+                heapq.heappush(heap, (new_neg, key, idx))
+                continue
+        row = _attach_selected_metadata(entry, source_sets, weights)
+        row["ranking_score"] = round(entry.relevance - diversity * entry.redundancy, 4)
+        selected.append(row)
+        selected_features.append(entry.feature)
+    return selected
+
+
+def _select_greedy_mmr(
+    entries: list[_Entry],
+    want: int,
+    diversity: float,
+    source_sets: dict[str, set],
+    weights: dict[tuple[str, object], float],
+) -> list[dict]:
+    """负多样性参数下退回全池贪心更新。"""
+    selected: list[dict] = []
+    while entries and len(selected) < want:
+        best = min(range(len(entries)), key=lambda index: (
+            -(entries[index].relevance - diversity * entries[index].redundancy),
+            entries[index].key,
+        ))
+        chosen = entries.pop(best)
+        row = _attach_selected_metadata(chosen, source_sets, weights)
+        row["ranking_score"] = round(chosen.relevance - diversity * chosen.redundancy, 4)
+        selected.append(row)
+        if len(selected) >= want:
+            break
+        for entry in entries:
+            closeness = _closeness_features(entry.feature, chosen.feature, weights)
+            if closeness > entry.redundancy:
+                entry.redundancy = closeness
+    return selected
 
 
 def rank_related(source: Mapping, candidates: Iterable[Mapping], limit: int,
                  *, seed: str | None = None, diversity: float = 0.22,
                  order_by: str | None = None, descending: bool = True,
                  relevance_for: Callable[[Mapping], float] | None = None) -> list[dict]:
-    """以 IDF 加权相关度选片，再用 MMR 抑制连续出现的近重复作品。
-
-    朴素 MMR 的代价是 O(limit² × 候选池)：每选中一条，都要把整池和**全部**已选重算一遍
-    closeness。候选池上限 4000，生产实测 limit=20 要 3.2 秒、limit=28 要 6.2 秒、
-    limit=60 要 28 秒——`/api/related` 的耗时几乎全在这里，不在 SQL。
-    「候选对已选集的最大 closeness」可以增量维护：新选中一条时只和这一条比一次，取较大值。
-    这是等价变换，选出来的结果逐条不变，代价降到 O(limit × 候选池)。
-    """
+    """以 IDF 加权相关度选片，再用精确惰性上界堆（CELF-MMR）抑制连续出现的近重复作品。"""
     want = max(0, int(limit))
+    if want == 0:
+        return []
     source_id = int(source["id"])
-    pool = [dict(candidate) for candidate in candidates
-            if int(candidate["id"]) != source_id]
+    pool = [dict(candidate) for candidate in candidates if int(candidate["id"]) != source_id]
+    if not pool:
+        return []
     weights = _idf([source, *pool])
     source_feature = _feature(source)
+    source_sets = source_feature[0]
     stable_seed = seed or str(source_id)
 
     entries: list[_Entry] = []
@@ -124,41 +229,24 @@ def rank_related(source: Mapping, candidates: Iterable[Mapping], limit: int,
         relevance = relevance_for(candidate) if relevance_for else _closeness_features(source_feature, feature, weights)
         if relevance <= 0:
             continue
-        reasons = _reason_codes(source_feature[0], feature[0])
-        if not reasons and not relevance_for:
+        if not relevance_for and not _has_any_reason(source_sets, feature[0]):
             continue
-        candidate["why"] = " · ".join(map(reason_text, reasons[:2]))
-        candidate["why_codes"] = reasons[:2]
-        # 「标签接近」本身说不出接近在哪：共同标签按 IDF 从稀有到常见交出去，由调用方换成名字。
-        candidate["shared_tags"] = sorted(source_feature[0]["tag"] & feature[0]["tag"],
-                                          key=lambda tag: (-weights.get(tag, 1.0), tag))
-        candidate["related_score"] = round(relevance, 4)
-        entries.append(_Entry(candidate, feature, relevance,
-                              _stable_key(stable_seed, int(candidate["id"]))))
+        entries.append(_Entry(
+            candidate, feature, relevance, _stable_key(stable_seed, int(candidate["id"])),
+        ))
 
     if order_by:
         known = [entry for entry in entries if entry.row.get(order_by) not in (None, "")]
         unknown = [entry for entry in entries if entry.row.get(order_by) in (None, "")]
         known.sort(key=lambda entry: (entry.row[order_by], entry.key), reverse=descending)
         unknown.sort(key=lambda entry: entry.key)
-        ordered = [entry.row for entry in (known + unknown)[:want]]
-        for row in ordered:
+        ordered = []
+        for entry in (known + unknown)[:want]:
+            row = _attach_selected_metadata(entry, source_sets, weights)
             row["ranking_score"] = row["related_score"]
+            ordered.append(row)
         return ordered
 
-    selected: list[dict] = []
-    while entries and len(selected) < want:
-        best = min(range(len(entries)), key=lambda index: (
-            -(entries[index].relevance - diversity * entries[index].redundancy),
-            entries[index].key,
-        ))
-        chosen = entries.pop(best)
-        chosen.row["ranking_score"] = round(chosen.relevance - diversity * chosen.redundancy, 4)
-        selected.append(chosen.row)
-        if len(selected) >= want:
-            break
-        for entry in entries:
-            closeness = _closeness_features(entry.feature, chosen.feature, weights)
-            if closeness > entry.redundancy:
-                entry.redundancy = closeness
-    return selected
+    if diversity < 0:
+        return _select_greedy_mmr(entries, want, diversity, source_sets, weights)
+    return _select_celf_mmr(entries, want, diversity, source_sets, weights)

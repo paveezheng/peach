@@ -55,11 +55,30 @@ def _extra_directory(directory: str, library_roots: tuple[str, ...], audio: bool
     return next((kind for kind in kinds if kind is not None and (kind == 'themeaudio') == audio), None)
 
 
+def _fast_filename(raw: str) -> str:
+    if not raw or raw[-1] in ("\\", "/"):
+        return PureWindowsPath(raw).name
+    cut = max(raw.rfind("\\"), raw.rfind("/"))
+    return raw[cut + 1:] if cut >= 0 else raw
+
+
+def _fast_parent(raw: str) -> str:
+    if not raw or raw[-1] in ("\\", "/") or ".." in raw:
+        return str(PureWindowsPath(raw).parent)
+    cut = max(raw.rfind("\\"), raw.rfind("/"))
+    if cut <= 0 or (cut == 2 and raw[1] == ":") or raw[cut - 1] == ":":
+        return str(PureWindowsPath(raw).parent)
+    if raw[:2] in ("\\\\", "//"):
+        return str(PureWindowsPath(raw).parent)
+    return raw[:cut]
+
+
 def local_extra_type(name: str | None, path: str | None = None, *,
                      library_roots: tuple[str, ...] = ()) -> str | None:
     """显式文件标记或库根以下的附属目录；判定只读名字和路径。"""
-    filename = PureWindowsPath(name or path or '').name
-    suffix = PureWindowsPath(filename).suffix.casefold()
+    filename = _fast_filename(name or path or "")
+    dot = filename.rfind(".")
+    suffix = filename[dot:].casefold() if dot > 0 else ""
     video, audio = suffix in VIDEO_EXTENSIONS, suffix in AUDIO_EXTENSIONS
     if not (video or audio):
         return None
@@ -72,7 +91,7 @@ def local_extra_type(name: str | None, path: str | None = None, *,
             return tagged
     if audio and stem == 'theme':
         return 'themeaudio'
-    return _extra_directory(str(PureWindowsPath(path).parent), tuple(library_roots), audio) if path else None
+    return _extra_directory(_fast_parent(path), tuple(library_roots), audio) if path else None
 
 
 def is_local_extra(name: str | None, path: str | None = None, *,
@@ -81,7 +100,7 @@ def is_local_extra(name: str | None, path: str | None = None, *,
     return local_extra_type(name, path, library_roots=library_roots) is not None
 
 
-@lru_cache(maxsize=65536)
+@lru_cache(maxsize=131072)
 def sql_is_local_extra(name: str | None, path: str | None, library_roots: tuple[str, ...]) -> bool:
     """SQL 里按行调用的那一份：目录、统计与形状名单每次重算都对每条资产判一遍，几条查询累计
     几十万次。判定只看这三样，结果按它们记住。"""
@@ -1290,6 +1309,59 @@ def _censored_release(code: str | None) -> bool:
     return bool(_CENSORED_RELEASE.fullmatch(value)) and not is_uncensored_label_code(value)
 
 
+_RE_CRACKED_CU = re.compile(r"(?:^|[-_.\s\[])c[-_.\s]u(?=$|[-_.\s\]])", re.I)
+_RE_CRACKED_TEXT = re.compile(
+    r"无码\s*破解|無碼\s*破解|AI\s*去码|(?:^|[-_.\s\[])破解(?:$|[-_.\s\]])", re.I
+)
+_RE_CRACKED_SUFFIX = re.compile(r"(?:^|[-_.\s\[])(?:ltx|umr)(?:$|[-_.\s\]])", re.I)
+_RE_LEAKED_SUFFIX = re.compile(
+    r"(?:^|[-_.\s\[])(?:流出|无码流出|無碼流出|leak|leaked)(?:$|[-_.\s\]])", re.I
+)
+_RE_MARKED_SUFFIX = re.compile(
+    r"(?:^|[-_.\s\[])(?:uc|un|u|uncen(?:sored)?|uncensored|无码|無碼)(?:$|[-_.\s\]])", re.I
+)
+_RE_SUBTITLED_SUFFIX = re.compile(
+    r"(?:^|[-_.\s\[])(?:c|ch|sub|中字|中文字幕)(?:$|[-_.\s\]])", re.I
+)
+_RE_GLUED_TAIL = re.compile(rf"((?:{_GLUED_EDITION})?(?:[^A-Z0-9].*)?)$", re.I)
+_EDITION_SUB_TAGS = frozenset({"中文字幕", "内嵌字幕", "外挂字幕", "中字"})
+_ASCII_ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+@lru_cache(maxsize=4096)
+def _compiled_after_code(code_pattern: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?:^|[^A-Z0-9]){code_pattern}((?:{_GLUED_EDITION})?(?:[^A-Z0-9].*)?)$",
+        re.I,
+    )
+
+
+def _extract_after_code_suffix(text: str, code: str | None) -> str:
+    """快速定位番号之后的后缀片段，避免为每条番号动态编译正则冲刷 `re._cache`。"""
+    canonical = normalise_code_key(code)
+    if not canonical:
+        return ""
+    upper = text.upper()
+    if upper.startswith(canonical):
+        tail = _RE_GLUED_TAIL.match(text, len(canonical))
+        if tail is not None:
+            return tail.group(1) or ""
+    else:
+        pos = upper.find(canonical)
+        if pos > 0 and upper[pos - 1] not in _ASCII_ALNUM:
+            head_prefix = canonical.split("-", 1)[0]
+            # 只有前缀未更早出现时，才保证该精确位置必为首次匹配；否则退回正则兜底。
+            if not head_prefix or upper.find(head_prefix) == pos:
+                tail = _RE_GLUED_TAIL.match(text, pos + len(canonical))
+                if tail is not None:
+                    return tail.group(1) or ""
+    code_pattern = _jav_code_pattern(code)
+    if not code_pattern:
+        return ""
+    after_code = _compiled_after_code(code_pattern).search(text)
+    return after_code.group(1) if after_code and after_code.group(1) else ""
+
+
 def _edition_evidence(name: str | None, code: str | None,
                       tags: tuple[str, ...] | list[str] = ()) -> tuple[bool, str, bool]:
     """一段名字（加标签）给出的版次证据：(中字, 无码档, 无码档是否只凭泛泛的无码标记)。
@@ -1303,42 +1375,34 @@ def _edition_evidence(name: str | None, code: str | None,
       FC2 这类本身就可能无码的片仍是「无码」。
     """
     text = _MEDIA_EXTENSION.sub("", str(name or ""))
-    tag_set = {str(tag).strip().casefold() for tag in tags if str(tag).strip()}
-    code_pattern = _jav_code_pattern(code)
-    after_code = (
-        re.search(
-            rf"(?:^|[^A-Z0-9]){code_pattern}((?:{_GLUED_EDITION})?(?:[^A-Z0-9].*)?)$",
-            text, re.I,
-        )
-        if code_pattern else None
-    )
-    suffix = after_code.group(1) if after_code and after_code.group(1) else ""
+    tag_set = {str(tag).strip().casefold() for tag in tags if str(tag).strip()} if tags else ()
+    suffix = _extract_after_code_suffix(text, code)
     # `-C-U` 整个是破解标记，不是「中字 + 无码」（mdcz `b3b1ef79` 先剪掉它再判字幕）。
-    cracked_cu = re.compile(r"(?:^|[-_.\s\[])c[-_.\s]u(?=$|[-_.\s\]])", re.I)
     cracked = (
-        bool(re.search(r"无码\s*破解|無碼\s*破解|AI\s*去码|"
-                       r"(?:^|[-_.\s\[])破解(?:$|[-_.\s\]])", text, re.I))
+        bool(_RE_CRACKED_TEXT.search(text))
         # `-LTX`、`-UMR` 是破解版的发布标记（amane #613、mdcz `bc4e8828`、`b3b1ef79` 同认）。
         # 只看番号之后那段：`LTX` 自己也能是番号的字母段。
-        or bool(re.search(r"(?:^|[-_.\s\[])(?:ltx|umr)(?:$|[-_.\s\]])", suffix, re.I))
-        or bool(cracked_cu.search(suffix))
-        or "ai去码" in tag_set or "无码破解" in tag_set
+        or (bool(suffix) and (
+            bool(_RE_CRACKED_SUFFIX.search(suffix))
+            or bool(_RE_CRACKED_CU.search(suffix))
+        ))
+        or (bool(tag_set) and ("ai去码" in tag_set or "无码破解" in tag_set))
     )
-    suffix = cracked_cu.sub("", suffix)
+    if suffix:
+        suffix = _RE_CRACKED_CU.sub("", suffix)
     leaked = (
-        bool(re.search(r"(?:^|[-_.\s\[])(?:流出|无码流出|無碼流出|leak|leaked)(?:$|[-_.\s\]])",
-                       suffix, re.I))
-        or "无码流出" in tag_set
+        (bool(suffix) and bool(_RE_LEAKED_SUFFIX.search(suffix)))
+        or (bool(tag_set) and "无码流出" in tag_set)
     )
     # `un` 和 `u`／`uc` 是同一个意思。此前它没进这张表，`ABF-158-UN.mp4` 既拿不到徽章，
     # `UN` 又被当标题显示；现在标题判空了，不认它就等于把这条信息整个丢掉。
-    marked = "无码" in tag_set or bool(re.search(
-        r"(?:^|[-_.\s\[])(?:uc|un|u|uncen(?:sored)?|uncensored|无码|無碼)(?:$|[-_.\s\]])",
-        suffix, re.I))
+    marked = (
+        (bool(tag_set) and "无码" in tag_set)
+        or (bool(suffix) and bool(_RE_MARKED_SUFFIX.search(suffix)))
+    )
     subtitled = (
-        bool({"中文字幕", "内嵌字幕", "外挂字幕", "中字"}.intersection(tag_set))
-        or bool(re.search(r"(?:^|[-_.\s\[])(?:c|ch|sub|中字|中文字幕)"
-                          r"(?:$|[-_.\s\]])", suffix, re.I))
+        (bool(tag_set) and not _EDITION_SUB_TAGS.isdisjoint(tag_set))
+        or (bool(suffix) and bool(_RE_SUBTITLED_SUFFIX.search(suffix)))
     )
     # 无码片商的片本身就是无码，不需要文件名里另有 `-U`／`Uncen` 标记。
     if is_uncensored_release(name, code):
