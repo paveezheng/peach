@@ -12,6 +12,63 @@ from contextlib import nullcontext
 
 from PIL import Image, ImageOps, ImageStat
 
+try:
+    import pyvips as _pyvips
+
+    # 禁用 libvips 按路径字符串缓存解码结果，防止同名文件原地替换（换封面/换头像/重抽印相）时读到旧图；
+    # Peach 已有按 `(path, mtime_ns, size, ino)` 校验的磁盘与热字节缓存。
+    _pyvips.cache_set_max(0)
+except Exception:  # noqa: BLE001 - 未安装 libvips 或平台不兼容时自动回退 Pillow
+    _pyvips = None
+
+_PIL_IMAGE_SAVE = Image.Image.save
+
+
+def _is_svg_file(source: Path) -> bool:
+    """快速识别矢量 SVG：SVG 必须保持原样不光栅化，直接回退原件。"""
+    try:
+        with source.open("rb") as handle:
+            head = handle.read(512).lstrip()
+    except OSError:
+        return False
+    return head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head)
+
+
+def _vips_save_thumbnail(
+    source: Path,
+    temporary: Path,
+    *,
+    width: int,
+    height: int,
+    webp: bool,
+    quality: int,
+) -> bool:
+    """使用 libvips streaming shrink-on-load（GIL-free C/SIMD，原生 EXIF 旋转，只缩不放）生成缩略图。"""
+    if _pyvips is None or isinstance(source, SmbResource) or Image.Image.save is not _PIL_IMAGE_SAVE:
+        return False
+    if _is_svg_file(source):
+        raise ValueError("vector image not rasterized")
+    try:
+        thumb = _pyvips.Image.thumbnail(
+            os.fspath(source),
+            int(width),
+            height=int(height),
+            size=_pyvips.Size.DOWN,
+        )
+        if webp:
+            if thumb.bands == 2 or thumb.bands > 4:
+                thumb = thumb.colourspace("srgb")
+            thumb.webpsave(os.fspath(temporary), Q=int(quality), effort=2)
+        else:
+            if thumb.hasalpha():
+                thumb = thumb.flatten(background=[255, 255, 255])
+            if thumb.bands not in (1, 3):
+                thumb = thumb.colourspace("srgb")
+            thumb.jpegsave(os.fspath(temporary), Q=int(quality), optimize_coding=True)
+        return True
+    except Exception:  # noqa: BLE001 - 不支持的编码或坏文件交由 Pillow 兜底与报错
+        return False
+
 from . import brand_marks, artifact_rules, upgrade_rules
 from .ffmpeg import FFmpegResolver
 from .fsutil import atomic_path
@@ -179,7 +236,25 @@ class PreviewService:
 
     @staticmethod
     def _crop_poster_pillow(source: Path, col: int, row: int, temporary: Path) -> None:
-        """进程内 Pillow 裁切九宫格单格：精确对齐 FFmpeg `crop=iw/3:ih/3:iw/3*col:ih/3*row,scale='min(640,iw)':-2`。"""
+        """进程内裁切九宫格单格（优先 libvips streaming，回退 Pillow）：精确对齐 FFmpeg 裁切与缩放。"""
+        if _pyvips is not None and not isinstance(source, SmbResource) and Image.Image.save is _PIL_IMAGE_SAVE:
+            try:
+                image = _pyvips.Image.new_from_file(os.fspath(source), access="sequential")
+                cw, ch = image.width // 3, image.height // 3
+                if cw <= 0 or ch <= 0:
+                    raise _unavailable("ffmpegFailed")
+                cell_img = image.crop(cw * col, ch * row, cw, ch)
+                if cw > 640:
+                    target_h = max(2, int(round(ch * 640 / cw)) & ~1)
+                    cell_img = cell_img.thumbnail_image(640, height=target_h, size=_pyvips.Size.FORCE)
+                if cell_img.hasalpha():
+                    cell_img = cell_img.flatten(background=[255, 255, 255])
+                cell_img.jpegsave(os.fspath(temporary), Q=88, optimize_coding=True)
+                return
+            except PreviewUnavailable:
+                raise
+            except Exception:  # noqa: BLE001 - 自动回退 Pillow
+                pass
         try:
             with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
                 iw, ih = opened.size
@@ -201,7 +276,36 @@ class PreviewService:
 
     @staticmethod
     def _crop_avatar_pillow(source: Path, temporary: Path) -> None:
-        """进程内单次解码选亮格并裁 160×160：替代最多 12 次 FFmpeg 进程启动与临时文件落盘。"""
+        """进程内单次解码选亮格并裁 160×160（优先 libvips `colourspace('b-w').avg()`，回退 Pillow）。"""
+        if _pyvips is not None and not isinstance(source, SmbResource) and Image.Image.save is _PIL_IMAGE_SAVE:
+            try:
+                opened = _pyvips.Image.new_from_file(os.fspath(source))
+                cw, ch = opened.width // 3, opened.height // 3
+                if cw <= 0 or ch <= 0:
+                    raise _unavailable("avatarFailed")
+                best_img = None
+                best_brightness = -1.0
+                for col, row in ((1, 1), (0, 0), (1, 2), (2, 0), (0, 2), (2, 2)):
+                    cropped = opened.crop(cw * col, ch * row, cw, ch)
+                    fitted = cropped.thumbnail_image(160, height=160, crop=_pyvips.Interesting.CENTRE)
+                    brightness = float(fitted.colourspace("b-w").avg())
+                    if brightness > best_brightness:
+                        best_img = fitted
+                        best_brightness = brightness
+                    if brightness >= 60:
+                        break
+                if best_img is None:
+                    raise _unavailable("avatarFailed")
+                if best_brightness < 12:
+                    raise _unavailable("snapshotTooDark")
+                if best_img.hasalpha():
+                    best_img = best_img.flatten(background=[255, 255, 255])
+                best_img.jpegsave(os.fspath(temporary), Q=88, optimize_coding=True)
+                return
+            except PreviewUnavailable:
+                raise
+            except Exception:  # noqa: BLE001 - 自动回退 Pillow
+                pass
         try:
             with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
                 opened.load()
@@ -590,16 +694,19 @@ class PhotoThumbnailService:
             try:
                 stamp = artifact_rules.fingerprint(source)
                 with atomic_path(destination) as temporary:
-                    with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
-                        _draft_jpeg(opened, self.width)
-                        image = ImageOps.exif_transpose(opened)
-                        if image.mode not in {"RGB", "L"}:
-                            image = image.convert("RGB")
-                        image.thumbnail((self.width, self.width * 8), Image.LANCZOS)
-                        if webp:
-                            image.save(temporary, "WEBP", quality=82, method=2)
-                        else:
-                            image.save(temporary, "JPEG", quality=82, optimize=True)
+                    if not _vips_save_thumbnail(
+                        source, temporary, width=self.width, height=self.width * 8, webp=webp, quality=82,
+                    ):
+                        with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
+                            _draft_jpeg(opened, self.width)
+                            image = ImageOps.exif_transpose(opened)
+                            if image.mode not in {"RGB", "L"}:
+                                image = image.convert("RGB")
+                            image.thumbnail((self.width, self.width * 8), Image.LANCZOS)
+                            if webp:
+                                image.save(temporary, "WEBP", quality=82, method=2)
+                            else:
+                                image.save(temporary, "JPEG", quality=82, optimize=True)
                     if stamp != artifact_rules.fingerprint(source):
                         raise _unavailable('photoChanged')
                 if not artifact_rules.remember(destination, source=source, source_fingerprint=stamp):
@@ -789,15 +896,18 @@ class DerivedImageService:
                     return destination
                 stamp = artifact_rules.fingerprint(source)
                 with atomic_path(destination) as temporary:
-                    with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
-                        _draft_jpeg(opened, self.edge)
-                        image = ImageOps.exif_transpose(opened)
-                        if image.mode not in {"RGB", "L"}:
-                            image = image.convert("RGB")
-                        # `thumbnail` 只缩不放：本来就比这一档小的图原样重编码，不上采样。
-                        image.thumbnail((self.edge, self.edge), Image.LANCZOS)
-                        image.save(temporary, ENTITY_THUMB_FORMAT,
-                                   quality=self.quality, method=2)
+                    if not _vips_save_thumbnail(
+                        source, temporary, width=self.edge, height=self.edge, webp=True, quality=self.quality,
+                    ):
+                        with (source.open() if isinstance(source, SmbResource) else nullcontext(source)) as readable, Image.open(readable) as opened:
+                            _draft_jpeg(opened, self.edge)
+                            image = ImageOps.exif_transpose(opened)
+                            if image.mode not in {"RGB", "L"}:
+                                image = image.convert("RGB")
+                            # `thumbnail` 只缩不放：本来就比这一档小的图原样重编码，不上采样。
+                            image.thumbnail((self.edge, self.edge), Image.LANCZOS)
+                            image.save(temporary, ENTITY_THUMB_FORMAT,
+                                       quality=self.quality, method=2)
                     if stamp != artifact_rules.fingerprint(source):
                         raise ValueError('image changed during thumbnail generation')
                 if not artifact_rules.remember(destination, source=source, source_fingerprint=stamp):

@@ -14,7 +14,17 @@ from hashlib import md5
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
+from starlette.responses import Response
+
 T = TypeVar("T")
+
+
+class CachedFileResponse(Response):
+    """事件循环热内存字节响应，保留 `.path` 属性以兼容期待 `FileResponse` 接口的调用方。"""
+
+    def __init__(self, path: Path, content: bytes, **kwargs: Any) -> None:
+        super().__init__(content=content, **kwargs)
+        self.path = path
 
 #: CPU 密集型媒体任务池（Pillow 缩略图/裁切、WebP 编码、YuNet 人脸探测、本地预览合成）。
 #: 独立于 AnyIO 默认 40 线程池，避免突发媒体生成拖慢普通目录与健康检查请求。
