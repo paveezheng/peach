@@ -41,6 +41,7 @@ import { useCatalogListPosition } from './catalog-list-position';
 import { catalogColumns } from './catalog-table-columns';
 import { t } from '../../i18n';
 import { useRectangleSelection } from '../components/rectangle-selection';
+import { SELECTION_STORE_SET, setLogicalCardOrder } from '../../application/selection-store';
 
 export function CatalogGridPage(props: CatalogGridProps) {
   const view = useCatalogView();
@@ -171,24 +172,40 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
   const { tiles, pageStarts } = useMemo(() => arrangeTiles(result.data?.pages || [], {
     collapse: props.groupCollapse !== false, mix: !!props.mix && !trash, javImage: layout.javImage,
   }), [result.data, props.groupCollapse, props.mix, trash, layout.javImage]);
-  const shown = tiles.reduce((count, tile) => count + (tile.kind === 'card' ? 1 : 0), 0);
+  const shownItems = useMemo(
+    () => tiles.flatMap(tile => (tile.kind === 'card' ? [tile.item] : [])),
+    [tiles],
+  );
+  const shown = shownItems.length;
   const total = Number(result.data?.pages[0]?.total ?? summary.data?.total ?? shown);
   const finiteWall = entity || finiteWallFilters(props.filters);
   const wallAvailable = !trash && !props.selectMode && !!actions.wallPlayer && !!actions.wallDetails;
-  const wallItems = tiles.flatMap(tile => tile.kind === 'card' && wallHasCover(tile.item) ? [tile.item] : []);
-  const wallPool = wallItems;
+  const wallPool = useMemo(
+    () => (props.wall ? shownItems.filter(wallHasCover) : []),
+    [props.wall, shownItems],
+  );
   const body = useRef<HTMLDivElement | null>(null);
   const cuts = useShortsStrips(props, result.isPlaceholderData ? undefined : result.data, tiles, pageStarts, body);
   /* 状态条数的是这一页画出来的全部卡：主网格加上插在中间的竖屏带。竖屏格只用视频帧，
      按帧图判断有没有图；筛竖屏时主网格本身也是竖屏格。 */
-  const shownItems = tiles.flatMap(tile => tile.kind === 'card' ? [tile.item] : []);
-  const shortItems = cuts.flatMap(cut => cut.items);
   const portrait = !!layout.portrait;
-  const merge = (...lists: number[][]) => [...new Set(lists.flat())];
-  const missing = trash ? [] : merge(missingPreviewIds(shownItems, layout.javImage, portrait),
-    missingPreviewIds(shortItems, layout.javImage, true));
-  const metered = trash ? [] : merge(meteredPreviewIds(shownItems, layout.javImage, portrait),
-    meteredPreviewIds(shortItems, layout.javImage, true));
+  const { missing, metered } = useMemo(() => {
+    if (trash) return { missing: [] as number[], metered: [] as number[] };
+    const shortItems = cuts.flatMap(cut => cut.items);
+    const merge = (a: number[], b: number[]) => (b.length ? [...new Set([...a, ...b])] : a);
+    return {
+      missing: merge(missingPreviewIds(shownItems, layout.javImage, portrait),
+        missingPreviewIds(shortItems, layout.javImage, true)),
+      metered: merge(meteredPreviewIds(shownItems, layout.javImage, portrait),
+        meteredPreviewIds(shortItems, layout.javImage, true)),
+    };
+  }, [trash, shownItems, cuts, layout.javImage, portrait]);
+  const sections = useMemo(() => splitSections(tiles, cuts), [tiles, cuts]);
+  useEffect(() => {
+    const ids = shownItems.map(item => item.id);
+    setLogicalCardOrder('catalog', ids);
+    return () => { setLogicalCardOrder('catalog', []) };
+  }, [shownItems]);
 
   /* 读数排到微任务里报：壳画读数会顺带重排页头与选中态，那一路可能走到批量条的 `flushSync`，
      提交阶段里它画不出来。微任务在浏览器绘制前跑完；这一代已卸下就不报。 */
@@ -221,12 +238,13 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     if (next.isFetchNextPageError) throw next.error;
   }, [result.fetchNextPage]);
 
+  const useStoreSelection = props.selected === SELECTION_STORE_SET;
   const card = (tile: Tile) => tile.kind === 'mix'
     ? <HomeMix key={`mix:${tile.seed.id}`} seed={tile.seed} layout={layout} helpers={helpers} actions={actions} />
     : (
       <MediaCard key={tile.item.id} item={tile.item} grouped={props.groupCollapse !== false}
         variant={trash && tile.item.medium && tile.item.medium !== 'video' ? 'resource' : 'grid'} layout={layout}
-        selected={props.selected.has(tile.item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
+        selected={useStoreSelection ? undefined : props.selected.has(tile.item.id)} selectMode={props.selectMode} seekSeconds={props.seekSeconds}
         helpers={helpers} actions={actions} onOpen={trash ? openResource : open} />
     );
 
@@ -258,7 +276,7 @@ function GridBody(props: CatalogGridProps & { filterBar?: ReactNode }) {
     return (
       <>
         <div data-media-sections="" data-select-mode={props.selectMode ? '' : undefined} {...rectangle}>
-          {splitSections(tiles, cuts).map((section) => (
+          {sections.map((section) => (
             <Fragment key={section.start}>
               <MediaGrid>{section.tiles.map(card)}</MediaGrid>
               {section.strip ? <ShortsStrip cut={section.strip} props={props} onOpen={openShort} /> : null}

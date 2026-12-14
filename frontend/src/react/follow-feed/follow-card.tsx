@@ -34,6 +34,7 @@ import { OpenDetailsIcon, SelectItemsIcon } from '../components/action-icons';
 import { useWorkContextMenu, type WorkContextOperation } from '../components/work-context-menu';
 import { ActionSpinner } from '../components/action-spinner';
 import { Note } from '../components/note';
+import { useCardSelected } from '../../application/selection-store';
 
 /** 时长只在是真时长时写：来源没给、给了 0 或给了一个明显是占位的数，都不出这一格。 */
 const realDuration = (value: unknown) => Number(value) > 0;
@@ -57,7 +58,8 @@ export interface FollowCardProps {
   authorSources: readonly FollowSource[];
   media: FollowMedia;
   context: FollowContext;
-  selected: boolean;
+  selected?: boolean;
+  selectionId?: number;
   selectMode: boolean;
   /** 这张卡正在写的那一下（状态或保存），和写失败时留在卡上的那一句。 */
   busy: string;
@@ -104,8 +106,9 @@ function Thumb({ src, fallback, width, height, provider, onLearn, retryKey }: {
 
 function FollowCardView(props: FollowCardProps) {
   const menu = useWorkContextMenu();
-  const { group, authorSources, media, context, selected, selectMode, busy, failure, actions } = props;
+  const { group, authorSources, media, context, selected: controlledSelected, selectionId, selectMode, busy, failure, actions } = props;
   const item = itemForMedia(group, media);
+  const selected = useCardSelected(selectionId ?? item.id, controlledSelected, 'follow');
   const imageView = media === 'images';
   const selectedMedia = imageView ? (item.media_items || []).find((entry) => entry.media_kind === 'image') : undefined;
   const thumbUrl = selectedMedia?.thumb_url || item.thumb_url || '';

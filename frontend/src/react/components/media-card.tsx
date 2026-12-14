@@ -29,14 +29,15 @@ import { Button } from '@/components/base/buttons/button';
 import { Chip } from '@/components/base/badges/chip';
 import { entityDisplayName } from '../../core/entity-names';
 import { CastPopover } from './cast-popover';
-import { useEntityNames } from '../use-entity-names';
+import { useCardEntityNames } from '../use-entity-names';
+import { useCardSelected } from '../../application/selection-store';
 
 import type { MediaCardActions, MediaCardHelpers, MediaCardLayout, MediaItem } from '../catalog-grid/types';
 import { ArtSlot } from './art-slot';
 import { ArtworkGapView, failedArtwork, missingArtwork, type ArtworkGap } from './artwork-gap';
 import { CardDate, CardTags, Icon, WhoLabel } from './card-meta';
 import { RecommendationReason } from './recommendation-reason';
-import { useLibraryTints } from './library-tint';
+import { useLibraryHasTint } from './library-tint';
 import { suppressShiftTextSelection } from './row-click';
 import { useDense } from './use-dense';
 import { busyProps } from '../settings/busy-props';
@@ -114,7 +115,8 @@ export interface MediaCardProps {
   item: MediaItem;
   variant: MediaCardVariant;
   layout: MediaCardLayout;
-  selected: boolean;
+  /** 传入 boolean 时受控（测试或外部集合）；省略时直接订阅细粒度 `selection-store`。 */
+  selected?: boolean;
   selectMode: boolean;
   seekSeconds: number;
   helpers: MediaCardHelpers;
@@ -198,15 +200,16 @@ function seekPreview(card: HTMLElement | null, delta: number) {
   video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + delta));
 }
 
-function VideoCard({ item, variant, layout, selected, selectMode, seekSeconds, helpers, actions, onOpen, grouped = true }: MediaCardProps) {
+function VideoCard({ item, variant, layout, selected: controlledSelected, selectMode, seekSeconds, helpers, actions, onOpen, grouped = true }: MediaCardProps) {
+  const selected = useCardSelected(item.id, controlledSelected, 'catalog');
   const context = useMediaContextMenu();
-  useEntityNames();
+  useCardEntityNames(item);
   const card = useRef<HTMLElement | null>(null);
   const [written, setWritten] = useState<{ id: number; on: boolean } | null>(null);
   const contextProps = { item, actions, selected, onOpen, onLaterChange: (on: boolean) => setWritten({ id: item.id, on }) };
   const later = written?.id === item.id ? written.on : !!item.watch_later;
-  const tints = useLibraryTints();
-  const library = item.library_id && tints.get(item.library_id)?.color ? item.library_id : undefined;
+  const hasTint = useLibraryHasTint(item.library_id);
+  const library = hasTint && item.library_id ? item.library_id : undefined;
   const flaggedBy = [Number(item.liked) > 0 ? t('shell:mediaCard.flagLiked') : '', Number(item.o_count) > 0 ? t('shell:mediaCard.hasOCount') : ''].filter(Boolean);
   const latest = useRef(item);
   latest.current = item;
@@ -377,7 +380,8 @@ function VideoCard({ item, variant, layout, selected, selectMode, seekSeconds, h
 
 /** 回收站里不是视频的那些：图片、音频、压缩包和网址快捷方式。封面格放类型字形或缩略图，
  *  卡底同视频卡一颗「还原」，点了就写 ledger，做完给一颗撤销键。 */
-function ResourceCard({ item, selected, selectMode, helpers, actions, onOpen }: MediaCardProps) {
+function ResourceCard({ item, selected: controlledSelected, selectMode, helpers, actions, onOpen }: MediaCardProps) {
+  const selected = useCardSelected(item.id, controlledSelected, 'catalog');
   const context = useMediaContextMenu();
   const contextProps = { item, actions, selected, onOpen };
   const trash = item.disposal === 'trash';

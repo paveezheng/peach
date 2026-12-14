@@ -20,6 +20,7 @@ import type {
 } from './entity-body';
 import { t } from '../../i18n';
 import { useRectangleSelection } from '../components/rectangle-selection';
+import { useSelectionSet } from '../../application/selection-store';
 
 export function EntityBodyPage(props: EntityBodyProps) {
   if (props.view === 'people' && props.roster) return <Roster roster={props.roster} props={props} />;
@@ -129,7 +130,8 @@ function PhotoSection({ photos, props }: { photos: EntityPhotos; props: EntityBo
     void openPhotoLightbox(index, wall.map(wallSlide), { revealSource: actions.revealSource });
   }, [actions, wall]);
   /* 多选：本地图片是馆藏条目，和作品卡同一份选择集与批量键；样张不是条目，不能选。 */
-  const { selectMode, selected } = props;
+  const { selectMode } = props;
+  const selected = useSelectionSet(props.selected, 'catalog');
   const rectangle = useRectangleSelection(actions.selectCardRectangle
     ? (keys, add) => actions.selectCardRectangle?.(keys.map(Number), add) : undefined, { selecting: selectMode });
   const pick = useCallback((id: number, range: boolean) => actions.toggleSelection(id, range), [actions]);

@@ -85,3 +85,10 @@ export function useLibraryTints({ names = false }: { names?: boolean } = {}): Re
   if (names) load();
   return useSyncExternalStore(subscribe, () => tints, () => tints);
 }
+
+/** 卡片细粒度订阅自身媒体库是否有来源色：其余媒体库改动或元信息更新不触发本卡重渲染。 */
+export function useLibraryHasTint(id: string | null | undefined): boolean {
+  seed();
+  const read = () => Boolean(id && tints.get(id)?.color);
+  return useSyncExternalStore(subscribe, read, () => false);
+}

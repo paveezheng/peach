@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { RiFileCopyLine } from '@remixicon/react';
 import { OpenDetailsIcon } from '../components/action-icons';
 import { Button } from '@/components/base/buttons/button';
@@ -49,18 +49,25 @@ export function StatsWorkTable<T extends WorkRow>({ columns, selectionScope = ''
   if (selection.scope !== selectionScope) setSelection({ scope: selectionScope, ids: [] });
   const request = useAction();
   const observe = useCatalogArtworkWindow();
-  const nameOf = (row: T) => javDisplayName(asMedia(row), row.catalog_title || row.name || '') || t('catalog:catalogList.untitled');
-  const copy = (rows: T[]) => void request.run('copy', () =>
+  const watchArtwork = props.items.length >= 50 && typeof IntersectionObserver !== 'undefined' ? observe : undefined;
+  const nameOf = useCallback(
+    (row: T) => javDisplayName(asMedia(row), row.catalog_title || row.name || '') || t('catalog:catalogList.untitled'),
+    [],
+  );
+  const copy = useCallback((rows: T[]) => void request.run('copy', () =>
     navigator.clipboard.writeText(rows.map(row => new URL(workUrl(row), location.origin).href).join('\n')),
-    () => showToast('stats-copy', { html: t('shell:shared.copied'), timeout: 3000, alert: false, action: null }));
+    () => showToast('stats-copy', { html: t('shell:shared.copied'), timeout: 3000, alert: false, action: null })), [request]);
+  const tableColumns = useMemo(() => [
+    { id: 'title', label: t('manage:shared.video'), min: 230, width: 400, value: nameOf,
+      render: (row: T) => <ListIdentity item={{ ...asMedia(row), name: row.catalog_title || row.name || '' }} helpers={helpers}
+        href={workUrl(row)} javImage={appSettingsStore().value.javImage}
+        watchArtwork={watchArtwork} /> },
+    { id: 'people', label: t('catalog:shared.performers'), width: 210, min: 140, render: (row: T) => <WorkPeople row={row} /> },
+    ...columns,
+  ], [columns, nameOf, watchArtwork]);
   return <>
     <DataTable<T> {...props} panel={false} mediaRows unit={t('catalog:catalogList.footerUnit')}
-      columns={[{ id: 'title', label: t('manage:shared.video'), min: 230, width: 400, value: nameOf,
-        render: row => <ListIdentity item={{ ...asMedia(row), name: row.catalog_title || row.name || '' }} helpers={helpers}
-          href={workUrl(row)} javImage={appSettingsStore().value.javImage}
-          watchArtwork={props.items.length >= 50 && typeof IntersectionObserver !== 'undefined' ? observe : undefined} /> },
-        { id: 'people', label: t('catalog:shared.performers'), width: 210, min: 140, render: row => <WorkPeople row={row} /> },
-        ...columns]}
+      columns={tableColumns}
       rowId={workKey} rowLabel={nameOf} selected={selection.ids}
       onSelected={ids => setSelection({ scope: selectionScope, ids })}
       contextOperations={row => [

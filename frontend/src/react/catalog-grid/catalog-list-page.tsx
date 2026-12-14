@@ -41,6 +41,7 @@ import { TableSelectionHeader } from '../components/table-selection-header';
 import { joinList, t } from '../../i18n';
 import { codedText } from '../../core/server-text';
 import { MediaRowActions, useMediaContextMenu } from '../components/media-actions';
+import { useSelectionSet } from '../../application/selection-store';
 import './catalog-list.css';
 
 const features = tableFeatures({ rowSortingFeature, rowSelectionFeature, rowPaginationFeature, columnVisibilityFeature, columnOrderingFeature });
@@ -56,9 +57,11 @@ export function CatalogListPage(props: CatalogGridProps & {
   position: CatalogListPosition;
   setPosition: Dispatch<SetStateAction<CatalogListPosition>>;
 }) {
+  const selected = useSelectionSet(props.selected, 'catalog');
+  const openItem = props.filters?.state === 'trash' ? props.actions.openResource : props.actions.open;
   const context = useMediaContextMenu();
-  const contextProps = (item: MediaItem) => ({ item, actions: props.actions, selected: props.selected.has(item.id),
-    onOpen: props.filters?.state === 'trash' ? props.actions.openResource : props.actions.open });
+  const contextProps = (item: MediaItem) => ({ item, actions: props.actions, selected: selected.has(item.id),
+    onOpen: openItem });
   const preferences = useCatalogTablePreferences();
   const tableTop = useRef<HTMLDivElement>(null);
   const filterHost = props.mode === 'entity' ? '#index' : props.filters?.state === 'trash' ? '#trashFilter' : '#catalogFilter';
@@ -97,8 +100,12 @@ export function CatalogListPage(props: CatalogGridProps & {
   const watchArtwork = useCatalogArtworkWindow();
   const artworkWindow = items.length >= 50 && typeof IntersectionObserver !== 'undefined' ? watchArtwork : undefined;
   const total = Number(result.data?.total || 0);
-  const missing = props.filters?.state === 'trash' ? [] : missingPreviewIds(items, props.layout.javImage);
-  const metered = props.filters?.state === 'trash' ? [] : meteredPreviewIds(items, props.layout.javImage);
+  const { missing, metered } = useMemo(() => (props.filters?.state === 'trash'
+    ? { missing: [] as number[], metered: [] as number[] }
+    : {
+      missing: missingPreviewIds(items, props.layout.javImage),
+      metered: meteredPreviewIds(items, props.layout.javImage),
+    }), [props.filters?.state, items, props.layout.javImage]);
   const [completionReserved] = useState(completionRowRemembered);
   useEffect(() => { if (result.data && !result.isPlaceholderData) rememberCompletionRow(missing.length > 0 || metered.length > 0) },
     [result.data, result.isPlaceholderData, missing.length, metered.length]);
@@ -117,7 +124,10 @@ export function CatalogListPage(props: CatalogGridProps & {
     if (!result.data || result.isPlaceholderData || offset < total || pagination.pageIndex === 0) return;
     setState(now => ({ ...now, pagination: { ...now.pagination, pageIndex: Math.max(0, Math.ceil(total / now.pagination.pageSize) - 1) } }));
   }, [result.data, result.isPlaceholderData, offset, total, pagination.pageIndex]);
-  const rowSelection: RowSelectionState = props.selectMode ? Object.fromEntries([...props.selected].map(id => [String(id), true])) : {};
+  const rowSelection: RowSelectionState = useMemo(
+    () => (props.selectMode ? Object.fromEntries([...selected].map(id => [String(id), true])) : {}),
+    [props.selectMode, selected],
+  );
   const columns = useMemo(() => {
     const helper = createColumnHelper<typeof features, MediaItem>();
     /* 列的先后照 `catalogColumns`，与骨架、「显示列」里的顺序同一份。 */
@@ -130,11 +140,11 @@ export function CatalogListPage(props: CatalogGridProps & {
         cell: ({ row }) => <ListIdentity item={row.original} helpers={props.helpers} javImage={props.layout.javImage}
           disabled={result.isPlaceholderData} watchArtwork={artworkWindow} onOpen={event => {
             if (props.selectMode) props.actions.toggleSelection(row.original.id, event.shiftKey);
-            else (props.filters?.state === 'trash' ? props.actions.openResource : props.actions.open)(row.original, event.currentTarget);
+            else openItem(row.original, event.currentTarget);
           }} /> }),
       helper.display({ id: 'library', header: t('catalog:shared.library'), cell: ({ row }) => <ListLibrary item={row.original} /> }),
       helper.display({ id: 'actions', header: t('catalog:mediaActions.label'), cell: ({ row }) =>
-        <MediaRowActions {...contextProps(row.original)} disabled={result.isPlaceholderData} /> }),
+        <MediaRowActions item={row.original} actions={props.actions} selected={row.getIsSelected()} onOpen={openItem} disabled={result.isPlaceholderData} /> }),
       helper.display({ id: 'people', header: t('catalog:shared.performers'), cell: ({ row }) => <ListPeople item={row.original} selectMode={props.selectMode} openEntity={props.actions.openEntity} openUnowned={props.actions.openUnowned} /> }),
       /* 标签与卡片同一套：关注条目的标签不可点，其余点一下按这个标签筛选。 */
       helper.display({ id: 'tags', header: t('catalog:shared.tags'), cell: ({ row }) => {
@@ -172,7 +182,7 @@ export function CatalogListPage(props: CatalogGridProps & {
       helper.accessor(item => item.release_date, { id: 'release', header: t('catalog:catalogList.releaseDate'), enableSorting: true,
         cell: ({ row }) => row.original.release_date || '—' }),
     ]).sort((a, b) => COLUMN_ORDER.indexOf(a.id!) - COLUMN_ORDER.indexOf(b.id!));
-  }, [props.helpers, props.actions, props.layout, props.selectMode, props.filters?.state, props.selected, result.isPlaceholderData, artworkWindow]);
+  }, [props.helpers, props.actions, props.layout, props.selectMode, openItem, result.isPlaceholderData, artworkWindow]);
   const table = useTable({
     features, columns, data: items, getRowId: item => String(item.id),
     manualSorting: true, manualPagination: true, rowCount: total,
@@ -190,7 +200,7 @@ export function CatalogListPage(props: CatalogGridProps & {
     onRowSelectionChange: updater => {
       const next = typeof updater === 'function' ? updater(rowSelection) : updater;
       for (const item of items) {
-        if (Boolean(next[String(item.id)]) !== props.selected.has(item.id)) props.actions.toggleSelection(item.id, false);
+        if (Boolean(next[String(item.id)]) !== selected.has(item.id)) props.actions.toggleSelection(item.id, false);
       }
     },
   });

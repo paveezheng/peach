@@ -28,6 +28,7 @@ import { spriteGlyph } from '../components/sprite-glyph';
 import { useViewGlide } from '../components/use-view-glide';
 import { radioGroupKeys, radioKey } from '../components/radio-keys';
 import { useMasonryGrid } from '../components/use-masonry-grid';
+import { SELECTION_STORE_SET, setLogicalCardOrder } from '../../application/selection-store';
 import { Segments, Shuffle, SortKeys } from '../entity-filter/entity-filter-page';
 import type { SegmentOption } from '../entity-filter/entity-filter';
 import { checkSummary, FOLLOW_CHECK_URL, FOLLOW_STATUS_URL, sourceIconUrl } from '../follow-manage/follow-manage';
@@ -579,14 +580,21 @@ function Cards({ facets, data, context, props, images, retryKey, checkAction }: 
   const masonry = images && props.photoLayout === 'masonry';
   const wall = images ? { 'data-size': props.photoSize, 'data-layout': props.photoLayout, 'data-images-only': String(props.imagesOnly) } : {};
   const { ref: wallRef, columns: masonryColumns, gap: masonryGap } = useMasonryGrid(masonry);
+  const useStoreSelection = props.selected === SELECTION_STORE_SET;
+  useEffect(() => {
+    const ids = facets.visible.map(group => cardId(group, view));
+    setLogicalCardOrder('follow', ids);
+    return () => { setLogicalCardOrder('follow', []) };
+  }, [facets.visible, view]);
   const renderCard = (group: FollowGroup) => {
     const source = facets.byId.get(group.primary?.source_id as number);
     const siblings = (source?.author_key && facets.authorSources.get(source.author_key)) || [];
     const id = group.primary.id;
+    const pickId = cardId(group, view);
     return (
       <FollowCard key={`${id}:${view.media}`} group={group} authorSources={siblings} media={view.media} retryKey={retryKey}
-        context={context} selected={props.selected.has(cardId(group, view))} selectMode={props.selectMode}
-        busy={write.busy.get(cardId(group, view)) || ''} failure={write.failures.get(cardId(group, view)) || ''}
+        context={context} selectionId={pickId} selected={useStoreSelection ? undefined : props.selected.has(pickId)} selectMode={props.selectMode}
+        busy={write.busy.get(pickId) || ''} failure={write.failures.get(pickId) || ''}
         actions={actions} onStatus={write.status} onSave={write.save} />
     );
   };
