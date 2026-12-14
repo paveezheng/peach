@@ -564,15 +564,22 @@ class FollowStore:
         if not characters:
             return 0
         connection = self._connect()
+        # 先在 SQL 用纯子串快速筛掉不含 tag_types/general 的行，再在 json.loads 前核对目标字符名，
+        # 避免写锁内对全站数万条 metadata_json 逐行反序列化。
         rows = connection.execute(
             "SELECT i.id, i.metadata_json FROM follow_item i"
             " JOIN follow_source s ON s.id=i.source_id WHERE s.provider=?"
-            " AND json_extract(i.metadata_json,'$.tag_types') IS NOT NULL",
+            " AND i.metadata_json LIKE '%\"tag_types\"%'"
+            " AND i.metadata_json LIKE '%\"general\"%'",
             (provider,)).fetchall()
+        char_needles = tuple(f'"{tag}"' for tag in characters)
         changed = 0
+        updates: list[tuple[str, int]] = []
         for item_id, raw in rows:
+            if not raw or not any(needle in raw for needle in char_needles):
+                continue
             try:
-                metadata = json.loads(raw or "{}")
+                metadata = json.loads(raw)
             except ValueError:
                 continue
             types = metadata.get("tag_types") if isinstance(metadata, dict) else None
@@ -582,11 +589,11 @@ class FollowStore:
                         if types.get(tag) == "general"}
             if not promoted:
                 continue
-            connection.execute(
-                "UPDATE follow_item SET metadata_json=? WHERE id=?",
-                (json.dumps({**metadata, "tag_types": {**types, **promoted}},
-                            ensure_ascii=False), item_id))
+            updates.append((json.dumps({**metadata, "tag_types": {**types, **promoted}},
+                                       ensure_ascii=False), item_id))
             changed += 1
+        if updates:
+            connection.executemany("UPDATE follow_item SET metadata_json=? WHERE id=?", updates)
         return changed
 
     def _replace_candidate_profile_links(
@@ -831,9 +838,16 @@ class FollowStore:
         )
 
     @staticmethod
+    def template_lengths(population: tuple[FollowItemRow, ...]):
+        """预计算全库固定导出长度集合，供筛选子集分组复用，避免每次筛选重扫全库。"""
+        return _template_lengths(population)
+
+    @staticmethod
     def group(items: tuple[FollowItemRow, ...],
               authors: dict[int, tuple[str, frozenset[str]]] | None = None,
               population: tuple[FollowItemRow, ...] | None = None,
+              *,
+              template_lengths=None,
               ) -> tuple[ReleaseGroup, ...]:
         """把条目折叠成作品分组。
 
@@ -864,11 +878,16 @@ class FollowStore:
         )
         stripped = _strip_author_names(split_posts, authors or {})
         linked = _hint_linked(stripped)
+        tpl = (
+            template_lengths
+            if template_lengths is not None
+            else _template_lengths(population if population is not None else items)
+        )
         # 连发判据排在出处对齐之后：没有出处的帖子要挂到同批有出处的那组上，得先让
         # 那组共用一个键。
         aligned = _align_reuploads(_align_tag_bursts(_align_by_group_hint(_align_upload_packs(
             _align_title_families(_split_ambiguous_works(stripped, linked), authors))),
-            linked), linked, _template_lengths(population if population is not None else items))
+            linked), linked, tpl)
         primaries = group_duplicates(aligned)
         buckets: dict[int, tuple[FollowItemRow, list[FollowItemRow]]] = {}
         for item, primary in zip(aligned, primaries):

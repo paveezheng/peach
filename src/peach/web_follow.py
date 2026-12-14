@@ -19,8 +19,10 @@ import uuid
 import urllib.parse
 
 from datetime import timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
+from weakref import WeakKeyDictionary
 
 from . import avatar_face, follow_assets, follow_creators, follow_providers, interface_text, wants
 from .follow import FollowSourceError
@@ -48,7 +50,7 @@ from .follow_sources import (
     is_history_end_error, media_content_hash, parse_source_url, resource_links,
 )
 from .follow_store import (
-    FollowStore, ReleaseGroup, normalized_author_name,
+    FollowItemRow, FollowStore, ReleaseGroup, normalized_author_name,
 )
 from .source_browser_login import FOLLOW_BROWSER_LOGIN_SOURCES, cancel_source_browser_login
 from .entities import canonicalize_entity_name, normalize_entity_name, prefer_entity_name
@@ -138,19 +140,29 @@ def _item_all_tags(item) -> list[str]:
     return result
 
 
-def _recorded_tag_type(item, tag: str) -> str:
+_VALID_TAG_TYPES = frozenset({"artist", "character", "copyright", "metadata", "general"})
+
+
+def _recorded_tag_type(item, tag: str, *, _norm_cache: dict[str, str] | None = None) -> str:
     raw = item.metadata.get("tag_types")
     if not isinstance(raw, dict):
         raw = {}
     value = raw.get(tag)
-    if value is None:
+    if value is None and raw:
         key = tag.casefold()
-        value = next((candidate for name, candidate in raw.items()
-                      if html.unescape(str(name)).casefold() == key), None)
+        if _norm_cache is not None:
+            if not _norm_cache:
+                for name, candidate in raw.items():
+                    folded = html.unescape(str(name)).casefold()
+                    _norm_cache.setdefault(folded, candidate)
+            value = _norm_cache.get(key)
+        else:
+            value = next((candidate for name, candidate in raw.items()
+                          if html.unescape(str(name)).casefold() == key), None)
     tag_type = str(value or "").casefold()
-    return tag_type if tag_type in {
-        "artist", "character", "copyright", "metadata", "general"
-    } else 'general' if tag in item.metadata.get('_user_tags', []) else ''
+    return tag_type if tag_type in _VALID_TAG_TYPES else (
+        'general' if tag in item.metadata.get('_user_tags', []) else ''
+    )
 
 
 def _item_tags(item) -> list[str]:
@@ -473,6 +485,10 @@ _WORK_ALIASES = {
 }
 
 
+_MULTI_WS_RE = re.compile(r"\s+")
+
+
+@lru_cache(maxsize=16384)
 def _work_root(tag: str) -> str:
     """题材的规范身份：同一系列的各代、各写法归到同一枚。
 
@@ -483,8 +499,8 @@ def _work_root(tag: str) -> str:
     """
     text = _work_key(tag).split("|", 1)[0]
     text = _TRAILING_QUALIFIERS_RE.sub("", text)
-    text = re.sub(r"\s+", " ", text.replace(":", " ").replace("/", " ")
-                  .replace("'", "").replace("’", "")).strip()
+    text = _MULTI_WS_RE.sub(" ", text.replace(":", " ").replace("/", " ")
+                            .replace("'", "").replace("’", "")).strip()
     if not text:
         return ""
     text = _WORK_ALIASES.get(text, text)
@@ -928,7 +944,9 @@ def cover_alternatives(contract, item_id: int) -> tuple[str, ...]:
     """同一作品其他版本的 Rule34Video 封面；来源地址只在服务端使用。"""
     with _COVER_INDEX_LOCK:
         index = contract.cached_until_changed(
-            "follow-cover-alternatives", lambda: _cover_alternative_index(contract))
+            "follow-cover-alternatives", lambda: _cover_alternative_index(contract),
+            tables=FOLLOW_GROUP_TABLES,
+        )
     return index.get(item_id, ())
 
 
@@ -1430,16 +1448,17 @@ def _author_facets(contract, scope, args) -> dict:
         f"follow-author-facets:{source_id}:{authors[0]}", build, tables=FOLLOW_GROUP_TABLES)
 
 
-def _follow_tag_index(store, items, tag_policy=None, *, evidence=False) -> list[dict]:
+def _follow_tag_index(store, items, tag_policy=None, *, evidence=False, groups=None) -> list[dict]:
     """按发布组汇总全部已分类来源标签，供在线标签索引使用。"""
     rows: dict[str, dict] = {}
     type_rank = TYPE_RANK
     policy = tag_policy or OnlineTagPolicy()
-    for group in store.group(items):
+    for group in (groups if groups is not None else store.group(items)):
         grouped: dict[str, tuple[str, str]] = {}
         for item in (group.primary, *group.variants, *group.duplicates):
+            norm_cache: dict[str, str] = {}
             for tag in _item_all_tags(item):
-                tag_type = _recorded_tag_type(item, tag)
+                tag_type = _recorded_tag_type(item, tag, _norm_cache=norm_cache)
                 if not tag_type:
                     continue
                 key, name, hidden = policy.identity(tag)
@@ -1857,10 +1876,173 @@ def q_follow_suggest(contract, q: str, limit: int = MAX_SUGGESTIONS,
     ]}
 
 
-#: 关注条目、分组与筛选项读到的账本表：条目与来源、作者别名、来源绑定的实体名，以及
-#: 在线标签归类所在的 profile 设置。播放心跳只写 `follow_playback`，不在其中：看片时
-#: 每十秒一次的上报不让这几份整库结果重算。
-FOLLOW_GROUP_TABLES = ("follow_item", "follow_source", "follow_author_alias", "entity", "profile")
+#: 关注条目、分组与筛选项读到的账本表：改用 `follow_item_catalog` 修订号（migration 0062），
+#: 状态切换（`status`）、媒体隐藏（`hidden_media_json`）与图片宽高回写不再击穿整库 JSON 与分组缓存。
+FOLLOW_GROUP_TABLES = ("follow_item_catalog", "follow_source", "follow_author_alias", "entity", "profile")
+FOLLOW_LIVE_TABLES = ("follow_item", "follow_source", "follow_author_alias", "entity", "profile")
+
+#: 每账本实例的轻量图片宽高内存补丁：`(file_id, catalog_rev) -> {item_id: [(media_idx, w, h), ...]}`。
+_DIMS_PATCH_LOCK = threading.Lock()
+_DIMS_PATCHES: WeakKeyDictionary[object, tuple[tuple, dict[int, list[tuple[int | None, int, int]]]]] = WeakKeyDictionary()
+
+
+def _record_dims_patch(contract, learned: list[tuple[int, int | None, int, int]]) -> None:
+    if not learned:
+        return
+    cat_rev = contract.ledger_revision(("follow_item_catalog",))
+    key = (contract.database._file_identity(), cat_rev)
+    with _DIMS_PATCH_LOCK:
+        entry = _DIMS_PATCHES.get(contract.database)
+        if entry is None or entry[0] != key:
+            patches: dict[int, list[tuple[int | None, int, int]]] = {}
+            _DIMS_PATCHES[contract.database] = (key, patches)
+        else:
+            patches = entry[1]
+        for item_id, media_index, width, height in learned:
+            patches.setdefault(item_id, []).append((media_index, width, height))
+
+
+def _dims_patches_for(contract) -> dict[int, list[tuple[int | None, int, int]]]:
+    cat_rev = contract.ledger_revision(("follow_item_catalog",))
+    key = (contract.database._file_identity(), cat_rev)
+    with _DIMS_PATCH_LOCK:
+        entry = _DIMS_PATCHES.get(contract.database)
+        if entry is None or entry[0] != key:
+            return {}
+        return dict(entry[1])
+
+
+def _follow_live_overlay(contract) -> tuple[dict[int, str], dict[int, tuple[str, ...]]]:
+    """轻量读出所有条目的实时状态与隐藏媒体键（~1.5ms，免去重解析 2 万条 metadata JSON 与重分组）。"""
+    def read():
+        statuses: dict[int, str] = {}
+        hidden_map: dict[int, tuple[str, ...]] = {}
+        with contract.database.read_connection() as connection:
+            for item_id, status, hidden_raw in connection.execute(
+                "SELECT id, status, hidden_media_json FROM follow_item"
+            ):
+                iid = int(item_id)
+                statuses[iid] = str(status)
+                if hidden_raw:
+                    try:
+                        parsed = json.loads(hidden_raw)
+                        if isinstance(parsed, list):
+                            keys = tuple(k for k in parsed if isinstance(k, str) and k)
+                            if keys:
+                                hidden_map[iid] = keys
+                    except ValueError:
+                        pass
+        return statuses, hidden_map
+    return contract.cached_until_changed("follow-live-overlay", read, tables=("follow_item",))
+
+
+def _apply_item_overlay(
+    item,
+    live_statuses: dict[int, str],
+    live_hidden: dict[int, tuple[str, ...]],
+    dims_patches: dict[int, list[tuple[int | None, int, int]]],
+):
+    new_status = live_statuses.get(item.id, item.status)
+    new_hidden = live_hidden.get(item.id, ())
+    item_dims = dims_patches.get(item.id)
+    if new_status == item.status and new_hidden == item.hidden_media and not item_dims:
+        return item
+    meta = item.metadata
+    if item_dims:
+        meta = dict(meta)
+        media_copied = False
+        for media_index, width, height in item_dims:
+            if media_index is None:
+                if positive_dims(meta.get("width"), meta.get("height")) is None:
+                    meta["width"] = width
+                    meta["height"] = height
+            else:
+                raw_media = meta.get("media_items")
+                if isinstance(raw_media, list) and 0 <= media_index < len(raw_media):
+                    if not media_copied:
+                        raw_media = list(raw_media)
+                        meta["media_items"] = raw_media
+                        media_copied = True
+                    target = raw_media[media_index]
+                    if isinstance(target, dict) and positive_dims(target.get("width"), target.get("height")) is None:
+                        raw_media[media_index] = {**target, "width": width, "height": height}
+    return FollowItemRow(**{
+        **item.__dict__,
+        "status": new_status,
+        "hidden_media": new_hidden,
+        "metadata": meta,
+    })
+
+
+def _apply_group_overlay(group, live_statuses, live_hidden, dims_patches):
+    if not live_statuses and not live_hidden and not dims_patches:
+        return group
+    primary = _apply_item_overlay(group.primary, live_statuses, live_hidden, dims_patches)
+    variants = tuple(_apply_item_overlay(v, live_statuses, live_hidden, dims_patches) for v in group.variants)
+    duplicates = tuple(_apply_item_overlay(d, live_statuses, live_hidden, dims_patches) for d in group.duplicates)
+    if primary is group.primary and variants == group.variants and duplicates == group.duplicates:
+        return group
+    return ReleaseGroup(group.release_key, primary, duplicates, variants)
+
+
+def _cached_source_chrome(contract):
+    """缓存来源行、别名映射与 O(S^2) 别名建议，避免每次翻页或筛选重复计算。"""
+    def build():
+        with contract.database.read_connection() as connection:
+            store = _store(contract, connection)
+            source_rows = store.sources()
+            alias_map, author_aliases = store.author_aliases()
+            alias_suggestions = _follow_alias_suggestions(source_rows, alias_map)
+            by_author = group_authors(source_rows, alias_map)
+            return source_rows, alias_map, author_aliases, alias_suggestions, by_author
+    return contract.cached_until_changed(
+        "follow-source-chrome", build, tables=("follow_source", "follow_author_alias", "entity"),
+    )
+
+
+def _follow_inverted_index(contract, source_id):
+    """按作者、来源站、标签、题材预建倒排集合与全库 `template_lengths`，把筛选查询从 O(N) 扫表压至亚毫秒。"""
+    def build():
+        with _own_inputs(contract) as own:
+            by_source = {int(row["id"]): row for row in own.sources}
+            items = _browsable_items(contract, source_id)
+            by_author_key: dict[str, set[int]] = {}
+            by_provider: dict[str, set[int]] = {}
+            by_tag: dict[str, set[int]] = {}
+            by_work: dict[str, set[int]] = {}
+            item_pos: dict[int, int] = {}
+            policy = own.tag_policy
+            for pos, item in enumerate(items):
+                iid = item.id
+                item_pos[iid] = pos
+                row = by_source.get(item.source_id)
+                if row is not None:
+                    akey = author_key(row, own.alias_map)
+                    if akey:
+                        by_author_key.setdefault(akey, set()).add(iid)
+                    prov = str(row["provider"] or "")
+                    if prov:
+                        by_provider.setdefault(prov, set()).add(iid)
+                for tag in policy.project(_item_all_tags(item), include_hidden=True):
+                    tk = tag_key(tag)
+                    if tk:
+                        by_tag.setdefault(tk, set()).add(iid)
+                for work_tag in _item_works(item):
+                    wr = _work_root(work_tag)
+                    if wr:
+                        by_work.setdefault(wr, set()).add(iid)
+            tpl = FollowStore.template_lengths(items)
+            return {
+                "by_author": by_author_key,
+                "by_provider": by_provider,
+                "by_tag": by_tag,
+                "by_work": by_work,
+                "item_pos": item_pos,
+                "template_lengths": tpl,
+            }
+    return contract.cached_until_changed(
+        f"follow-inverted:{source_id}", build, tables=FOLLOW_GROUP_TABLES,
+    )
 
 
 class _FollowInputs(NamedTuple):
@@ -1926,11 +2108,7 @@ def _browsable_items(contract, source_id):
 
 
 def _item_groups(contract, source_id) -> dict:
-    """条目 id → 它所在的整组。直达详情查这一份，整库只分一次组，按账本版本缓存。
-
-    组是读时拼的（剥作者名、相似标题），只按库里同键去捞会漏掉别的站上那几份，详情
-    就比列表里的卡片少，所以还是整库分组。
-    """
+    """条目 id → 它所在的整组。直达详情复用规范分组缓存（与 `q_follow` 同源）。"""
     def build():
         with _own_inputs(contract) as inputs:
             by_author = group_authors(inputs.sources, inputs.alias_map)
@@ -1973,38 +2151,70 @@ def _browse_facets(contract, source_id) -> dict:
         f"follow-facets:{source_id}", build, path_version(icon_root / "works"), tables=FOLLOW_GROUP_TABLES)
 
 
-def _rank_groups(population, ordered, by_author, statuses, order):
-    page = tuple(item for item in ordered if not statuses or item.status in statuses)
-    return _sorted_groups(FollowStore.group(page, by_author, population), *order)
+def _rank_groups(population, ordered, by_author, statuses, order, *, live_statuses=None, template_lengths=None):
+    if statuses:
+        if live_statuses is not None:
+            page = tuple(item for item in ordered if live_statuses.get(item.id, item.status) in statuses)
+        else:
+            page = tuple(item for item in ordered if item.status in statuses)
+    else:
+        page = ordered
+    return _sorted_groups(
+        FollowStore.group(page, by_author, population, template_lengths=template_lengths),
+        *order,
+    )
 
 
-def _cached_ranked_groups(contract, source_id, statuses, order):
-    """默认列表与全库分面复用同一份分组。"""
-    sort, direction, _ = order
-    key = f"follow-ranked:{source_id}:{','.join(statuses)}:{sort}:{direction}"
+def _cached_canonical_groups(contract, source_id, statuses):
+    """顺序无关的规范作品分组：按 `(source_id, statuses)` 只分一次组，所有排序含 `sort=rand` 共用。"""
+    key = f"follow-canonical-groups:{source_id}:{','.join(statuses)}"
+    tables = FOLLOW_LIVE_TABLES if statuses else FOLLOW_GROUP_TABLES
 
     def build():
         with _own_inputs(contract) as own:
             by_author = group_authors(own.sources, own.alias_map)
         population = _browsable_items(contract, source_id)
-        return _rank_groups(population, _sorted_items(population, *order), by_author, statuses, order)
+        if statuses:
+            live_statuses, _ = _follow_live_overlay(contract)
+            page = tuple(item for item in population if live_statuses.get(item.id, item.status) in statuses)
+            tpl = _follow_inverted_index(contract, source_id)["template_lengths"]
+            return FollowStore.group(page, by_author, population, template_lengths=tpl)
+        return FollowStore.group(population, by_author)
 
-    return contract.cached_until_changed(key, build, tables=FOLLOW_GROUP_TABLES)
+    return contract.cached_until_changed(key, build, tables=tables)
 
 
-def _page_groups(contract, everything, counted, by_author, *, source_id, statuses, order, window, summary, args):
+def _cached_ranked_groups(contract, source_id, statuses, order):
+    """默认列表与全库分面复用同一份规范分组；`sort=rand` 等排序只重排缓存元组，不重跑 `FollowStore.group()`。"""
+    sort, direction, seed = order
+    if sort == "rand":
+        return _sorted_groups(_cached_canonical_groups(contract, source_id, statuses), sort, direction, seed)
+    key = f"follow-ranked:{source_id}:{','.join(statuses)}:{sort}:{direction}"
+    tables = FOLLOW_LIVE_TABLES if statuses else FOLLOW_GROUP_TABLES
+
+    def build():
+        return _sorted_groups(_cached_canonical_groups(contract, source_id, statuses), sort, direction, 1)
+
+    return contract.cached_until_changed(key, build, tables=tables)
+
+
+def _page_groups(contract, everything, counted, by_author, *, source_id, statuses, order, window, summary, args,
+                 live_statuses=None, template_lengths=None):
     """这一次要回的作品组，以及后面还有没有。管理页的摘要请求不分组。
 
-    无条目筛选且非随机排序时，整批排好的组按账本版本缓存。带作者、来源、标签等筛选的子集与随机排序现算。
+    无条目筛选时（含 `sort=rand`）全部复用规范分组缓存；带筛选时仅对倒排收窄后的子集分组。
     """
     if summary:
         return (), False
-    # 分页在筛选与分组之后：SQL 先分页、前端再筛的话，选个冷门作者会看到一页里
-    # 只剩两三条，得反复点「加载更多」才凑出一屏；按条目切页再分组的话，同一作品
-    # 的几份上传落在相邻两页，页面上就是两张卡。所以整批分组，`limit` 数的是组。
-    cached = order[0] != "rand" and not any(args.get(key) for key in FOLLOW_FILTER_ARGS)
-    ranked = (_cached_ranked_groups(contract, source_id, statuses, order) if cached
-              else _rank_groups(everything, counted, by_author, statuses, order))
+    has_filters = any(args.get(key) for key in FOLLOW_FILTER_ARGS)
+    ranked = (
+        _cached_ranked_groups(contract, source_id, statuses, order)
+        if not has_filters
+        else _rank_groups(
+            everything, counted, by_author, statuses, order,
+            live_statuses=live_statuses, template_lengths=template_lengths,
+        )
+    )
     offset, limit = window
     return ranked[offset:offset + limit], len(ranked) > offset + limit
 
@@ -2082,6 +2292,49 @@ def _follow_matcher(args, by_source, alias_map, tag_policy=None):
     return _matches
 
 
+def _filter_follow_duration_and_words(items, args):
+    dur_min, dur_max = _duration_arg(args.get("dur_min")), _duration_arg(args.get("dur_max"))
+    raw_q = args.get("q")
+    if not items or not (dur_min or dur_max or raw_q):
+        return items
+    has_words = _word_matcher(raw_q)
+    return tuple(
+        item for item in items
+        if has_words(item)
+        and (not (dur_min or dur_max)
+             or ((secs := float(item.duration or 0)) > 0
+                 and secs >= dur_min and not (dur_max and secs > dur_max)))
+    )
+
+
+def _narrow_follow_items(contract, source_id: int | None, everything, args, tag_policy):
+    """按倒排索引先交集收敛 author/provider/tag/work，再对剩余子集应用时长与关键词筛选。"""
+    inv = _follow_inverted_index(contract, source_id)
+    cand_ids: set[int] | None = None
+    if authors := frozenset(_csv_values(args.get("author"))):
+        cand_ids = set().union(*(inv["by_author"].get(a, ()) for a in authors))
+    if providers := frozenset(_csv_values(args.get("provider"))):
+        pset = set().union(*(inv["by_provider"].get(p, ()) for p in providers))
+        cand_ids = pset if cand_ids is None else (cand_ids & pset)
+    for tag in _csv_values(args.get("tag")):
+        tset = inv["by_tag"].get(tag_key(tag_policy.query_name(tag)), set())
+        cand_ids = set(tset) if cand_ids is None else (cand_ids & tset)
+        if not cand_ids:
+            break
+    wanted_works = frozenset(_work_root(value) for value in _csv_values(args.get("work")))
+    if wanted_works and (cand_ids is None or cand_ids):
+        wset = set().union(*(inv["by_work"].get(wr, ()) for wr in wanted_works))
+        cand_ids = wset if cand_ids is None else (cand_ids & wset)
+    if cand_ids is None:
+        narrowed = everything
+    elif not cand_ids:
+        narrowed = ()
+    else:
+        pos_map = inv["item_pos"]
+        narrowed = tuple(everything[pos] for pos in sorted(pos_map[iid] for iid in cand_ids if iid in pos_map))
+    return _filter_follow_duration_and_words(narrowed, args), inv["template_lengths"]
+
+
 def q_follow(contract, args) -> dict:
     statuses = tuple(
         value for value in str(args.get("status") or "").split(",") if value in _STATUSES
@@ -2112,47 +2365,46 @@ def q_follow(contract, args) -> dict:
         if credential_store.load(provider) is not None
     )
     with contract.database.read_connection() as connection:
-        inputs = _follow_inputs(contract, connection)
-        source_rows, alias_map, author_aliases, tag_policy = (
-            inputs.sources, inputs.alias_map, inputs.author_aliases, inputs.tag_policy)
+        source_rows, alias_map, author_aliases, alias_suggestions, by_author = _cached_source_chrome(contract)
+        tag_policy = OnlineTagPolicy(connection)
         sources = [_source_payload(row, alias_map) for row in source_rows]
         _attach_source_portraits(contract, sources)
-        alias_suggestions = _follow_alias_suggestions(source_rows, alias_map)
-        # 作者、来源和标签都不是库里的列：author_key 要经实体绑定、来源 metadata 和
-        # 别名映射推导，tags 要从条目 metadata JSON 解析再去噪。在 SQL 里重写这两套
-        # 推导等于把同一个语义实现两遍，迟早漂移。所以整库取回来在 Python 里筛——
-        # 实测 3054 条连 metadata 解析一起 15ms，不值得为它另设一套索引。
-        by_source = {int(row["id"]): row for row in source_rows}
-        _matches = _follow_matcher(args, by_source, alias_map, tag_policy)
-
-        # 全部条目和筛选项只随账本与来源参数变，与筛选、排序、分页无关，按账本版本号
-        # 缓存：一次请求省下解析上万条 metadata 与整库分组的好几秒。
-        by_author = group_authors(source_rows, alias_map)
+        live_statuses, live_hidden = _follow_live_overlay(contract)
+        dims_patches = _dims_patches_for(contract)
         # 翻卡与封面计数要知道组里哪几张是同一个画面，判据与缓存见 `follow_faces`。
         faces = getattr(contract, "follow_faces", None)
 
         def payload(group):
-            return annotate_group(_group_payload(group, credential_providers, tag_policy), faces,
-                                  _content_hashes(group))
+            overlaid = _apply_group_overlay(group, live_statuses, live_hidden, dims_patches)
+            return annotate_group(_group_payload(overlaid, credential_providers, tag_policy), faces,
+                                  _content_hashes(overlaid))
 
         if item_id is not None:
             return _item_page(_item_groups(contract, source_id).get(item_id),
                               payload, sources, author_aliases)
         everything = _browsable_items(contract, source_id)
-        counted = _sorted_items(
-            tuple(item for item in everything if _matches(item)), sort, direction, seed)
+        has_filters = any(args.get(key) for key in FOLLOW_FILTER_ARGS)
+        if not has_filters:
+            matched_items, template_lengths = everything, None
+        else:
+            matched_items, template_lengths = _narrow_follow_items(
+                contract, source_id, everything, args, tag_policy,
+            )
+
+        counted = (
+            _sorted_items(matched_items, sort, direction, seed)
+            if has_filters else matched_items
+        )
         ranked, has_more = _page_groups(
             contract, everything, counted, by_author, source_id=source_id, statuses=statuses,
-            order=(sort, direction, seed), window=(offset, limit), summary=summary, args=args)
+            order=(sort, direction, seed), window=(offset, limit), summary=summary, args=args,
+            live_statuses=live_statuses, template_lengths=template_lengths,
+        )
         groups = [payload(group) for group in ranked]
         facet_args = _page_facets(contract, args, (source_id, summary), offset)
-        # counts 与列表同源，两边都从 `counted` 出发：筛选怎么变，数字就怎么变，
-        # 扣减逻辑也只写一份。写成一句全库 SQL 再逐条减掉被隐藏的 rule34video 和
-        # 无资源的 f95zone 的话，同一套排除规则要维护两份，而且它不看作者、来源和
-        # 标签筛选，筛选一换就是列表变了、药丸上的数字纹丝不动。
         counts: dict[str, int] = {}
         for item in counted:
-            status = str(item.status)
+            status = live_statuses.get(item.id, str(item.status))
             counts[status] = counts.get(status, 0) + 1
     suggestions = _suggestions(contract, sources)
     return {
@@ -2181,28 +2433,29 @@ MAX_SUGGESTIONS = 12
 
 
 def _suggestions(contract, sources) -> list[dict]:
-    """「猜你喜欢」取**浏览历史口味分析**产出的创作者候选，按访问次数排序。
+    """「猜你喜欢」取**浏览历史口味分析**产出的创作者候选，按访问次数排序。"""
+    followed = tuple(sorted({str(row["label"]).casefold() for row in sources}))
+    taste_root = contract.taste_history_root
+    try:
+        root_mtime = taste_root.stat().st_mtime_ns
+    except OSError:
+        root_mtime = None
 
-    之前两次都取错了源，记下来免得再犯：`facets.creators` 是「他有谁的文件」，
-    `location='online'` 的资产是「他关注过谁」，两者都不是「他常搜谁」。真正的信号是
-    `scripts/taste_history.py` 从 Chrome/Safari/Zen/Google Takeout 的历史里分析出来的
-    `taste-creator-candidates-*.csv`——用户举的两个名字在那里分别排第 1 和第 3
-    （`lazyprocrastinator` 28 次、`ffxivinitiala` 13 次）。
+    def compute():
+        followed_set = set(followed)
+        picked = []
+        for row in read_creator_candidates(taste_root, limit=MAX_SUGGESTIONS * 4):
+            name = row["name"]
+            if name.casefold() in followed_set:
+                continue
+            picked.append({"name": name, "visits": row["visits"], "origin": row["sources"]})
+            if len(picked) >= MAX_SUGGESTIONS:
+                break
+        return picked
 
-    分析没跑过就没有建议，不拿别的数据顶替。
-    """
-    followed = {str(row["label"]).casefold() for row in sources}
-    picked = []
-    for row in read_creator_candidates(contract.taste_history_root,
-                                       limit=MAX_SUGGESTIONS * 4):
-        name = row["name"]
-        if name.casefold() in followed:
-            continue
-        picked.append({"name": name, "visits": row["visits"],
-                       "origin": row["sources"]})
-        if len(picked) >= MAX_SUGGESTIONS:
-            break
-    return picked
+    return contract.cached(
+        "follow-taste-suggestions", compute, version=(followed, str(taste_root), root_mtime),
+    )
 
 
 def _write_item_ids(body) -> list[int]:
@@ -2286,7 +2539,6 @@ def w_follow_media_hide(contract, body) -> dict:
         if not key:
             raise ValueError("this media has no stable identity to hide by")
         hidden_keys = store.set_media_hidden(item_id, key, hidden)
-    contract.cache_bust()
     return {"ok": True, "item": item_id, "hidden_media": list(hidden_keys)}
 
 
@@ -2298,32 +2550,40 @@ IMAGE_DIMS_BATCH_LIMIT = 200
 def w_follow_image_dims(contract, body) -> dict:
     """界面把加载完的图片固有宽高回写给还没有尺寸的条目。
 
-    连接器不给尺寸的来源（归档站、论坛附件）第一次只能按无尺寸占位；浏览器一旦
-    把图读出来就知道 naturalWidth/naturalHeight，回写之后下一次渲染就能预留比例。
-    只补空缺，已有尺寸的条目一律不动；条目不存在、媒体序号不在清单里也只是
-    不计数，不报错——卡片可能是上一轮渲染留下的。
+    在写事务内打上 `follow_dims_only` 标记，保持 `follow_item_catalog` 修订号不动，
+    并同步记录内存补丁，彻底避免滚动加载图片时触发整库 2 万条关注缓存雪崩。
     """
     entries = body.get("entries")
     if not isinstance(entries, list):
         raise UserValueError("api.follow.entriesNotList")
     if len(entries) > IMAGE_DIMS_BATCH_LIMIT:
         raise UserValueError("api.follow.imageDimsBatchLimit", {"limit": IMAGE_DIMS_BATCH_LIMIT})
-    learned = 0
+    learned_rows: list[tuple[int, int | None, int, int]] = []
     with contract.database.write_transaction() as connection:
-        store = _store(contract, connection)
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise UserValueError("api.follow.entryNotObject")
-            dims = positive_dims(entry.get("width"), entry.get("height"))
-            if dims is None:
-                raise UserValueError("api.follow.invalidImageDims")
-            media = entry.get("media")
-            index = int(media) if media is not None else None
-            if store.set_image_dims(int(entry["item"]), *dims, media_index=index):
-                learned += 1
-    if learned:
-        contract.cache_bust()
-    return {"ok": True, "learned": learned}
+        has_state = connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_trigger_state'"
+        ).fetchone() is not None
+        if has_state:
+            connection.execute("INSERT OR IGNORE INTO ledger_trigger_state(key) VALUES('follow_dims_only')")
+        try:
+            store = _store(contract, connection)
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise UserValueError("api.follow.entryNotObject")
+                dims = positive_dims(entry.get("width"), entry.get("height"))
+                if dims is None:
+                    raise UserValueError("api.follow.invalidImageDims")
+                media = entry.get("media")
+                index = int(media) if media is not None else None
+                item_id = int(entry["item"])
+                if store.set_image_dims(item_id, *dims, media_index=index):
+                    learned_rows.append((item_id, index, dims[0], dims[1]))
+        finally:
+            if has_state:
+                connection.execute("DELETE FROM ledger_trigger_state WHERE key='follow_dims_only'")
+    if learned_rows:
+        _record_dims_patch(contract, learned_rows)
+    return {"ok": True, "learned": len(learned_rows)}
 
 
 def w_follow_play(contract, body) -> dict:

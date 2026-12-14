@@ -670,8 +670,67 @@ class FollowContractTests(unittest.TestCase):
             self.assertEqual(len(grouped), settled)
             self._post("/api/follow/status", {"item": item, "to": "ignored"})
             relisted = self._get(limit="1")
+            # 仅状态变更走轻量实时叠层，不重跑整库 FollowStore.group()；
+            self.assertEqual(len(grouped), settled)
+            self.assertEqual(relisted["counts"]["ignored"], 1)
+            # 结构性编目修改（如改标题）仍推进 follow_item_catalog 修订号并触发重分组。
+            with self.contract.database.write_transaction() as connection:
+                connection.execute("UPDATE follow_item SET title='Renamed Work' WHERE id=?", (item,))
+            self._get(limit="1")
         self.assertGreater(len(grouped), settled)
-        self.assertEqual(relisted["counts"]["ignored"], 1)
+
+    def test_follow_image_dims_and_rand_sort_and_inverted_filters_avoid_regroup(self):
+        self._seed(candidates=(
+            FollowCandidate(
+                provider="rule34xxx", external_id="d1", title="Work Alpha",
+                url="https://rule34.xxx/index.php?page=post&s=view&id=1",
+                media_url="https://img.test/1.jpg", thumb_url="https://img.test/1.jpg",
+                extra={"media": [{"kind": "image", "url": "https://img.test/1.jpg"}],
+                       "tags": "final_fantasy_vii tifa_lockhart solo",
+                       "tag_types": {"final_fantasy_vii": "copyright", "tifa_lockhart": "character", "solo": "general"}},
+            ),
+            FollowCandidate(
+                provider="rule34xxx", external_id="d2", title="Work Beta",
+                url="https://rule34.xxx/index.php?page=post&s=view&id=2",
+                media_url="https://img.test/2.jpg", thumb_url="https://img.test/2.jpg",
+                extra={"media": [{"kind": "image", "url": "https://img.test/2.jpg"}],
+                       "tags": "genshin_impact solo",
+                       "tag_types": {"genshin_impact": "copyright", "solo": "general"}},
+            ),
+        ), provider="rule34xxx", ref="multi_work")
+
+        grouped = []
+        original = FollowStore.group
+
+        def counted(*args, **kwargs):
+            grouped.append(len(args[0]))
+            return original(*args, **kwargs)
+
+        with mock.patch.object(FollowStore, "group", side_effect=counted):
+            first = self._get(limit="10")
+            item_id = first["groups"][0]["primary"]["id"]
+            settled = len(grouped)
+            # 随机排序复用同一份规范分组缓存，不触发重分组。
+            rand_res = self._get(sort="rand", seed="12345", limit="10")
+            self.assertEqual(len(grouped), settled)
+            self.assertEqual(len(rand_res["groups"]), 2)
+            # 回填图片尺寸走 follow_dims_only + 内存叠层，不推进 follow_item_catalog，不触发重分组，且立刻生效。
+            with self.contract.database.read_connection() as c:
+                before_cat = c.execute("SELECT n FROM ledger_revision WHERE tbl='follow_item_catalog'").fetchone()[0]
+            self._post("/api/follow/image-dims", {"entries": [{"item": item_id, "width": 1600, "height": 900}]})
+            with self.contract.database.read_connection() as c:
+                after_cat = c.execute("SELECT n FROM ledger_revision WHERE tbl='follow_item_catalog'").fetchone()[0]
+            self.assertEqual(after_cat, before_cat)
+            after = self._get(limit="10")
+            self.assertEqual(len(grouped), settled)
+            matched_group = next(g for g in after["groups"] if g["primary"]["id"] == item_id)
+            self.assertEqual(matched_group["primary"]["width"], 1600)
+            self.assertEqual(matched_group["primary"]["height"], 900)
+            # 倒排索引筛选 work / tag / provider 精确命中。
+            by_work = self._get(work="final_fantasy_vii")
+            self.assertEqual([g["primary"]["title"] for g in by_work["groups"]], ["Work Alpha"])
+            by_tag = self._get(tag="solo")
+            self.assertEqual(len(by_tag["groups"]), 2)
 
     def test_feed_never_exposes_the_raw_media_url(self):
         # 界面只需要知道有没有媒体；直链是来源层的事，不进公共 JSON。
