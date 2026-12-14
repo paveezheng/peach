@@ -1020,15 +1020,48 @@ class ScanBatchingAndIdentityIndexTests(_ScanCase):
                 "7": {
                     "id": 7,
                     "location": "local",
-                    "path": r"R:\media\OLD.mp4",
-                    "native": str(self.media / "OLD.mp4"),
+                    "path": r"R:\media\OLD-1.mp4",
+                    "native": str(self.media / "OLD-1.mp4"),
                     "identity": [1, 2, 3, 4, 5],
-                }
+                },
+                "8": {
+                    "id": 8,
+                    "location": "local",
+                    "path": r"R:\media\OLD-2.mp4",
+                    "native": str(self.media / "OLD-2.mp4"),
+                    "identity": [1, 3, 3, 4, 5],
+                },
             }),
             encoding="utf-8",
         )
         loaded = file_identity.FileIdentityIndex(self.db)
-        self.assertEqual(loaded.rows["7"]["path"], r"R:\media\OLD.mp4")
+        self.assertEqual(loaded.rows["7"]["path"], r"R:\media\OLD-1.mp4")
+        self.assertEqual(loaded.rows["8"]["path"], r"R:\media\OLD-2.mp4")
+
+        # 新增 1 条记录并保存后，所有旧 JSON 行与新行都应完整迁入 SQLite，不能丢弃旧行。
+        new_file = self.media / "NEW-9.mp4"
+        new_file.write_bytes(b"new-video")
+        loaded.observe(None, "local", r"R:\media\NEW-9.mp4", new_file, new_file.stat(), asset_id=9)
+        loaded.save()
+        self.assertTrue(loaded.db_path.is_file())
+        self.assertFalse(loaded._needs_full_migration)
+
+        reloaded = file_identity.FileIdentityIndex(self.db)
+        self.assertEqual(set(reloaded.rows), {"7", "8", "9"})
+        self.assertEqual(reloaded.rows["7"]["path"], r"R:\media\OLD-1.mp4")
+        self.assertEqual(reloaded.rows["8"]["path"], r"R:\media\OLD-2.mp4")
+        self.assertEqual(reloaded.rows["9"]["path"], r"R:\media\NEW-9.mp4")
+        self.assertIn("7", reloaded.identities[(1, 2, 3, 4, 5)])
+        self.assertIn("8", reloaded.identities[(1, 3, 3, 4, 5)])
+
+        # 迁移完成后的后续增量保存仍只写脏行，且全部历史行保留。
+        extra = self.media / "NEW-10.mp4"
+        extra.write_bytes(b"extra")
+        reloaded.observe(None, "local", r"R:\media\NEW-10.mp4", extra, extra.stat(), asset_id=10)
+        self.assertEqual(set(reloaded.dirty), {"10"})
+        reloaded.save()
+        final = file_identity.FileIdentityIndex(self.db)
+        self.assertEqual(set(final.rows), {"7", "8", "9", "10"})
 
 
 if __name__ == "__main__":

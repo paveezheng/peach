@@ -49,6 +49,7 @@ class FileIdentityIndex:
         state_dir = state_for(Path(db)).parent
         self.path = state_dir / 'local-file-identities.json'
         self.db_path = state_dir / 'local-file-identities.sqlite'
+        self._needs_full_migration = False
         self.rows = self._read()
         self.dirty = {}
         self.identities = {}
@@ -88,11 +89,14 @@ class FileIdentityIndex:
                             native=native,
                             identity=identity,
                         )
-                return rows
+                if rows:
+                    return rows
             except (sqlite3.Error, ValueError):
                 rows = {}
         legacy = self._read_legacy_json()
         if legacy:
+            # 首次从旧版 JSON 迁入 SQLite：下次 save() 时整批落库，避免首条脏行创建 SQLite 后丢弃其余旧行。
+            self._needs_full_migration = True
             return legacy
         return rows
 
@@ -138,11 +142,12 @@ class FileIdentityIndex:
                 self.identities.setdefault(tuple(identity), {})[key] = value
 
     def save(self):
-        if not self.dirty:
+        if not self.dirty and not self._needs_full_migration:
             return
+        to_write = self.rows if self._needs_full_migration else self.dirty
         payload = [
-            (key, row['location'], row['path'], row['native'], json.dumps(row['identity']))
-            for key, row in self.dirty.items()
+            (str(key), row['location'], row['path'], row['native'], json.dumps(row['identity']))
+            for key, row in to_write.items()
         ]
         with closing(self._connect()) as conn, conn:
             conn.executemany(
@@ -151,3 +156,4 @@ class FileIdentityIndex:
                 payload,
             )
         self.dirty.clear()
+        self._needs_full_migration = False
