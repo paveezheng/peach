@@ -309,7 +309,8 @@ body[data-density="dense"] .peach-react [data-media-card][data-variant="short"] 
   height: 100%;
   object-fit: contain;
 }
-.peach-react [data-media-pic] > video { background: #000; opacity: 0; transition: opacity .2s; }
+.peach-react [data-media-pic] > :is(video, img.ui-hvframes) { background: #000; }
+.peach-react [data-media-pic] > video { opacity: 0; transition: opacity .2s; }
 .peach-react [data-media-pic] > video[data-playing] { opacity: 1; }
 /* 竖屏格一律 9:16（`media-card.tsx` 的 `PORTRAIT_RATIO`），而九宫格切出来的视频海报是 480×850～876，
  * 比例差 0.5%～3%。contain 会沿短的那一轴留下 0.5–3px 的黑底，落点又随竖屏带插在哪一行而带小数，

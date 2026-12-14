@@ -131,8 +131,8 @@ if(topBar){
   effects.own(()=>document.documentElement.removeAttribute('data-top-focus'));
 }
 
-/* 同步 `html[data-selection-dock-open]`：覆盖全部 React 页面挂载的 `[data-selection-dock]`，
-   替代 `styles.css` 中昂贵的 `.peach-react:has([data-selection-dock])` 与 `html[style*="--selection-dock-space"]`。 */
+/* 同步 `html[data-selection-dock-open]`：配合 `selection-dock.tsx` 写入的 `--selection-dock-space`
+   与现有过滤后的 DOM 观察器，替代 `styles.css` 中的 `.peach-react:has([data-selection-dock])` 与 `html[style*="--selection-dock-space"]`。 */
 const syncSelectionDockOpen=()=>{
   const open=Boolean(document.querySelector('[data-selection-dock]')||document.documentElement.style.getPropertyValue('--selection-dock-space'));
   if(document.documentElement.hasAttribute('data-selection-dock-open')!==open){
@@ -145,16 +145,6 @@ const scheduleSelectionDockOpen=()=>{
   dockOpenQueued=true;
   queueMicrotask(()=>{dockOpenQueued=false;if(effects.isActive)syncSelectionDockOpen()});
 };
-effects.mutation(records=>{
-  for(const record of records){
-    for(const node of [...record.addedNodes,...record.removedNodes]){
-      if(node instanceof Element&&(node.hasAttribute('data-selection-dock')||node.querySelector('[data-selection-dock]'))){
-        scheduleSelectionDockOpen();
-        return;
-      }
-    }
-  }
-}).observe(document.body,{childList:true,subtree:true});
 effects.mutation(scheduleSelectionDockOpen).observe(document.documentElement,{attributes:true,attributeFilter:['style']});
 syncSelectionDockOpen();
 effects.own(()=>document.documentElement.removeAttribute('data-selection-dock-open'));
@@ -177,9 +167,9 @@ if(/Chrome|Chromium|Edg\//.test(navigator.userAgent)){
   const svg=document.createElementNS(ns,'svg');svg.setAttribute('width','0');svg.setAttribute('height','0');svg.setAttribute('aria-hidden','true');svg.style.position='fixed';svg.style.pointerEvents='none';
   const defs=document.createElementNS(ns,'defs');svg.append(defs);document.body.append(svg);
   const panes='.board-filter-frame,.top>.ib,[data-sidebar-drawer],.reviewcontrols,.reviewgroupbar,[data-glass-pane]';
-  const inlineOptics='[data-shortcuts-categories]';
+  const inlineOptics='[data-settings-nav],[data-shortcuts-categories]';
   const singleOptics='.top>.ib';
-  const driftAutoPanes='[data-settings-nav],[data-shortcuts-sidebar],.reviewcontrols,.reviewgroupbar';
+  const driftAutoPanes='[data-shortcuts-sidebar],.reviewcontrols,.reviewgroupbar';
   const BLEED_STRIPS='[data-catalog-tier],[data-shorts-strip],[data-shorts-row],.feednewrow';
   const BLUR_OUTSET_PX=42;
   const reducedMedia=typeof matchMedia==='function'
@@ -573,6 +563,7 @@ if(/Chrome|Chromium|Edg\//.test(navigator.userAgent)){
       if(!node.isConnected||!node.matches(panes)){entry.restore();attached.delete(node)}
     }
     document.querySelectorAll(panes).forEach(attach);
+    syncSelectionDockOpen();
     syncBleedStrips();
     applyDrawerBackdropMode();
   };
@@ -610,7 +601,7 @@ if(/Chrome|Chromium|Edg\//.test(navigator.userAgent)){
   };
   const skipMutationTarget=target=>target instanceof Element&&!!target.closest('#toasts,[data-media-grid]');
   effects.mutation(records=>{
-    let needSync=false,needBleed=false;
+    let needSync=false,needBleed=false,needDock=false;
     for(const record of records){
       if(skipMutationTarget(record.target))continue;
       if(record.target===document.getElementById('main'))needBleed=true;
@@ -618,12 +609,16 @@ if(/Chrome|Chromium|Edg\//.test(navigator.userAgent)){
         if(!(node instanceof Element))continue;
         if(!needSync&&(node.matches(panes)||node.querySelector(panes)))needSync=true;
         if(!needBleed&&(node.matches(BLEED_STRIPS)||node.querySelector(BLEED_STRIPS)))needBleed=true;
-        if(needSync&&needBleed)break;
+        if(!needDock&&(node.hasAttribute('data-selection-dock')||node.querySelector('[data-selection-dock]')))needDock=true;
+        if(needSync&&needBleed&&needDock)break;
       }
-      if(needSync&&needBleed)break;
+      if(needSync&&needBleed&&needDock)break;
     }
     if(needSync)scheduleSync();
-    else if(needBleed)syncBleedStrips();
+    else{
+      if(needBleed)syncBleedStrips();
+      if(needDock)scheduleSelectionDockOpen();
+    }
   }).observe(document.body,{childList:true,subtree:true});sync();
 }
 

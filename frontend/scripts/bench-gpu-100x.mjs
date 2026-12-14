@@ -413,7 +413,7 @@ const report = {
   G5_drawer_and_glass: {
     solidBypassSavings: '100% (0 backdrop RenderPasses)',
     edge42pxSavings: `${((1 - 42 / 260) * 100).toFixed(1)}% (${(260 / 42).toFixed(2)}x fill-rate & VRAM)`,
-    inlineOpticsPanes: '5 -> 1 (mobile strip only)',
+    inlineOpticsPanes: '5 -> 2 (scroll-container navs only)',
   },
   G7_baked_theme_mask_256: {
     perFrame67FramesMs: Number(g7Frames67Ms.toFixed(1)),

@@ -833,6 +833,7 @@ body :is(.board-filter-frame.board-filter-frame.board-filter-frame.board-is-stuc
   -webkit-backdrop-filter:var(--glass-edge-optic,var(--glass-optic,blur(14px)) saturate(160%) var(--glass-lume))}
 [data-sidebar-drawer][data-optic-surface="sibling"]:is([data-drawer-backdrop="solid"],[data-drawer-backdrop="edge"])>[data-glass-refract]{
   backdrop-filter:none;-webkit-backdrop-filter:none}
+@media(max-width:760px){[data-shortcuts-sidebar]>:is([data-glass-backdrop],[data-glass-refract],[data-glass-drift]){display:none!important}}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
   body :is([data-settings-nav],[data-settings-nav]>[data-settings-glide],[data-shortcuts-categories]){backdrop-filter:none;-webkit-backdrop-filter:none}
   body .peach-react :is([data-review-filter],[data-filter-glass],[data-selection-dock]),

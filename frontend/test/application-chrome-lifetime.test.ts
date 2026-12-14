@@ -111,6 +111,7 @@ it('Chromium 光学玻璃走兄弟合成与单叶圆钮、共享滤镜池、响�
     '</header>',
     '<aside id="drawer" data-sidebar-drawer><div id="drawerScroll"><div data-sidebar-head></div></div></aside>',
     '<nav data-settings-nav data-glass-pane></nav>',
+    '<aside data-shortcuts-sidebar data-glass-pane></aside>',
     '<main id="main"></main>',
   ].join('');
   const setBox = (el: HTMLElement, w: number, h: number) => {
@@ -121,7 +122,8 @@ it('Chromium 光学玻璃走兄弟合成与单叶圆钮、共享滤镜池、响�
   const btnB = document.getElementById('btnB')!;
   const drawer = document.getElementById('drawer')!;
   const settingsNav = document.querySelector<HTMLElement>('[data-settings-nav]')!;
-  setBox(btnA, 40, 40); setBox(btnB, 40, 40); setBox(drawer, 260, 800); setBox(settingsNav, 220, 500);
+  const shortcutsSidebar = document.querySelector<HTMLElement>('[data-shortcuts-sidebar]')!;
+  setBox(btnA, 40, 40); setBox(btnB, 40, 40); setBox(drawer, 260, 800); setBox(settingsNav, 220, 500); setBox(shortcutsSidebar, 274, 520);
 
   const effects = await import('../src/application/effects');
   effects.renewApplicationEffects();
@@ -148,13 +150,14 @@ it('Chromium 光学玻璃走兄弟合成与单叶圆钮、共享滤镜池、响�
   expect(drawerRefract.dataset.active).toBe('true');
   expect(drawerRefract.style.getPropertyValue('--glass-refract')).toMatch(/^url\("#peach-optic-\d+"\)$/);
 
-  // 设置导航迁至兄弟合成模式并自动挂载 GPU 漂移层，不再留在主线程内联滤镜上。
-  expect(settingsNav.dataset.opticSurface).toBe('sibling');
-  expect(settingsNav.style.getPropertyValue('--glass-optic')).toBe('blur(14px)');
-  expect(settingsNav.querySelector(':scope > [data-glass-backdrop]')?.getAttribute('data-active')).toBe('true');
-  expect(settingsNav.querySelector<HTMLElement>(':scope > [data-glass-refract]')?.style.getPropertyValue('--glass-refract')).toMatch(/^url\("#peach-optic-\d+"\)$/);
-  expect(settingsNav.querySelector(':scope > [data-glass-drift]')).not.toBeNull();
-  expect(document.querySelectorAll('defs > filter').length).toBe(3);
+  // 自身为滚动容器的设置导航保留内联滤镜（避免绝对定位玻璃随内容滚走）；非滚动的收藏侧栏走兄弟合成 + GPU 漂移层。
+  expect(settingsNav.style.getPropertyValue('--glass-optic')).toMatch(/^blur\(14px\) url\("#peach-optic-\d+"\)$/);
+  expect(settingsNav.querySelector(':scope > [data-glass-drift]')).toBeNull();
+  expect(shortcutsSidebar.dataset.opticSurface).toBe('sibling');
+  expect(shortcutsSidebar.querySelector(':scope > [data-glass-backdrop]')?.getAttribute('data-active')).toBe('true');
+  expect(shortcutsSidebar.querySelector<HTMLElement>(':scope > [data-glass-refract]')?.style.getPropertyValue('--glass-refract')).toMatch(/^url\("#peach-optic-\d+"\)$/);
+  expect(shortcutsSidebar.querySelector(':scope > [data-glass-drift]')).not.toBeNull();
+  expect(document.querySelectorAll('defs > filter').length).toBe(4);
 
   // 回归：侧栏收起过渡最后一帧 RO 排队的 fallback rAF 绝不能在 transitionend 补画后抹掉终态 60px 贴图。
   const runEvent = new Event('transitionrun', { bubbles: true });
@@ -194,12 +197,12 @@ it('Chromium 光学玻璃走兄弟合成与单叶圆钮、共享滤镜池、响�
   expect(drawerBackdrop.dataset.active).toBe('true');
   expect(refractA.dataset.active).toBe('true');
   expect(drawerRefract.dataset.active).toBe('true');
-  expect(document.querySelectorAll('defs > filter').length).toBe(3);
+  expect(document.querySelectorAll('defs > filter').length).toBe(4);
 
   effects.applicationEffects.dispose();
   expect(drawer.querySelector(':scope > [data-glass-backdrop]')).toBeNull();
   expect(drawer.querySelector(':scope > [data-glass-refract]')).toBeNull();
-  expect(settingsNav.querySelector(':scope > [data-glass-drift]')).toBeNull();
+  expect(shortcutsSidebar.querySelector(':scope > [data-glass-drift]')).toBeNull();
   expect(drawer.dataset.opticSurface).toBeUndefined();
   expect(drawer.dataset.drawerBackdrop).toBeUndefined();
   expect(refractA.dataset.active).toBeUndefined();

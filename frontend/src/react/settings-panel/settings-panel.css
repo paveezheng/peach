@@ -158,7 +158,6 @@
 :is([data-settings-panel] [data-settings-card][data-settings-card]>[data-settings-nav]>[data-settings-glide],.peach-react [data-shortcuts-categories]>[data-shortcuts-glide]){border-radius:var(--radius-2lg)}
 /* 外沿由卡片的圆角边框统一绘制。玻璃导航只在与内容相邻的一边画分隔线。 */
 [data-settings-panel] [data-settings-card][data-settings-card][data-settings-card]>[data-settings-nav]{clip-path:inset(0);box-shadow:var(--settings-nav-divider,inset -1px 0 0 var(--glass-low))}
-[data-settings-panel] [data-settings-card][data-settings-card][data-settings-card]>[data-settings-nav][data-optic-surface="sibling"]{clip-path:none;overflow-x:hidden;z-index:0;isolation:auto;background:none;backdrop-filter:none;animation:none;box-shadow:var(--settings-nav-divider,inset -1px 0 0 var(--glass-low))}
 /* 标题和下面那一组之间留 24px：这一栏没有分隔线也不吸顶，标题与内容之间只剩这一段
    留白在说「上面那行是这一页的名字」。12px 和组内两行之间的间距是同一个量级，读下来
    标题像是第一行设置。 */
@@ -187,7 +186,6 @@
 @media (max-width:760px){[data-settings-panel] [data-settings-card][data-settings-card] [data-settings-head]{padding:16px 20px 12px}}
 @media (max-width:760px){[data-settings-panel] [data-settings-card][data-settings-card] [data-settings-scroll]{padding:var(--settings-gap) 20px 20px;flex:1}}
 [data-settings-panel] [data-settings-card][data-settings-card]>[data-settings-nav]{background:var(--glass-drift-a),var(--glass-drift-b),linear-gradient(125deg,var(--glass-sheen),transparent 42%,var(--glass-low)),var(--glass-fill);background-size:200% 200%,200% 200%,auto;background-repeat:no-repeat,no-repeat,repeat;background-position:50% 20%,80% 70%,0 0;animation:glassdriftx calc(41s * var(--glow-drift-scale)) linear infinite,glassdrifty calc(67s * var(--glow-drift-scale)) linear infinite;animation-play-state:var(--glow-drift-play);border:0;box-shadow:inset 0 1px 0 var(--glass-rim),inset 1px 0 0 var(--glass-low),inset -1px 0 0 var(--glass-low),inset 0 -1px 0 var(--glass-low),var(--glass-shadow)}
-[data-settings-panel] [data-settings-card][data-settings-card]>[data-settings-nav][data-optic-surface="sibling"]{background:none;backdrop-filter:none;animation:none;box-shadow:var(--settings-nav-divider,inset -1px 0 0 var(--glass-low))}
 /* 快照里的玻璃使用实底承接光晕；实时页面恢复后再采样背景。 */
 html[data-theme-snapshot] [data-settings-panel] :is([data-settings-glide],[data-settings-card]>[data-settings-nav]){background-color:var(--color-background-secondary-default)!important;transition:none!important}
 /* 左栏各条之间只有一块玻璃在移动，不是每条各自亮灭：先拉长盖住起点和终点、再收拢到新的
