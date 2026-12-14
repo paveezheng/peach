@@ -65,6 +65,8 @@ def _facet(value: object) -> dict[str, str]:
 
 def _genres(connection, detail: dict, decisions: dict, names: dict[str, str | None]) -> list[dict]:
     tags = []
+    hidden_state = web_catalog._hidden_tag_state(connection)
+    hidden_names = set(hidden_state[0]) if hidden_state is not None else None
     for value in detail.get("genres") or []:
         if genre := _facet(value):
             mapped = resolve_genre(genre["name"], decisions)
@@ -73,10 +75,16 @@ def _genres(connection, detail: dict, decisions: dict, names: dict[str, str | No
                 if name not in names:
                     entity = entities.resolve_entity(connection, "tag", name)
                     canonical = entity["canonical_name"] if entity is not None else name
-                    visible = connection.execute(
-                        "SELECT " + web_catalog.tag_not_hidden("NULL", "?"),
-                        (entities.normalize_entity_name(canonical),),
-                    ).fetchone()[0]
+                    norm = entities.normalize_entity_name(canonical)
+                    if hidden_names is not None:
+                        visible = norm not in hidden_names
+                    else:
+                        clause, vis_params = web_catalog.tag_not_hidden_sql(connection, "NULL", "?")
+                        visible = (
+                            True if clause == "1" else bool(connection.execute(
+                                f"SELECT {clause}", (norm, *vis_params),
+                            ).fetchone()[0])
+                        )
                     names[name] = canonical if visible else None
                 if label := names[name]:
                     tags.append({**genre, "name": label, "source_name": genre["name"]})

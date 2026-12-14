@@ -28,8 +28,8 @@ from peach.web_entity import INDEX_TABLES
 from peach.web_state import WebContract
 from support.ledger import fresh_ledger
 
-#: 不挂触发器的表，理由见 `migrations/0038_ledger_revision.sql` 开头。
-EXEMPT = {"ledger_revision", "schema_migration", "task_run"}
+#: 不挂触发器的表，理由见 `migrations/0038_ledger_revision.sql` 与 `migrations/0062_performance_projection_and_triggers.sql`。
+EXEMPT = {"ledger_revision", "schema_migration", "task_run", "fts_dirty", "ledger_trigger_state"}
 #: 播放心跳写的观看进度列，不推 asset 的版本（migration 0054）。
 PLAYBACK_PROGRESS = {"play_seconds", "leave_ratio", "max_reached", "seek_count", "last_played"}
 
@@ -154,7 +154,7 @@ class LedgerRevisionTests(unittest.TestCase):
         from peach import web_catalog
         insert_asset(self.db_path, 1)
         insert_asset(self.db_path, 2)
-        with mock.patch.object(web_catalog, 'video_work_key', wraps=web_catalog.video_work_key) as work_key:
+        with mock.patch.object(web_catalog, '_compute_catalog_totals', wraps=web_catalog._compute_catalog_totals) as work_key:
             first = dispatch_api_get(self.contract, '/api/items', {'sort': 'seed', 'seed': '1', 'limit': '1'})
             second = dispatch_api_get(self.contract, '/api/items', {'sort': 'seed', 'seed': '2', 'limit': '1'})
             self.assertEqual((first['total'], second['total']), (2, 2))
@@ -320,7 +320,7 @@ class LedgerRevisionTests(unittest.TestCase):
         from peach import api
         insert_asset(self.db_path, 1)
         asyncio.run(api._warm_ledger_aggregates(True, self.contract, asyncio.Event()))
-        for key in ("entity-shapes", "catalog-group-rows", "search-recommendations:"):
+        for key in ("entity-shapes", "catalog-dup-group-rows", "search-recommendations:"):
             self.assertIn(key, self.contract.cache)
 
     def test_startup_only_warms_optional_pages_after_opt_in(self):
@@ -610,8 +610,12 @@ class DeclaredTablesTests(unittest.TestCase):
         names = {tuple(tables): name for name, tables in declarations.items()}
         leaks: dict[str, set[str]] = {}
         for label, declared, reads in self.reads.frames:
-            # asset_catalog 是 asset 除起播计数和观看进度之外的修订号。
-            represented = set(declared) | ({'asset'} if 'asset_catalog' in declared else set())
+            # asset_catalog / follow_item_catalog 分别是对应表排除状态/进度后的修订号。
+            represented = (
+                set(declared)
+                | ({'asset'} if 'asset_catalog' in declared else set())
+                | ({'follow_item'} if 'follow_item_catalog' in declared else set())
+            )
             extra = reads - represented
             if declared and extra:
                 leaks.setdefault(names.get(declared, label), set()).update(extra)
@@ -846,6 +850,8 @@ class ResultVersionTablesTests(unittest.TestCase):
         missing = {}
         for page, keys in self.REFRESHED_BY.items():
             covered = set().union(*(RESULT_TABLES[key] for key in keys))
+            if "follow_item" in covered:
+                covered.add("follow_item_catalog")
             gap = {table for table in declared[page] if table not in covered
                    and (page, table) not in self.EXEMPT}
             if gap:

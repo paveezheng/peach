@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import threading
 import time
 import weakref
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -22,23 +23,74 @@ LOGGER = logging.getLogger(__name__)
 #: 等满还没轮到，说明持有者卡在锁里做了不该做的事（比如网盘 IO），排下去只会让全进程写入陪着停。
 WRITE_LOCK_SECONDS = 120.0
 
-#: 空闲只读连接池上限。每个长连接保留已解析的 schema、UDF 与 16 MiB 页缓存，
-#: 避免每次只读查询反复 `sqlite3.connect` 重解析 170+ 触发器与 100+ 索引。
+#: 空闲只读连接池上限。每个长连接保留已解析的 schema、UDF 与 64 MiB 页缓存，
+#: 避免每次只读查询反复 `sqlite3.connect` 重解析 170+ 触发器与 70+ 索引。
 READ_POOL_MAX = 16
+
+#: 单连接页缓存（64 MiB）与安全上限内存映射（256 MiB，关闭与恢复时全部释放以避免 Windows 占锁）。
+SQLITE_CACHE_SIZE = -65536
+SQLITE_MMAP_SIZE = 268_435_456
+SQLITE_DEFAULT_BUSY_TIMEOUT_MS = 30_000
 
 #: 当前线程是不是后台写入者，见 `in_background`。
 _WRITER = threading.local()
 
 
-def _close_idle_pool(lock: threading.Lock, idle: list[tuple[tuple, sqlite3.Connection]]) -> None:
+class _PooledWriteConnection(sqlite3.Connection):
+    """持久写连接子类：事务已在 `write_transaction` 开启 `BEGIN IMMEDIATE`，忽略调用方重复的 `BEGIN` 语句。"""
+
+    def execute(self, sql, parameters=()):
+        if (
+            self.in_transaction
+            and isinstance(sql, str)
+            and sql.lstrip()[:5].upper() == "BEGIN"
+            and sql.strip().rstrip(";").upper() in (
+                "BEGIN", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN EXCLUSIVE",
+            )
+        ):
+            return self.cursor()
+        return super().execute(sql, parameters) if parameters != () else super().execute(sql)
+
+
+def _close_connection(connection: sqlite3.Connection | None) -> None:
+    if connection is None:
+        return
+    try:
+        connection.close()
+    except sqlite3.Error:
+        pass
+
+
+def _close_pools(
+    lock: threading.Lock,
+    idle: list[tuple[tuple, sqlite3.Connection]],
+    write_slot: list[tuple[tuple, sqlite3.Connection, int] | None],
+) -> None:
     with lock:
         connections = [connection for _, connection in idle]
         idle.clear()
+        write_entry = write_slot[0]
+        write_slot[0] = None
     for connection in connections:
-        try:
-            connection.close()
-        except sqlite3.Error:
-            pass
+        _close_connection(connection)
+    if write_entry is not None:
+        _close_connection(write_entry[1])
+
+
+def flush_fts_dirty(connection: sqlite3.Connection) -> int:
+    """将事务内累积的 `fts_dirty` 一次性刷新到 `asset_search`（只在写事务提交前调用）。"""
+    dirty_ids = [int(row[0]) for row in connection.execute("SELECT asset_id FROM fts_dirty")]
+    if not dirty_ids:
+        return 0
+    # FTS5 的 `WHERE rowid IN (SELECT ...)` 会退化为全虚表扫描；改逐行 `WHERE rowid=?` 走 O(1) 点删。
+    connection.executemany("DELETE FROM asset_search WHERE rowid=?", [(aid,) for aid in dirty_ids])
+    connection.execute(
+        "INSERT INTO asset_search(rowid,asset_id,name,code,entities,search_terms) "
+        "SELECT asset_id,asset_id,name,code,entities,search_terms "
+        "FROM asset_search_source WHERE asset_id IN (SELECT asset_id FROM fts_dirty)"
+    )
+    connection.execute("DELETE FROM fts_dirty")
+    return len(dirty_ids)
 
 
 class LedgerWriteBusy(UserFacingError, sqlite3.OperationalError):
@@ -88,40 +140,61 @@ class LedgerDatabase:
     def __init__(self, db_path: Path, *, media_roots=()):
         self.db_path = Path(db_path)
         self.media_roots = tuple(media_roots)
+        self._resolved_source = self.db_path
+        self._resolved_path = str(self.db_path.resolve())
         self.write_lock = threading.Lock()
         self.corrupted = False
         self._integrity_lock = threading.Lock()
         self._restore_generation = 0
         self._wal_identity: tuple | None = None
+        self._fts_defer_identity: tuple | None = None
+        self._fts_defer_supported = False
         self._pool_lock = threading.Lock()
         self._idle_reads: list[tuple[tuple, sqlite3.Connection]] = []
+        self._write_slot: list[tuple[tuple, sqlite3.Connection, int] | None] = [None]
         self._active_read = threading.local()
         self._finalizer = weakref.finalize(
-            self, _close_idle_pool, self._pool_lock, self._idle_reads,
+            self, _close_pools, self._pool_lock, self._idle_reads, self._write_slot,
         )
         self._holder = ("", time.monotonic())
         self.after_commit = lambda: None
         self._sql_rules = (
-            ('is_jav_code', 1, lru_cache(maxsize=32768)(is_jav_code)),
-            ('normalise_code_key', 1, lru_cache(maxsize=32768)(normalise_code_key)),
-            ('infer_region', 2, lru_cache(maxsize=32768)(infer_region)),
-            ('peach_normalize', 1, lru_cache(maxsize=32768)(normalize_entity_name)),
+            ('is_jav_code', 1, lru_cache(maxsize=131072)(is_jav_code)),
+            ('normalise_code_key', 1, lru_cache(maxsize=131072)(normalise_code_key)),
+            ('infer_region', 2, lru_cache(maxsize=131072)(infer_region)),
+            ('peach_normalize', 1, lru_cache(maxsize=131072)(normalize_entity_name)),
         )
 
+    def _resolved_str(self) -> str:
+        if self.db_path != self._resolved_source:
+            self._resolved_source = self.db_path
+            self._resolved_path = str(self.db_path.resolve())
+        return self._resolved_path
+
     def _file_identity(self) -> tuple:
-        resolved = self.db_path.resolve()
+        resolved = self._resolved_str()
         try:
-            stat = resolved.stat()
+            stat = os.stat(resolved)
             dev, ino = stat.st_dev, stat.st_ino
         except OSError:
-            dev, ino = None, None
-        return (str(resolved), dev, ino, self._restore_generation)
+            resolved = str(self.db_path.resolve())
+            self._resolved_source = self.db_path
+            self._resolved_path = resolved
+            try:
+                stat = os.stat(resolved)
+                dev, ino = stat.st_dev, stat.st_ino
+            except OSError:
+                dev, ino = None, None
+        return (resolved, dev, ino, self._restore_generation)
 
-    def _read_pool_key(self) -> tuple:
+    def _connect_marker(self) -> tuple:
         connect = self.connect
         marker = getattr(connect, "__func__", connect)
-        # 仅保留原始值标识，避免把捕获 `self` 的测试替身闭包存入 `_idle_reads` 形成引用环。
-        return (*self._file_identity(), id(marker), getattr(marker, "__qualname__", ""))
+        # 仅保留原始值标识，避免把捕获 `self` 的测试替身闭包存入池中形成引用环。
+        return (id(marker), getattr(marker, "__qualname__", ""))
+
+    def _read_pool_key(self) -> tuple:
+        return (*self._file_identity(), *self._connect_marker())
 
     def _configure_connection(self, connection: sqlite3.Connection, *, write: bool) -> None:
         if write:
@@ -138,23 +211,29 @@ class LedgerDatabase:
                         self._wal_identity = self._file_identity()
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA cache_size=-16384")
+            connection.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE}")
+            connection.execute(f"PRAGMA mmap_size={SQLITE_MMAP_SIZE}")
+            connection.execute(f"PRAGMA busy_timeout={SQLITE_DEFAULT_BUSY_TIMEOUT_MS}")
         else:
             connection.execute("PRAGMA query_only=ON")
-            connection.execute("PRAGMA cache_size=-16384")
+            connection.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE}")
             connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA mmap_size=67108864")
+            connection.execute(f"PRAGMA mmap_size={SQLITE_MMAP_SIZE}")
 
     def connect(self, *, write: bool = False, timeout: float = 30) -> sqlite3.Connection:
         if write and self.corrupted:
             raise LedgerWriteCorrupt()
         target = (
-            str(self.db_path)
+            self._resolved_str()
             if write
-            else readonly_uri(self.db_path.resolve())
+            else readonly_uri(Path(self._resolved_str()))
         )
         connection = sqlite3.connect(
-            target, timeout=timeout, check_same_thread=False, uri=not write,
+            target,
+            timeout=timeout,
+            check_same_thread=False,
+            uri=not write,
+            factory=_PooledWriteConnection if write else sqlite3.Connection,
         )
         try:
             connection.row_factory = sqlite3.Row
@@ -175,19 +254,27 @@ class LedgerDatabase:
         return connection
 
     def close(self) -> None:
-        """关闭连接池中的全部空闲只读连接，并使在途只读连接退出后不再回池。"""
+        """关闭连接池中的全部空闲只读连接与持久写连接，并使在途连接退出后不再回池。"""
         with self._integrity_lock:
             self._restore_generation += 1
             self._wal_identity = None
-        _close_idle_pool(self._pool_lock, self._idle_reads)
+            self._fts_defer_identity = None
+        _close_pools(self._pool_lock, self._idle_reads, self._write_slot)
+        from . import query_index
+        query_index.close_query_index_for(self)
 
     def record_restored(self) -> None:
-        """经校验的恢复完成后重新允许写入，并清空旧库文件的只读连接池。"""
+        """经校验的恢复完成后重新允许写入，并清空旧库文件的连接池。"""
         with self._integrity_lock:
             self._restore_generation += 1
             self._wal_identity = None
+            self._fts_defer_identity = None
             self.corrupted = False
-        _close_idle_pool(self._pool_lock, self._idle_reads)
+            self._resolved_source = self.db_path
+            self._resolved_path = str(self.db_path.resolve())
+        _close_pools(self._pool_lock, self._idle_reads, self._write_slot)
+        from . import query_index
+        query_index.close_query_index_for(self)
 
     @contextmanager
     def _track_integrity(self):
@@ -213,35 +300,25 @@ class LedgerDatabase:
                     break
                 stale.append(connection)
         for connection in stale:
-            try:
-                connection.close()
-            except sqlite3.Error:
-                pass
+            _close_connection(connection)
         if chosen is not None:
             return chosen
         return self.connect()
 
     def _release_read(self, key: tuple, connection: sqlite3.Connection, *, broken: bool) -> None:
         if broken:
-            try:
-                connection.close()
-            except sqlite3.Error:
-                pass
+            _close_connection(connection)
             return
         try:
             if connection.in_transaction:
                 connection.rollback()
         except sqlite3.Error:
-            try:
-                connection.close()
-            except sqlite3.Error:
-                pass
+            _close_connection(connection)
             return
-        if self._read_pool_key() != key:
-            try:
-                connection.close()
-            except sqlite3.Error:
-                pass
+        # 归还时只核对代次与 connect 绑定，省去二次 stat() 系统调用；
+        # 若文件被外部原子替换，下一次 acquire 的单次 os.stat 会立即检出 inode 变化并淘汰旧连接。
+        if self._restore_generation != key[3] or self._connect_marker() != key[4:]:
+            _close_connection(connection)
             return
         discard: sqlite3.Connection | None = None
         with self._pool_lock:
@@ -249,11 +326,66 @@ class LedgerDatabase:
                 discard = connection
             else:
                 self._idle_reads.append((key, connection))
-        if discard is not None:
+        _close_connection(discard)
+
+    def _acquire_write(
+        self, key: tuple, timeout: float | None,
+    ) -> tuple[sqlite3.Connection, int]:
+        sqlite_timeout = 30.0 if timeout is None else float(timeout)
+        timeout_ms = max(0, int(sqlite_timeout * 1000))
+        stale: sqlite3.Connection | None = None
+        chosen: tuple[sqlite3.Connection, int] | None = None
+        with self._pool_lock:
+            entry = self._write_slot[0]
+            if entry is not None:
+                self._write_slot[0] = None
+                if entry[0] == key:
+                    chosen = (entry[1], entry[2])
+                else:
+                    stale = entry[1]
+        _close_connection(stale)
+        if chosen is not None:
+            connection, current_ms = chosen
+            if current_ms != timeout_ms:
+                connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+                current_ms = timeout_ms
+            return connection, current_ms
+        options = {} if timeout is None else {"timeout": timeout}
+        connection = self.connect(write=True, **options)
+        connection.isolation_level = None
+        if timeout_ms != SQLITE_DEFAULT_BUSY_TIMEOUT_MS:
+            connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+        return connection, timeout_ms
+
+    def _release_write(
+        self, key: tuple, connection: sqlite3.Connection, timeout_ms: int, *, broken: bool,
+    ) -> None:
+        if broken or self.corrupted or self._restore_generation != key[3] or self._connect_marker() != key[4:]:
+            _close_connection(connection)
+            return
+        if connection.in_transaction:
             try:
-                discard.close()
+                connection.execute("ROLLBACK")
             except sqlite3.Error:
-                pass
+                _close_connection(connection)
+                return
+        discard: sqlite3.Connection | None = None
+        with self._pool_lock:
+            if self._write_slot[0] is not None:
+                discard = self._write_slot[0][1]
+            self._write_slot[0] = (key, connection, timeout_ms)
+        _close_connection(discard)
+
+    def _supports_fts_defer(self, connection: sqlite3.Connection, key: tuple) -> bool:
+        if self._fts_defer_identity == key[:4]:
+            return self._fts_defer_supported
+        found = connection.execute(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' "
+            "AND name IN ('ledger_trigger_state', 'fts_dirty')"
+        ).fetchone()[0] == 2
+        self._fts_defer_supported = found
+        self._fts_defer_identity = key[:4]
+        return found
 
     @contextmanager
     def read_connection(self):
@@ -284,7 +416,9 @@ class LedgerDatabase:
                 self._release_read(key, connection, broken=entry[3])
 
     @contextmanager
-    def write_transaction(self, *, notify: bool = True, timeout: float | None = None):
+    def write_transaction(
+        self, *, notify: bool = True, timeout: float | None = None, defer_fts: bool | None = None,
+    ):
         """写事务。`notify=False` 的写入不触发 `after_commit`。
 
         `after_commit` 在服务里是清聚合缓存。任务中心的心跳与进度每两秒写一行
@@ -297,12 +431,15 @@ class LedgerDatabase:
         暂时故障处理；超时发生在拿连接之前，这次写入一行都不会落。
         """
         from .task_control import operation
+        use_defer_fts = True if defer_fts is None else defer_fts
         with operation() if notify else nullcontext():
-            with self._write_transaction(notify=notify, timeout=timeout) as connection:
+            with self._write_transaction(
+                notify=notify, timeout=timeout, defer_fts=use_defer_fts,
+            ) as connection:
                 yield connection
 
     @contextmanager
-    def _write_transaction(self, *, notify: bool, timeout: float | None):
+    def _write_transaction(self, *, notify: bool, timeout: float | None, defer_fts: bool):
         wait = WRITE_LOCK_SECONDS if timeout is None else timeout
         if not self.write_lock.acquire(timeout=wait):
             if timeout is None:
@@ -313,12 +450,35 @@ class LedgerDatabase:
             raise LedgerWriteBusy(wait)
         self._holder = (threading.current_thread().name, time.monotonic())
         try:
-            options = {} if timeout is None else {"timeout": timeout}
-            with self._track_integrity(), closing(self.connect(write=True, **options)) as connection:
-                with connection:
+            with self._track_integrity():
+                key = self._read_pool_key()
+                connection, timeout_ms = self._acquire_write(key, timeout)
+                broken = False
+                fts_deferred = False
+                try:
+                    # 显式 BEGIN IMMEDIATE：避免 DEFERRED 在读升写时绕过 busy_timeout 直接报 SQLITE_BUSY。
+                    connection.execute("BEGIN IMMEDIATE")
+                    if defer_fts and self._supports_fts_defer(connection, key):
+                        connection.execute("INSERT OR IGNORE INTO ledger_trigger_state(key) VALUES('defer_fts')")
+                        fts_deferred = True
                     yield connection
                     if self.corrupted:
                         raise LedgerWriteCorrupt()
+                    if fts_deferred:
+                        flush_fts_dirty(connection)
+                        connection.execute("DELETE FROM ledger_trigger_state WHERE key='defer_fts'")
+                    if connection.in_transaction:
+                        connection.execute("COMMIT")
+                except BaseException:
+                    broken = True
+                    if connection.in_transaction:
+                        try:
+                            connection.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                finally:
+                    self._release_write(key, connection, timeout_ms, broken=broken)
                 if notify:
                     self.after_commit()
         finally:

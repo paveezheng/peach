@@ -180,10 +180,19 @@ def display(connection, entity_id: int, canonical: str, aliases: list[dict], gro
             "choices": choices, "groups": groups}
 
 
-def _romaji_names(connection, entity_id: int, canonical: str, profile: dict) -> list[str]:
+def _romaji_names(
+    connection,
+    entity_id: int,
+    canonical: str,
+    profile: dict,
+    *,
+    page: dict | None = None,
+    aliases: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
     """资料页给过的所有罗马字写法：主名在前，登记的拉丁别名补齐，去重不区分大小写。"""
-    raw = json.loads(profile.get("raw_json") or "{}")
-    page = page_names({"raw": raw})
+    if page is None:
+        raw = json.loads(profile.get("raw_json") or "{}")
+        page = page_names({"raw": raw})
     found: list[str] = []
     main = str(profile.get("romaji") or "").strip()
     if main:
@@ -193,35 +202,103 @@ def _romaji_names(connection, entity_id: int, canonical: str, profile: dict) -> 
         if candidate and all(candidate.casefold() != seen.casefold() for seen in found):
             found.append(candidate)
     # 登记别名里的拉丁写法也是艺名（`Yuri Oshikawa`、`Rei Kamiki`）：一并进括号。
-    for row in connection.execute(
-            "SELECT alias FROM entity_alias WHERE entity_id=? ORDER BY alias", (entity_id,)):
-        candidate = str(row[0]).strip()
+    alias_rows = (
+        aliases
+        if aliases is not None
+        else [row[0] for row in connection.execute(
+            "SELECT alias FROM entity_alias WHERE entity_id=? ORDER BY alias", (entity_id,)
+        )]
+    )
+    for raw_alias in alias_rows:
+        candidate = str(raw_alias).strip()
         if (_LATIN.search(candidate) and " " in candidate and canonical != candidate
                 and all(candidate.casefold() != seen.casefold() for seen in found)):
             found.append(candidate)
     return found
 
 
+def _bulk_seed_writings(connection, entity_ids: list[int]) -> dict[int, dict]:
+    """一次批量查询 `entity_external_ref`，消除 `seed_catalog.performer_pairs` 的 2N+1 查询风暴。"""
+    if not entity_ids:
+        return {}
+    from . import seed_catalog
+    ref_index = seed_catalog.indexes()[0]
+    if not ref_index:
+        return {}
+    refs_by_entity: dict[int, set[tuple]] = {}
+    entities_by_ref: dict[tuple, set[int]] = {}
+    for eid, provider, ext_kind, ext_id in connection.execute(
+        "SELECT entity_id, provider, external_kind, external_id FROM entity_external_ref"
+    ):
+        ref = (provider, ext_kind, ext_id)
+        eid_int = int(eid)
+        refs_by_entity.setdefault(eid_int, set()).add(ref)
+        entities_by_ref.setdefault(ref, set()).add(eid_int)
+    out: dict[int, dict] = {}
+    for eid in entity_ids:
+        refs = refs_by_entity.get(eid)
+        if not refs:
+            continue
+        matching = {id(fact): fact for ref in refs for fact in ref_index.get(ref, ())}
+        if not matching:
+            continue
+        pairs = {}
+        for fact in sorted(matching.values(), key=lambda f: f.claim.language != "zh-CN"):
+            claim = fact.claim
+            if (claim.field == "chinese-name" and fact.preferred
+                    and any((r.provider, r.kind, r.id) in refs for r in claim.refs)):
+                hits = set()
+                for r in claim.refs:
+                    hits.update(entities_by_ref.get((r.provider, r.kind, r.id), ()))
+                if hits == {eid}:
+                    pairs[claim.value, claim.original] = fact.evidence_url
+        if pairs:
+            out[eid] = pairs
+    return out
+
+
 def variants(connection) -> list[dict]:
-    """资料形状接口同时交付只读显示写法；缺失对应关系明确保留为空。"""
+    """资料形状接口同时交付只读显示写法；缺失对应关系明确保留为空。
+
+    仅按 `japanese_av` 判据单次过滤人物并批量预取 `performer_profile`、`entity_alias` 与
+    `entity_external_ref`，彻底消除原先全 6 类分类扫表与每人物 3N+1 次查询及二次 JSON 解析。
+    """
+    jav_pred = entity_classification.category_predicates(connection=connection)["japanese_av"]
     people = list(connection.execute(
-        "SELECT id,kind,canonical_name FROM entity WHERE kind IN ('performer','creator')"))
-    categories = entity_classification.summaries(connection, [row["id"] for row in people])
-    profiles = {row["entity_id"]: dict(row) for row in connection.execute(
-        "SELECT * FROM performer_profile")}
+        f"SELECT e.id, e.kind, e.canonical_name FROM entity e WHERE {jav_pred}"
+    ))
+    if not people:
+        return []
+    person_ids = [int(row["id"]) for row in people]
+    profiles = {int(row["entity_id"]): dict(row) for row in connection.execute(
+        "SELECT * FROM performer_profile"
+    )}
+    aliases_by_entity: dict[int, list[str]] = {}
+    for offset in range(0, len(person_ids), 800):
+        chunk = person_ids[offset:offset + 800]
+        marks = ",".join("?" for _ in chunk)
+        for eid, alias in connection.execute(
+            f"SELECT entity_id, alias FROM entity_alias WHERE entity_id IN ({marks}) ORDER BY entity_id, alias",
+            chunk,
+        ):
+            aliases_by_entity.setdefault(int(eid), []).append(str(alias))
+    seed_map = _bulk_seed_writings(connection, person_ids)
+
     result = []
     for person in people:
-        if "japanese_av" not in categories[person["id"]]["identity_categories"]:
-            continue
-        profile = profiles.get(person["id"], {})
+        pid = int(person["id"])
+        profile = profiles.get(pid, {})
         raw = json.loads(profile.get("raw_json") or "{}")
-        from .seed_catalog import performer_pairs
-        page = page_names({'raw': raw})
-        page['seed_writings'] = performer_pairs(connection, person['id'])
-        page['seed_evidence'] = page['seed_writings']
+        page = page_names({"raw": raw})
+        writings = seed_map.get(pid, {})
+        page["seed_writings"] = writings
+        page["seed_evidence"] = writings
         names = writing(person["canonical_name"], page, profile.get("source_url", ""))
-        romaji = _romaji_names(connection, person["id"], person["canonical_name"], profile)
-        result.append({"id": person["id"], "kind": person["kind"],
+        romaji = _romaji_names(
+            connection, pid, person["canonical_name"], profile,
+            page=page, aliases=aliases_by_entity.get(pid, ()),
+        )
+        result.append({"id": pid, "kind": person["kind"],
                        "canonical_name": person["canonical_name"], "en": romaji[0] if romaji else None,
                        **names})
     return result

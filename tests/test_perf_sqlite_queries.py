@@ -114,7 +114,7 @@ class SqliteReadPoolAndPragmaTests(unittest.TestCase):
         with mock.patch.object(db, "connect", spy):
             with db.read_connection() as first:
                 self.assertEqual(first.execute("PRAGMA query_only").fetchone()[0], 1)
-                self.assertEqual(first.execute("PRAGMA cache_size").fetchone()[0], -16384)
+                self.assertEqual(first.execute("PRAGMA cache_size").fetchone()[0], -65536)
                 self.assertEqual(first.execute("PRAGMA temp_store").fetchone()[0], 2)
                 self.assertGreaterEqual(first.execute("PRAGMA mmap_size").fetchone()[0], 0)
             with db.read_connection() as second:
@@ -126,8 +126,13 @@ class SqliteReadPoolAndPragmaTests(unittest.TestCase):
                 self.assertEqual(str(writer.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
                 self.assertEqual(writer.execute("PRAGMA synchronous").fetchone()[0], 1)
                 self.assertEqual(writer.execute("PRAGMA temp_store").fetchone()[0], 2)
-                self.assertEqual(writer.execute("PRAGMA cache_size").fetchone()[0], -16384)
+                self.assertEqual(writer.execute("PRAGMA cache_size").fetchone()[0], -65536)
                 _insert_video(writer, 1, code="ABC-001")
+            self.assertEqual(opened, [False, True])
+            # 第二次写事务复用持久写连接，不再重新 sqlite3.connect。
+            with db.write_transaction() as writer2:
+                self.assertIs(writer2, writer)
+                self.assertTrue(writer2.in_transaction)
             self.assertEqual(opened, [False, True])
 
             # 写事务提交后，复用读连接立刻能看到新提交的数据。
@@ -258,7 +263,8 @@ class Migration0061AndFtsRowidTests(unittest.TestCase):
             )
 
         applied = migrations.upgrade(self.db_path, MIGRATIONS_DIR)
-        self.assertEqual([item.version for item in applied], ["0061"])
+        self.assertEqual([item.version for item in applied][:1], ["0061"])
+        self.assertIn("0062", [item.version for item in applied])
         self.assertEqual(migrations.upgrade(self.db_path, MIGRATIONS_DIR), [])
 
         with closing(sqlite3.connect(self.db_path)) as con, con:
@@ -795,6 +801,355 @@ class QueryPlanAndNPlusOneTests(unittest.TestCase):
             web_router._get_related(self.contract, {"id": "1"})
             web_entity.q_index(self.contract, "performers")
             self.assertEqual((feed_spy.call_count, rel_spy.call_count, idx_spy.call_count), (1, 1, 1))
+
+    def test_migration_0062_indexes_coalesced_fts_and_follow_catalog_revision(self):
+        with self.contract.read_connection() as c:
+            idx_names = {
+                row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='index'")
+            }
+        self.assertNotIn("idx_asset_entity_entity_role", idx_names)
+        self.assertNotIn("idx_asset_tag_tag", idx_names)
+        for expected in (
+            "idx_asset_active_video_size",
+            "idx_asset_active_video_plays",
+            "idx_asset_active_video_rating",
+            "idx_asset_active_video_o",
+            "idx_asset_active_video_played",
+            "idx_asset_active_video_first_seen",
+        ):
+            self.assertIn(expected, idx_names)
+
+        # 事务内插入 1 个资产 + 12 个实体，提交前暂存 fts_dirty，提交时合并为 1 次 FTS 同步。
+        with self.contract.write_transaction() as con:
+            _insert_video(con, 1, code="SSIS-101", name="CoalescedFtsWork.mp4")
+            for idx in range(1, 13):
+                _insert_entity(con, 100 + idx, "tag", f"Tag{idx}")
+                con.execute(
+                    "INSERT INTO asset_entity(asset_id,entity_id,role,source,confidence) "
+                    "VALUES(?,?,'tag','test',1.0)",
+                    (1, 100 + idx),
+                )
+            dirty_mid = [r[0] for r in con.execute("SELECT asset_id FROM fts_dirty")]
+            self.assertEqual(dirty_mid, [1])
+        with self.contract.read_connection() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM fts_dirty").fetchone()[0], 0)
+            hits = [
+                r[0] for r in c.execute(
+                    "SELECT rowid FROM asset_search WHERE asset_search MATCH '\"Tag12\"'"
+                )
+            ]
+            self.assertEqual(hits, [1])
+
+        # 原始 sqlite3.connect() 外部写入不开启 defer_fts，触发器立即同步 FTS。
+        raw = sqlite3.connect(self.db_path)
+        try:
+            with raw:
+                _insert_video(raw, 2, code="SSIS-102", name="ImmediateRawWrite.mp4")
+            hits_raw = [
+                r[0] for r in raw.execute(
+                    "SELECT rowid FROM asset_search WHERE asset_search MATCH '\"ImmediateRawWrite\"'"
+                )
+            ]
+            self.assertEqual(hits_raw, [2])
+            self.assertEqual(raw.execute("SELECT COUNT(*) FROM fts_dirty").fetchone()[0], 0)
+        finally:
+            raw.close()
+
+        # follow_item_catalog 修订号跳过 status / hidden_media_json / follow_dims_only，仅在结构字段变更时推进。
+        with self.contract.write_transaction() as con:
+            con.execute(
+                "INSERT INTO follow_source(id,provider,ref,label,url,created_at,updated_at) "
+                "VALUES(1,'kemono','a','A','https://a.test','t','t')"
+            )
+            con.execute(
+                "INSERT INTO follow_item(id,source_id,external_id,title,url,release_key,status,"
+                "metadata_json,hidden_media_json,first_seen_at,last_seen_at) "
+                "VALUES(1,1,'e1','Orig','https://a.test/1','rk1','new','{}','[]','t','t')"
+            )
+        def rev(tbl: str) -> int:
+            with self.contract.read_connection() as c:
+                return int(c.execute("SELECT n FROM ledger_revision WHERE tbl=?", (tbl,)).fetchone()[0])
+
+        before_cat = rev("follow_item_catalog")
+        with self.contract.write_transaction() as con:
+            con.execute("UPDATE follow_item SET status='ignored', hidden_media_json='[0]', last_seen_at='t2' WHERE id=1")
+        self.assertEqual(rev("follow_item_catalog"), before_cat)
+        with self.contract.write_transaction() as con:
+            con.execute("INSERT OR IGNORE INTO ledger_trigger_state(key) VALUES('follow_dims_only')")
+            con.execute("UPDATE follow_item SET metadata_json='{\"image_dims\":[800,600]}' WHERE id=1")
+            con.execute("DELETE FROM ledger_trigger_state WHERE key='follow_dims_only'")
+        self.assertEqual(rev("follow_item_catalog"), before_cat)
+        with self.contract.write_transaction() as con:
+            con.execute("UPDATE follow_item SET title='Renamed' WHERE id=1")
+        self.assertEqual(rev("follow_item_catalog"), before_cat + 1)
+
+    def test_unflushed_external_fts_dirty_visible_on_readonly_replica_without_ledger_write(self):
+        # 模拟外部工具未刷新 fts_dirty 的残留行，确认只读副本零写入且不漏召回。
+        with self.contract.write_transaction() as con:
+            _insert_video(con, 1, code="SSIS-201", name="RegularMovie.mp4")
+        raw = sqlite3.connect(self.db_path)
+        try:
+            with raw:
+                raw.execute("INSERT OR IGNORE INTO ledger_trigger_state(key) VALUES('defer_fts')")
+                _insert_video(raw, 2, code="SSIS-202", name="UnflushedDirtyToken.mp4")
+                raw.execute("DELETE FROM ledger_trigger_state WHERE key='defer_fts'")
+            self.assertEqual(raw.execute("SELECT asset_id FROM fts_dirty").fetchall(), [(2,)])
+            self.assertEqual(
+                raw.execute("SELECT rowid FROM asset_search WHERE asset_search MATCH '\"UnflushedDirtyToken\"'").fetchall(),
+                [],
+            )
+        finally:
+            raw.close()
+
+        # 关闭 WAL 并设为只读，验证查询零写入 ledger.db。
+        self.contract.database.close()
+        raw2 = sqlite3.connect(self.db_path)
+        try:
+            raw2.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            raw2.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            raw2.close()
+        before_bytes = self.db_path.read_bytes()
+        os.chmod(self.db_path, 0o444)
+        self.addCleanup(os.chmod, self.db_path, 0o644)
+
+        ro_contract = WebContract(
+            self.db_path,
+            cover_root=self.contract.cover_root,
+            avatar_root=self.contract.avatar_root,
+            logo_root=self.contract.logo_root,
+            poster_root=self.contract.poster_root,
+        )
+        self.addCleanup(ro_contract.stop_background_jobs)
+        self.addCleanup(ro_contract.database.close)
+
+        res = web_catalog.q_items(ro_contract, {"q": "UnflushedDirtyToken"})
+        self.assertEqual([item["id"] for item in res["items"]], [2])
+        # 同时验证侧库全量接口在只读 ledger 上均可正常工作且 ledger 字节完全不变。
+        self.assertEqual(web_catalog.q_items(ro_contract, {"sort": "new", "count": "1"})["total"], 2)
+        self.assertEqual(web_catalog.q_facets(ro_contract)["stats"]["total"], 2)
+        suggest_res = web_entity.q_suggest(ro_contract, "Unflushed")
+        self.assertTrue(any(
+            item.get("id") == 2
+            for group in suggest_res.get("groups", [])
+            for item in group.get("items", [])
+        ))
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+
+    def test_query_index_full_parity_with_sql_fallback_and_apsw_vs_sqlite3(self):
+        from peach import query_index
+        from peach.related import _closeness_features, _feature, _has_any_reason, _idf, _stable_key, rank_related
+
+        with self.contract.write_transaction() as con:
+            _insert_video(con, 1, code="SSIS-001", name="凉森玲梦_first.mp4", studio="S1", region="jp",
+                          release_date="2024-03-01", duration=3600, size=500_000_000, play_count=5)
+            con.execute("UPDATE asset SET last_played=1700000100, rating=90, o_count=2, ctx_orient='landscape' WHERE id=1")
+            _insert_video(con, 2, code="SSIS-001", name="凉森玲梦_first-C.mp4", studio="S1",
+                          release_date="2024-03-01", duration=3610, size=600_000_000, play_count=0)
+            con.execute("UPDATE asset SET rating=NULL, o_count=0, ctx_orient='landscape' WHERE id=2")
+            _insert_video(con, 3, code="ABP-002", name="MO_sample_short.mp4", studio="Prestige",
+                          release_date="2023-07-15", duration=120, size=50_000_000, play_count=2)
+            con.execute("UPDATE asset SET last_played=1700000050, rating=70, o_count=1, ctx_orient='portrait' WHERE id=3")
+            _insert_video(con, 4, code="FC2-PPV-123456", name="FC2-PPV-123456.mp4",
+                          release_date=None, duration=None, size=200_000_000, play_count=1)
+            con.execute("UPDATE asset SET rating=60, ctx_orient=NULL WHERE id=4")
+            _insert_video(con, 5, code=None, name="WesternClip.mp4", region="west",
+                          release_date="2022-01-01", duration=900, size=300_000_000, play_count=0)
+            con.execute("UPDATE asset SET feedback='dislike', ctx_orient='landscape' WHERE id=5")
+            _insert_video(con, 6, code="MIDE-009", name="TrashWork.mp4", studio="Moodyz",
+                          duration=1800, size=100_000_000)
+            con.execute("UPDATE asset SET disposal='trash' WHERE id=6")
+            _insert_entity(con, 10, "performer", "凉森玲梦")
+            _insert_entity(con, 11, "studio", "S1")
+            _insert_entity(con, 12, "creator", "CreatorAlpha")
+            _insert_entity(con, 13, "tag", "黑丝")
+            _insert_entity(con, 14, "tag", "隐藏标签")
+            _insert_entity(con, 15, "agency", "MOOffice")
+            con.execute(
+                "INSERT INTO entity_membership(agency_id,member_id,source,confidence,checked_at) "
+                "VALUES(15,10,'test',1.0,'2026-01-01T00:00:00Z')"
+            )
+            for aid, eid, role in (
+                (1, 10, "performer"), (1, 11, "studio"), (1, 13, "tag"), (1, 14, "tag"),
+                (2, 10, "performer"), (2, 11, "studio"), (2, 13, "tag"),
+                (3, 10, "performer"), (3, 12, "creator"), (3, 13, "tag"),
+                (4, 13, "tag"), (5, 12, "creator"), (6, 13, "tag"),
+            ):
+                con.execute(
+                    "INSERT INTO asset_entity(asset_id,entity_id,role,source,confidence) VALUES(?,?,?,'test',1.0)",
+                    (aid, eid, role),
+                )
+            con.execute(
+                "INSERT INTO asset_preference(profile_id,asset_id,liked,updated_at) "
+                "VALUES('local-default',1,1,'2026-01-01T00:00:00Z')"
+            )
+            con.execute(
+                "UPDATE entity SET metadata_json=json_set(metadata_json,'$.user_tag_hidden',1) WHERE id=14"
+            )
+
+        # 1. 比较 query_index(apsw) vs query_index(sqlite3) vs SQL 退回路径
+        def collect_snapshot(contract):
+            snap = {}
+            for sort in ("daily", "new", "name", "size", "duration", "plays", "played", "rating", "o", "release", "seed"):
+                for direction in ("asc", "desc"):
+                    res = web_catalog.q_items(
+                        contract, {"sort": sort, "dir": direction, "seed": "42", "count": "1", "limit": "20"},
+                    )
+                    snap[f"items:{sort}:{direction}"] = (
+                        [i["id"] for i in res["items"]], res["total"], res["work_total"], res["bytes"],
+                    )
+            for extra_key, params in (
+                ("jav", {"jav": "1", "count": "1"}),
+                ("region_jp", {"region": "jp", "count": "1"}),
+                ("liked", {"state": "liked", "count": "1"}),
+                ("q_cjk", {"q": "凉森", "count": "1"}),
+                ("q_mo", {"q": "MO", "count": "1"}),
+            ):
+                res = web_catalog.q_items(contract, params)
+                snap[f"filter:{extra_key}"] = (
+                    [i["id"] for i in res["items"]], res["total"], res["work_total"],
+                )
+            snap["facets:default"] = web_catalog.q_facets(contract)
+            snap["facets:jav"] = web_catalog.q_facets(contract, jav=True)
+            snap["facets:filtered"] = web_catalog.q_facets(contract, filters={"region": "jp"})
+            snap["facets:empty"] = web_catalog.q_facets(contract, filters={"region": "kr"})
+            snap["tops:default"] = web_catalog.q_tops(contract)
+            snap["tops:jav"] = web_catalog.q_tops(contract, jav=True)
+            snap["suggest:cjk"] = web_entity.q_suggest(contract, "凉森")
+            snap["suggest:mo"] = web_entity.q_suggest(contract, "MO")
+            snap["shapes:0"] = web_entity.q_entity_shapes(contract, {"feed": "0"})
+            snap["shapes:1"] = web_entity.q_entity_shapes(contract, {"feed": "1"})
+            snap["related:1"] = [i["id"] for i in web_catalog.q_related(contract, 1, limit=10)["items"]]
+            return snap
+
+        snap_apsw = collect_snapshot(self.contract)
+
+        # 强制使用标准库 sqlite3 驱动重建侧库，验证与 apsw 100% 一致
+        query_index.close_query_index_for(self.contract.database)
+        with mock.patch.object(query_index, "_apsw", None):
+            snap_sqlite3 = collect_snapshot(self.contract)
+        for key in snap_apsw:
+            self.assertEqual(snap_apsw[key], snap_sqlite3[key], f"apsw vs sqlite3 mismatch on {key}")
+
+        # 强制退回原始 SQL 路径（禁用侧库加速），验证全部查询结果 100% 一致
+        query_index.close_query_index_for(self.contract.database)
+        with mock.patch.object(query_index.CatalogQueryIndex, "can_serve_catalog", return_value=False), \
+                mock.patch.object(query_index.CatalogQueryIndex, "tops_counts_fast", return_value=None), \
+                mock.patch.object(query_index.CatalogQueryIndex, "search_short_candidates", return_value=None), \
+                mock.patch.object(query_index.CatalogQueryIndex, "suggest_entity_candidates", return_value=None), \
+                mock.patch.object(query_index.CatalogQueryIndex, "entity_postings", return_value=None), \
+                mock.patch.object(query_index.CatalogQueryIndex, "shape_parts_fast", return_value=None):
+            snap_sql = collect_snapshot(self.contract)
+        for key in snap_apsw:
+            self.assertEqual(snap_apsw[key], snap_sql[key], f"index vs sql mismatch on {key}")
+
+        # 2. 精确校验 CELF-MMR 与暴力全池 MMR 逐项完全一致（含得分与顺序）
+        source = {"id": 1, "entities": {"performer": {1, 2}, "tag": {10, 11, 12}}, "duration": 3600, "year": 2024}
+        candidates = [
+            {
+                "id": cid,
+                "entities": {
+                    "performer": {1 + (cid % 3)} if cid % 2 else {1, 2},
+                    "tag": {10 + (cid % 4), 11 + (cid % 5)},
+                    "studio": {100 + (cid % 4)},
+                },
+                "duration": 1800 + (cid % 5) * 600,
+                "year": 2020 + (cid % 5),
+            }
+            for cid in range(2, 120)
+        ]
+        celf_out = rank_related(source, candidates, 24, seed="parity-seed", diversity=0.22)
+        # 独立朴素全池重算参考实现
+        weights = _idf([source, *candidates])
+        sf = _feature(source)
+        pool = []
+        for cand in candidates:
+            cf = _feature(cand)
+            rel = _closeness_features(sf, cf, weights)
+            if rel > 0 and _has_any_reason(sf[0], cf[0]):
+                pool.append([cand, cf, rel, _stable_key("parity-seed", cand["id"]), 0.0])
+        naive_ids = []
+        naive_scores = []
+        while pool and len(naive_ids) < 24:
+            best = min(range(len(pool)), key=lambda i: (-(pool[i][2] - 0.22 * pool[i][4]), pool[i][3]))
+            chosen = pool.pop(best)
+            naive_ids.append(chosen[0]["id"])
+            naive_scores.append(round(chosen[2] - 0.22 * chosen[4], 4))
+            for entry in pool:
+                c_val = _closeness_features(entry[1], chosen[1], weights)
+                if c_val > entry[4]:
+                    entry[4] = c_val
+        self.assertEqual([r["id"] for r in celf_out], naive_ids)
+        self.assertEqual([r["ranking_score"] for r in celf_out], naive_scores)
+
+    def test_q_photo_set_uses_btree_range_and_excludes_backslash_and_slash_subdirs(self):
+        with self.contract.write_transaction() as con:
+            for aid, path, name in (
+                (1, r"B:\Photos\Set1\01.jpg", "01.jpg"),
+                (2, r"B:\Photos\Set1\02.jpg", "02.jpg"),
+                (3, r"B:\Photos\Set1\Sub\03.jpg", "03.jpg"),
+                (4, "B:\\Photos\\Set1/Sub/04.jpg", "04.jpg"),
+                (5, r"B:\Photos\Set10\05.jpg", "05.jpg"),
+            ):
+                con.execute(
+                    "INSERT INTO asset(id,location,path,name,medium,size) VALUES(?,?,?,?,'image',100)",
+                    (aid, "local", path, name),
+                )
+            con.execute("ANALYZE")
+
+        result = web_entity.q_photo_set(self.contract, {"id": "1"})
+        self.assertEqual([item["id"] for item in result["items"]], [1, 2])
+        # 验证 B-tree 范围前缀查询命中 sqlite_autoindex_asset_1 而非全表扫描
+        prefix = "B:\\Photos\\Set1\\"
+        with self.contract.read_connection() as c:
+            plan_text = " | ".join(
+                row[3]
+                for row in c.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM asset "
+                    "WHERE location=? AND path >= ? AND path < ? "
+                    "AND instr(substr(path, ?), '\\') = 0 AND instr(substr(path, ?), '/') = 0",
+                    ("local", prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1), len(prefix) + 1, len(prefix) + 1),
+                )
+            )
+        self.assertIn("sqlite_autoindex_asset_1", plan_text)
+        self.assertNotIn("SCAN asset", plan_text)
+
+    def test_performer_name_display_variants_uses_constant_bulk_queries(self):
+        from peach import performer_name_display
+
+        with self.contract.write_transaction() as con:
+            for idx in range(1, 26):
+                _insert_entity(con, idx, "performer", f"Performer_{idx}")
+                con.execute(
+                    "INSERT INTO entity_alias(entity_id,alias,normalized_alias,source,confidence) "
+                    "VALUES(?,?,?,'test',1.0)",
+                    (idx, f"Performer_{idx}_Alias", f"performer_{idx}_alias"),
+                )
+                _insert_video(con, 100 + idx, code=f"SSIS-{idx:03d}", studio="S1")
+                con.execute(
+                    "INSERT INTO performer_profile(entity_id,source,source_url,raw_json,fetched_at) "
+                    "VALUES(?,'r18dev','https://r18.dev',?, '2026-01-01T00:00:00Z')",
+                    (idx, json.dumps({"name_kanji": f"女优{idx}", "name_romaji": f"Performer {idx}"})),
+                )
+                con.execute(
+                    "INSERT INTO entity_classification(entity_id,facet,value,source,evidence,status,confidence,checked_at) "
+                    "VALUES(?,'market','japanese_av','user','test','approved',1.0,'2026-01-01T00:00:00Z')",
+                    (idx,),
+                )
+
+        sql_count = 0
+        def trace(_sql: str):
+            nonlocal sql_count
+            sql_count += 1
+
+        with self.contract.read_connection() as c:
+            c.set_trace_callback(trace)
+            try:
+                out = performer_name_display.variants(c)
+            finally:
+                c.set_trace_callback(None)
+        self.assertEqual(len(out), 25)
+        self.assertLessEqual(sql_count, 10, f"expected O(1) bulk queries for 25 performers, got {sql_count}")
 
 
 if __name__ == "__main__":

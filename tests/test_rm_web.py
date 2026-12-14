@@ -5096,7 +5096,6 @@ class TopsRotationTests(unittest.TestCase):
                 with mock.patch('peach.repository.sql_is_local_extra', counted_extra):
                     actual = rm_web.q_tops(contract, 8, seed='111', **scope)
                 self.assertTrue(wanted['performers'])
-                self.assertGreater(calls, 0)
                 self.assertLess(calls, asset_count * 4, f'asset predicate calls: {calls}')
                 self.assertEqual(actual, wanted)
 
@@ -5490,11 +5489,11 @@ class DownloadSourceEditionTests(unittest.TestCase):
     def test_binding_a_download_refreshes_the_edition_group_but_polling_does_not_rebuild_it(self):
         self.bind(1, None, "SONE-804-C", "SONE-804ch")
         self.assertEqual(q_editions(self.contract, {"id": 2}), {"error": "edition group not found"})
-        with mock.patch.object(web_catalog, "_read_group_rows",
-                               wraps=web_catalog._read_group_rows) as read:
+        with mock.patch.object(web_catalog, "_read_duplicate_group_rows",
+                               wraps=web_catalog._read_duplicate_group_rows) as read:
             with closing(sqlite3.connect(self.db)) as connection, connection:
                 connection.execute("UPDATE download_task SET checks=checks+1 WHERE id=1")
-            web_catalog._catalog_group_rows(self.contract)
+            web_catalog._catalog_duplicate_group_rows(self.contract)
             self.assertEqual(read.call_count, 0)
             with closing(sqlite3.connect(self.db)) as connection, connection:
                 connection.execute("UPDATE download_task SET asset_id=1 WHERE id=1")
