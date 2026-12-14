@@ -624,6 +624,42 @@ class Http100xWireBootSseBulkheadTests(unittest.IsolatedAsyncioTestCase):
             resp = await self.client.get(secret_path)
             self.assertIn("no-store", resp.headers.get("cache-control", ""), secret_path)
 
+    async def test_items_daily_sort_wire_version_and_l1_invalidate_across_midnight(self):
+        from peach import web_router
+
+        contract = self.app.state.web_contract
+        with self.app.state.database.write_transaction() as conn:
+            for idx in range(1, 12):
+                conn.execute(
+                    "INSERT INTO asset(id,location,path,name,medium) VALUES(?,?,?,?,?)",
+                    (idx, "local", f"R:/daily_{idx}.mp4", f"daily_{idx:02d}", "video"),
+                )
+        contract.cache_bust()
+
+        with patch.object(web_router, "daily_ordinal", return_value=739700):
+            v_day1_default = web_router.route_wire_version(contract, "/api/items", {})
+            v_day1_daily = web_router.route_wire_version(contract, "/api/items", {"sort": "daily"})
+            v_day1_new = web_router.route_wire_version(contract, "/api/items", {"sort": "new"})
+            r_day1 = await self.client.get("/api/items?sort=daily&limit=10&t=secret")
+            self.assertEqual(r_day1.status_code, 200)
+            etag_day1 = r_day1.headers["etag"]
+
+        with patch.object(web_router, "daily_ordinal", return_value=739701):
+            v_day2_default = web_router.route_wire_version(contract, "/api/items", {})
+            v_day2_daily = web_router.route_wire_version(contract, "/api/items", {"sort": "daily"})
+            v_day2_new = web_router.route_wire_version(contract, "/api/items", {"sort": "new"})
+            self.assertNotEqual(v_day1_default, v_day2_default)
+            self.assertNotEqual(v_day1_daily, v_day2_daily)
+            self.assertEqual(v_day1_new, v_day2_new)
+
+            # Crossing midnight must miss L1 and re-dispatch instead of returning stale 304
+            with patch.object(routes_api.web_contract, "dispatch_api_get", wraps=routes_api.web_contract.dispatch_api_get) as spy:
+                await self.client.get(
+                    "/api/items?sort=daily&limit=10&t=secret",
+                    headers={"If-None-Match": etag_day1},
+                )
+            self.assertEqual(spy.call_count, 1)
+
     async def test_boot_shell_inlines_escaped_bootstrap_versioned_immutable_assets_and_preloads(self):
         # Inject '</script><img src=x>' into inline sources payload to verify HTML-safe \u003c escaping
         real_sources = routes_api.sources_payload
@@ -642,7 +678,7 @@ class Http100xWireBootSseBulkheadTests(unittest.IsolatedAsyncioTestCase):
         html = shell.text
         self.assertIn('<script type="application/json" id="peach-bootstrap">', html)
         self.assertIn('<link rel="modulepreload" href="/dist/peach-app.js?v=', html)
-        self.assertIn('<link rel="preload" href="/api/entity/shapes" as="fetch" crossorigin="use-credentials">', html)
+        self.assertNotIn('rel="preload" href="/api/entity/shapes"', html)
         self.assertNotIn("</script><img src=x>", html)
 
         # Extract and validate inline bootstrap JSON schema

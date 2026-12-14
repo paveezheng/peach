@@ -706,7 +706,7 @@ def _render_index_sync(request: Request, args: dict[str, str]) -> Response:
                 pass
             bootstrap_payload = _inline_bootstrap_payload(request, contract, tutorial_progress)
 
-    # 给 4 个入口资产挂上 `?v=` 版本戳，允许匹配版本走 immutable 长期缓存；附带 modulepreload/fetch 预取提示。
+    # 给 4 个入口资产挂上 `?v=` 版本戳，允许匹配版本走 immutable 长期缓存；附带 modulepreload 预取提示。
     web = settings.page_path.parent
     asset_versions = _entry_asset_versions(web)
     preload_links: list[str] = []
@@ -733,8 +733,6 @@ def _render_index_sync(request: Request, args: dict[str, str]) -> Response:
         if 'src="/dist/peach-app.js"' in html:
             html = html.replace('src="/dist/peach-app.js"', f'src="{js_url}"', 1)
             preload_links.append(f'<link rel="modulepreload" href="{js_url}">')
-    if not migrating and request.url.path == "/" and "</head>" in html:
-        preload_links.append('<link rel="preload" href="/api/entity/shapes" as="fetch" crossorigin="use-credentials">')
 
     entries: dict[str, object] = {"peach-client-runtime": runtime_identity()}
     if bootstrap_payload is not None:

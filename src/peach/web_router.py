@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import os
 from contextlib import nullcontext
+from datetime import date
 from pathlib import Path
 
 from . import media_libraries, settings_file
@@ -672,6 +673,11 @@ def _landed_sum(contract: WebContract, tables: tuple[str, ...]) -> int:
         return sum(landed.get(table, 0) for table in tables)
 
 
+def daily_ordinal() -> int:
+    """`sort=daily` 与默认排序依赖当天本地日期，跨午夜时必须失效缓存键与 L1 签名。"""
+    return date.today().toordinal()
+
+
 def route_wire_version(
     contract: WebContract,
     path: str,
@@ -757,9 +763,11 @@ def route_wire_version(
             else repr(catalog_root_predicate(contract))
         )
         db_sig = (_file_sig(contract.db_path), _file_sig(Path(f"{contract.db_path}-wal")))
+        daily_key = daily_ordinal() if sort in ("", "daily") else None
         return (
             path,
             clean_args,
+            daily_key,
             rev,
             _landed_sum(contract, tables),
             db_sig,

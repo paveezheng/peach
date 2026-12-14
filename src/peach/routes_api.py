@@ -1344,6 +1344,7 @@ def _event_loop_fast_sig(contract, route_path: str) -> tuple | None:
             _dir_part(contract.avatar_root),
             _dir_part(contract.logo_root),
             _dir_part(contract.snapshot_root) if route_path == "/api/items" else None,
+            web_router.daily_ordinal() if route_path == "/api/items" else None,
         )
     return None
 
